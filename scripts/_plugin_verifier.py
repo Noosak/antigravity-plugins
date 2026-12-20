@@ -88,30 +88,70 @@ def _repo_files(root: Path) -> list[Path]:
     )
 
 
-def _check_frontmatter(text: str, rel: str, expected_name: str | None = None) -> list[str]:
+_BLOCK_SCALAR_RE = re.compile(r"^[>|][+-]?$")
+
+
+def _strip_matching_quotes(value: str) -> str:
+    s = value.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+
+def parse_skill_frontmatter(text: str) -> tuple[str | None, str | None, list[str]]:
+    """Parse YAML frontmatter `name` and single/multi-line `description` values."""
     if not text.startswith("---\n"):
-        return [f"missing YAML frontmatter opener in {rel}"]
+        return None, None, ["missing YAML frontmatter opener"]
     end = text.find("\n---\n", 4)
     if end == -1:
-        return [f"unterminated YAML frontmatter in {rel}"]
+        return None, None, ["unterminated YAML frontmatter"]
     fm_lines = text[4:end].splitlines()
+    name: str | None = None
+    desc: str | None = None
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        if line.startswith("name:") and name is None:
+            name = _strip_matching_quotes(line.split(":", 1)[1])
+            i += 1
+        elif line.startswith("description:") and desc is None:
+            raw_val = line.split(":", 1)[1].strip()
+            i += 1
+            if _BLOCK_SCALAR_RE.match(raw_val):
+                block: list[str] = []
+                while i < len(fm_lines) and (not fm_lines[i].strip() or fm_lines[i][0].isspace()):
+                    block.append(fm_lines[i].strip())
+                    i += 1
+                if raw_val.startswith("|"):
+                    desc = "\n".join(block).strip()
+                else:
+                    desc = " ".join(b for b in block if b)
+            else:
+                parts = [raw_val] if raw_val else []
+                while i < len(fm_lines) and fm_lines[i] and fm_lines[i][0].isspace():
+                    parts.append(fm_lines[i].strip())
+                    i += 1
+                desc = _strip_matching_quotes(" ".join(parts))
+        else:
+            i += 1
+    return name, desc, []
+
+
+def _check_frontmatter(text: str, rel: str, expected_name: str | None = None) -> list[str]:
+    actual_name, desc_val, parse_errs = parse_skill_frontmatter(text)
+    if parse_errs:
+        return [f"{err} in {rel}" for err in parse_errs]
     errs: list[str] = []
-    name_line = next((line for line in fm_lines if line.startswith("name:")), None)
-    if name_line is None:
+    if actual_name is None:
         errs.append(f"frontmatter missing name in {rel}")
-    elif expected_name is not None:
-        actual_name = name_line.split(":", 1)[1].strip().strip('"').strip("'")
-        if actual_name != expected_name:
-            errs.append(f"frontmatter name '{actual_name}' != directory '{expected_name}' in {rel}")
-    desc_line = next((line for line in fm_lines if line.startswith("description:")), None)
-    if desc_line is None:
+    elif expected_name is not None and actual_name != expected_name:
+        errs.append(f"frontmatter name '{actual_name}' != directory '{expected_name}' in {rel}")
+    if desc_val is None:
         errs.append(f"frontmatter missing description in {rel}")
-    else:
-        desc_val = desc_line.split(":", 1)[1].strip().strip('"').strip("'")
-        if len(desc_val) > SKILL_DESC_MAX_CHARS:
-            errs.append(
-                f"frontmatter description too long ({len(desc_val)} > {SKILL_DESC_MAX_CHARS} chars) in {rel}"
-            )
+    elif len(desc_val) > SKILL_DESC_MAX_CHARS:
+        errs.append(
+            f"frontmatter description too long ({len(desc_val)} > {SKILL_DESC_MAX_CHARS} chars) in {rel}"
+        )
     return errs
 
 
@@ -194,6 +234,52 @@ def _check_kb_providers(kb_path: Path) -> list[str]:
     return errs
 
 
+def check_tracked_files_hygiene(
+    root: Path,
+    files: list[Path],
+    *,
+    extra_forbidden_names: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Validate forbidden paths, strict LF endings, Markdown line width, and Python length."""
+    errors: list[str] = []
+    forbidden_names = FORBIDDEN_NAMES | extra_forbidden_names
+    for item in files:
+        rel_parts = item.relative_to(root).parts
+        rel = item.relative_to(root).as_posix()
+        name = item.name
+        if any(part in FORBIDDEN_DIRS for part in rel_parts):
+            errors.append(f"forbidden directory file visible to git: {rel}")
+        if name in forbidden_names or name.startswith(".env.") or (
+            name.startswith("mcp_config") and name.endswith(".json") and not name.endswith(".example.json")
+        ):
+            errors.append(f"forbidden local/secret file visible to git: {rel}")
+        if item.suffix.lower() in FORBIDDEN_SUFFIXES:
+            errors.append(f"forbidden secret suffix visible to git: {rel}")
+
+        suffix = item.suffix.lower()
+        check_lf = (
+            suffix in LF_REQUIRED_SUFFIXES
+            or name in LF_REQUIRED_NAMES
+            or ".githooks/" in f"/{rel}"
+        )
+        if check_lf and b"\r" in item.read_bytes():
+            errors.append(f"CR/CRLF line endings found in {rel}")
+
+        if suffix == ".md":
+            for lineno, line in enumerate(
+                item.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+            ):
+                if len(line) >= MD_MAX_LINE_CHARS:
+                    errors.append(
+                        f"Markdown line too long ({len(line)} >= {MD_MAX_LINE_CHARS}): {rel}:{lineno}"
+                    )
+        elif suffix == ".py":
+            nlines = len(item.read_text(encoding="utf-8", errors="replace").splitlines())
+            if nlines >= PY_MAX_LINES:
+                errors.append(f"Python file too large ({nlines} >= {PY_MAX_LINES} lines): {rel}")
+    return errors
+
+
 def check_repo(
     root: Path,
     *,
@@ -261,41 +347,7 @@ def check_repo(
                 "keep cohesive concepts in SKILL.md or consolidate reference doc"
             )
 
-    for item in _repo_files(root):
-        rel_parts = item.relative_to(root).parts
-        rel = item.relative_to(root).as_posix()
-        name = item.name
-        if any(part in FORBIDDEN_DIRS for part in rel_parts):
-            errors.append(f"forbidden directory file visible to git: {rel}")
-        if name in FORBIDDEN_NAMES or name.startswith(".env.") or (
-            name.startswith("mcp_config") and name.endswith(".json") and not name.endswith(".example.json")
-        ):
-            errors.append(f"forbidden local/secret file visible to git: {rel}")
-        if item.suffix.lower() in FORBIDDEN_SUFFIXES:
-            errors.append(f"forbidden secret suffix visible to git: {rel}")
-
-        suffix = item.suffix.lower()
-        check_lf = (
-            suffix in LF_REQUIRED_SUFFIXES
-            or name in LF_REQUIRED_NAMES
-            or ".githooks/" in f"/{rel}"
-        )
-        if check_lf and b"\r" in item.read_bytes():
-            errors.append(f"CR/CRLF line endings found in {rel}")
-
-        if suffix == ".md":
-            for lineno, line in enumerate(
-                item.read_text(encoding="utf-8", errors="replace").splitlines(), 1
-            ):
-                if len(line) >= MD_MAX_LINE_CHARS:
-                    errors.append(
-                        f"Markdown line too long ({len(line)} >= {MD_MAX_LINE_CHARS}): {rel}:{lineno}"
-                    )
-        elif suffix == ".py":
-            nlines = len(item.read_text(encoding="utf-8", errors="replace").splitlines())
-            if nlines >= PY_MAX_LINES:
-                errors.append(f"Python file too large ({nlines} >= {PY_MAX_LINES} lines): {rel}")
-
+    errors.extend(check_tracked_files_hygiene(root, _repo_files(root)))
     return errors
 
 

@@ -9,19 +9,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from _plugin_verifier import check_tracked_files_hygiene, clean_git_env  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MD_MAX_LINE_CHARS = 600
-PY_MAX_LINES = 800
-LF_REQUIRED_SUFFIXES = {".md", ".py", ".sh", ".json", ".toml", ".yaml", ".yml", ".gitignore"}
-LF_REQUIRED_NAMES = {"LICENSE", ".gitignore", ".gitmodules", "pre-commit"}
-FORBIDDEN_DIRS = {"venvs", ".venv", "node_modules"}
-FORBIDDEN_NAMES = {".gitea_token", ".env", "mcp_config.json", "mcp_config.local.json", "plugin.json"}
-FORBIDDEN_SUFFIXES = {".token", ".key", ".pem"}
 
 
 def _superproject_files(root: Path) -> list[Path]:
     probe = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        env=clean_git_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -46,35 +46,13 @@ def check_superproject(root: Path) -> list[str]:
     if (root / "plugin.json").exists():
         errors.append("superproject root must not contain plugin.json")
 
-    for item in _superproject_files(root):
-        rel = item.relative_to(root).as_posix()
-        parts = item.relative_to(root).parts
-        name = item.name
-        if any(part in FORBIDDEN_DIRS for part in parts):
-            errors.append(f"forbidden directory tracked: {rel}")
-        if name in FORBIDDEN_NAMES or name.startswith(".env.") or (
-            name.startswith("mcp_config") and name.endswith(".json")
-        ):
-            errors.append(f"forbidden file tracked at superproject root: {rel}")
-        if item.suffix.lower() in FORBIDDEN_SUFFIXES:
-            errors.append(f"forbidden secret suffix tracked: {rel}")
-
-        suffix = item.suffix.lower()
-        check_lf = (
-            suffix in LF_REQUIRED_SUFFIXES
-            or name in LF_REQUIRED_NAMES
-            or ".githooks/" in f"/{rel}"
+    errors.extend(
+        check_tracked_files_hygiene(
+            root,
+            _superproject_files(root),
+            extra_forbidden_names=frozenset({"plugin.json"}),
         )
-        if check_lf and b"\r" in item.read_bytes():
-            errors.append(f"CR/CRLF line endings found in {rel}")
-        if suffix == ".md":
-            for lineno, line in enumerate(item.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                if len(line) >= MD_MAX_LINE_CHARS:
-                    errors.append(f"Markdown line too long ({len(line)} >= {MD_MAX_LINE_CHARS}): {rel}:{lineno}")
-        elif suffix == ".py":
-            nlines = len(item.read_text(encoding="utf-8", errors="replace").splitlines())
-            if nlines >= PY_MAX_LINES:
-                errors.append(f"Python file too large ({nlines} >= {PY_MAX_LINES} lines): {rel}")
+    )
     return errors
 
 
@@ -87,7 +65,11 @@ def main() -> int:
 
     manage = REPO_ROOT / "scripts" / "manage_submodules.py"
     if args.install_hooks:
-        return subprocess.run([sys.executable, "-B", str(manage), "install-hooks"], check=False).returncode
+        return subprocess.run(
+            [sys.executable, "-B", str(manage), "install-hooks"],
+            env=clean_git_env(),
+            check=False,
+        ).returncode
 
     errors = check_superproject(REPO_ROOT)
     if errors:
@@ -101,6 +83,7 @@ def main() -> int:
         tp = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests_dir), "-v"],
             cwd=str(REPO_ROOT),
+            env=clean_git_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -118,6 +101,7 @@ def main() -> int:
     if preflight.is_file():
         sp = subprocess.run(
             [sys.executable, "-B", str(preflight), "--root", str(REPO_ROOT), "--check-skill-decoupling"],
+            env=clean_git_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -134,7 +118,7 @@ def main() -> int:
         cmd = [sys.executable, "-B", str(manage), "verify"]
         if args.offline:
             cmd.append("--offline")
-        mp = subprocess.run(cmd, cwd=str(REPO_ROOT), check=False)
+        mp = subprocess.run(cmd, cwd=str(REPO_ROOT), env=clean_git_env(), check=False)
         if mp.returncode != 0:
             return mp.returncode
 

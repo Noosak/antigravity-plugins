@@ -41,22 +41,23 @@ class ManageSubmodulesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bare = Path(tmp) / "remote.git"
             work = Path(tmp) / "work"
-            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "init", "-b", "main", str(work)], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.com"], check=True)
+            git_env = _plugin_verifier.clean_git_env()
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "init", "-b", "main", str(work)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.com"], env=git_env, check=True)
             (work / "a.txt").write_text("1\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(work), "add", "a.txt"], check=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-m", "c1"], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
-            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, stderr=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(work), "add", "a.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "c1"], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], env=git_env, check=True, stderr=subprocess.PIPE)
 
             ok, _ = manage_submodules.is_pushed_to_origin_main(work)
             self.assertTrue(ok)
 
             (work / "a.txt").write_text("2\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(work), "add", "a.txt"], check=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-m", "c2"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(work), "add", "a.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "c2"], env=git_env, check=True, stdout=subprocess.PIPE)
             ok2, msg2 = manage_submodules.is_pushed_to_origin_main(work)
             self.assertFalse(ok2)
             self.assertIn("dangling", msg2)
@@ -208,21 +209,22 @@ class ManageSubmodulesTest(unittest.TestCase):
             bare = root / "sub_remote.git"
             super_dir = root / "super"
             sub_dir = super_dir / "alpha"
-            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "init", "-b", "main", str(super_dir)], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(super_dir), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(super_dir), "config", "user.email", "t@example.com"], check=True)
-            subprocess.run(["git", "init", "-b", "main", str(sub_dir)], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(sub_dir), "config", "user.name", "Test"], check=True)
-            subprocess.run(["git", "-C", str(sub_dir), "config", "user.email", "t@example.com"], check=True)
+            git_env = _plugin_verifier.clean_git_env()
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "init", "-b", "main", str(super_dir)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(super_dir), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(super_dir), "config", "user.email", "t@example.com"], env=git_env, check=True)
+            subprocess.run(["git", "init", "-b", "main", str(sub_dir)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub_dir), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "config", "user.email", "t@example.com"], env=git_env, check=True)
             (sub_dir / "f.txt").write_text("1\n", encoding="utf-8", newline="\n")
-            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], check=True)
-            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c1"], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["git", "-C", str(super_dir), "add", "alpha"], check=True)
-            subprocess.run(["git", "-C", str(super_dir), "commit", "-m", "link1"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c1"], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(super_dir), "add", "alpha"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(super_dir), "commit", "-m", "link1"], env=git_env, check=True, stdout=subprocess.PIPE)
             (sub_dir / "f.txt").write_text("2\n", encoding="utf-8", newline="\n")
-            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], check=True)
-            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c2"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c2"], env=git_env, check=True, stdout=subprocess.PIPE)
             (super_dir / ".gitmodules").write_text(
                 '[submodule "alpha"]\n\tpath = alpha\n\turl = ../alpha.git\n\tbranch = main\n',
                 encoding="utf-8",
@@ -239,6 +241,56 @@ class ManageSubmodulesTest(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("gitlink", buf.getvalue())
             self.assertIn("!= HEAD", buf.getvalue())
+
+    def test_multiline_yaml_block_description_enforced_and_counted(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "alpha"
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin.mkdir(parents=True, exist_ok=True))
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text('{"name": "alpha"}\n', encoding="utf-8", newline="\n")
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+
+            skill_dir = plugin / "skills" / "folded-skill"
+            skill_dir.mkdir(parents=True)
+            over_block = "\n".join(f"  {'a' * 190}" for _ in range(3))
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: folded-skill\ndescription: >-\n{over_block}\n---\n\n"
+                "## Boundary & Stop Conditions\n- [OUT_OF_BOUNDARY]\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs_over = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=False)
+            self.assertTrue(
+                any("frontmatter description too long" in e for e in errs_over),
+                errs_over,
+            )
+
+            # Valid folded description (300 chars) counts full folded bytes, not '>-' (2 bytes).
+            ok_block = "\n".join(f"  {'b' * 99}" for _ in range(3))
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: folded-skill\ndescription: >-\n{ok_block}\n---\n\n"
+                "## Boundary & Stop Conditions\n- [OUT_OF_BOUNDARY]\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False), [])
+
+            summary = manage_submodules.summarize_always_on_surface(Path(tmp), expected=("alpha",))
+            self.assertEqual(summary["skill_count"], 1)
+            self.assertEqual(summary["skill_desc_bytes"], 299)  # 99*3 + 2 spaces
+
+            with mock.patch.object(manage_submodules, "GLOBAL_SKILL_DESC_MAX_BYTES", 200):
+                errs_global = manage_submodules.verify_cross_plugin_integrity(
+                    Path(tmp), expected=("alpha",)
+                )
+            self.assertTrue(
+                any("299 >= 200 B" in e for e in errs_global),
+                errs_global,
+            )
 
 
 if __name__ == "__main__":

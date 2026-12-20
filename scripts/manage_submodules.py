@@ -18,20 +18,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-_GIT_OVERRIDE_VARS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_PREFIX",
-)
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
+from _plugin_verifier import clean_git_env, parse_skill_frontmatter  # noqa: E402
 
-def _clean_git_env() -> dict[str, str]:
-    """Strip parent-hook GIT_* overrides so submodule commands read their own repo."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_VARS}
+_clean_git_env = clean_git_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GLOBAL_SKILL_DESC_MAX_BYTES = 8500
@@ -163,6 +156,7 @@ def cmd_status(root: Path) -> int:
         if link_full and link != head:
             sync += " [gitlink!=HEAD]"
         print(f"{name:<22} {head:<9} {link:<9} {tree:<7} {sync}")
+    _print_always_on_summary(root)
     return 0
 
 
@@ -180,20 +174,59 @@ def cmd_install_hooks(root: Path) -> int:
     return 0
 
 
-def _parse_skill_frontmatter(text: str) -> tuple[str, str]:
-    if not text.startswith("---\n"):
-        return "", ""
-    end = text.find("\n---\n", 4)
-    if end == -1:
-        return "", ""
-    name = ""
-    desc = ""
-    for line in text[4:end].splitlines():
-        if line.startswith("name:") and not name:
-            name = line.split(":", 1)[1].strip().strip('"').strip("'")
-        elif line.startswith("description:") and not desc:
-            desc = line.split(":", 1)[1].strip().strip('"').strip("'")
-    return name, desc
+def summarize_always_on_surface(
+    root: Path, expected: tuple[str, ...] = EXPECTED_SUBMODULES
+) -> dict[str, int]:
+    """Summarize always-on rule bytes, skill description bytes, and local MCP server counts."""
+    rules_bytes = 0
+    skill_count = 0
+    skill_desc_bytes = 0
+    for sub in expected:
+        sub_dir = root / sub
+        if not sub_dir.is_dir():
+            continue
+        rules_dir = sub_dir / "rules"
+        if rules_dir.is_dir():
+            for rule_md in sorted(rules_dir.glob("*.md")):
+                if rule_md.is_file():
+                    rules_bytes += rule_md.stat().st_size
+        for skill_md in sorted(sub_dir.glob("skills/*/SKILL.md")):
+            skill_count += 1
+            _name, fm_desc, _errs = parse_skill_frontmatter(
+                skill_md.read_text(encoding="utf-8", errors="replace")
+            )
+            if fm_desc:
+                skill_desc_bytes += len(fm_desc.encode("utf-8"))
+
+    local_mcp_servers = 0
+    for mcp_cfg in sorted(root.glob("*/mcp_config.json")):
+        if not mcp_cfg.is_file():
+            continue
+        try:
+            data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if isinstance(servers, dict):
+            local_mcp_servers += len(servers)
+
+    return {
+        "rules_bytes": rules_bytes,
+        "skill_count": skill_count,
+        "skill_desc_bytes": skill_desc_bytes,
+        "local_mcp_servers": local_mcp_servers,
+    }
+
+
+def _print_always_on_summary(
+    root: Path, expected: tuple[str, ...] = EXPECTED_SUBMODULES
+) -> None:
+    s = summarize_always_on_surface(root, expected=expected)
+    print(
+        f"Always-On Surface: rules={s['rules_bytes']} B, "
+        f"skills={s['skill_count']} ({s['skill_desc_bytes']}/{GLOBAL_SKILL_DESC_MAX_BYTES} B), "
+        f"local_mcp_servers={s['local_mcp_servers']}"
+    )
 
 
 def verify_cross_plugin_integrity(
@@ -210,7 +243,7 @@ def verify_cross_plugin_integrity(
             continue
         for skill_md in sorted(sub_dir.glob("skills/*/SKILL.md")):
             loc = f"{sub}/{skill_md.relative_to(sub_dir).as_posix()}"
-            fm_name, fm_desc = _parse_skill_frontmatter(
+            fm_name, fm_desc, _errs = parse_skill_frontmatter(
                 skill_md.read_text(encoding="utf-8", errors="replace")
             )
             skill_name = fm_name or skill_md.parent.name
@@ -218,7 +251,7 @@ def verify_cross_plugin_integrity(
                 errors.append(f"duplicate skill name '{skill_name}': {skills_map[skill_name]} vs {loc}")
             else:
                 skills_map[skill_name] = loc
-            total_desc_bytes += len(fm_desc.encode("utf-8"))
+            total_desc_bytes += len((fm_desc or "").encode("utf-8"))
 
     if total_desc_bytes >= GLOBAL_SKILL_DESC_MAX_BYTES:
         errors.append(
@@ -339,6 +372,7 @@ def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) ->
         print(f"  [OK] {name}: {summary[-1] if summary else 'passed'}")
 
     print(f"SUBMODULE VERIFY PASSED ({len(EXPECTED_SUBMODULES)}/{len(EXPECTED_SUBMODULES)} submodules clean)")
+    _print_always_on_summary(root)
     return 0
 
 
