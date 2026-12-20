@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,14 @@ from typing import Callable
 MD_MAX_LINE_CHARS = 600
 PY_MAX_LINES = 800
 AGENTS_MAX_LINE_CHARS = 400
+SKILL_DESC_MAX_CHARS = 550
+MIN_REFERENCE_MD_LINES = 30
+SKILL_ADVISORY_LINES = 250
+SKILL_ADVISORY_EXEMPT = ("reverse-engineer-anything",)
+_SKILL_MD_REL_LINK_RE = re.compile(r"\]\((\./[^)#\s]+|(?:references|scripts)/[^)#\s]+)\)")
+_SKILL_PLUGIN_SPAN_RE = re.compile(
+    r"`(?:<plugin>|<skill_dir>|\.)/((?:references|scripts)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`"
+)
 LF_REQUIRED_SUFFIXES = {
     ".md", ".py", ".sh", ".ps1", ".json", ".toml", ".tsv",
     ".yaml", ".yml", ".tla", ".cfg", ".smt2", ".gitignore",
@@ -79,7 +88,7 @@ def _repo_files(root: Path) -> list[Path]:
     )
 
 
-def _check_frontmatter(text: str, rel: str) -> list[str]:
+def _check_frontmatter(text: str, rel: str, expected_name: str | None = None) -> list[str]:
     if not text.startswith("---\n"):
         return [f"missing YAML frontmatter opener in {rel}"]
     end = text.find("\n---\n", 4)
@@ -87,10 +96,38 @@ def _check_frontmatter(text: str, rel: str) -> list[str]:
         return [f"unterminated YAML frontmatter in {rel}"]
     fm_lines = text[4:end].splitlines()
     errs: list[str] = []
-    if not any(line.startswith("name:") for line in fm_lines):
+    name_line = next((line for line in fm_lines if line.startswith("name:")), None)
+    if name_line is None:
         errs.append(f"frontmatter missing name in {rel}")
-    if not any(line.startswith("description:") for line in fm_lines):
+    elif expected_name is not None:
+        actual_name = name_line.split(":", 1)[1].strip().strip('"').strip("'")
+        if actual_name != expected_name:
+            errs.append(f"frontmatter name '{actual_name}' != directory '{expected_name}' in {rel}")
+    desc_line = next((line for line in fm_lines if line.startswith("description:")), None)
+    if desc_line is None:
         errs.append(f"frontmatter missing description in {rel}")
+    else:
+        desc_val = desc_line.split(":", 1)[1].strip().strip('"').strip("'")
+        if len(desc_val) > SKILL_DESC_MAX_CHARS:
+            errs.append(
+                f"frontmatter description too long ({len(desc_val)} > {SKILL_DESC_MAX_CHARS} chars) in {rel}"
+            )
+    return errs
+
+
+def _check_skill_internal_links(root: Path, skill_md: Path, text: str, rel: str) -> list[str]:
+    errs: list[str] = []
+    seen: set[str] = set()
+    for pat in (_SKILL_MD_REL_LINK_RE, _SKILL_PLUGIN_SPAN_RE):
+        for match in pat.finditer(text):
+            target = match.group(1)
+            if target in seen or any(ch in target for ch in "<*{"):
+                continue
+            seen.add(target)
+            c1 = (skill_md.parent / target).resolve()
+            c2 = (root / target).resolve()
+            if not c1.exists() and not c2.exists():
+                errs.append(f"broken internal link '{target}' in {rel}")
     return errs
 
 
@@ -207,9 +244,22 @@ def check_repo(
         for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
             rel = skill_md.relative_to(root).as_posix()
             text = skill_md.read_text(encoding="utf-8", errors="replace")
-            errors.extend(_check_frontmatter(text, rel))
+            errors.extend(_check_frontmatter(text, rel, expected_name=skill_md.parent.name))
+            errors.extend(_check_skill_internal_links(root, skill_md, text, rel))
             if skill_md.parent.name not in exempt_boundary_skills:
                 errors.extend(_check_boundary_section(text, rel))
+
+    ref_mds = list(root.glob("skills/*/references/*.md")) + list(root.glob("references/*.md"))
+    for ref_md in sorted(ref_mds):
+        if not ref_md.is_file():
+            continue
+        rel = ref_md.relative_to(root).as_posix()
+        nlines = len(ref_md.read_text(encoding="utf-8", errors="replace").splitlines())
+        if nlines < MIN_REFERENCE_MD_LINES:
+            errors.append(
+                f"micro-fragment reference markdown ({nlines} < {MIN_REFERENCE_MD_LINES} lines): {rel}; "
+                "keep cohesive concepts in SKILL.md or consolidate reference doc"
+            )
 
     for item in _repo_files(root):
         rel_parts = item.relative_to(root).parts
@@ -317,6 +367,19 @@ def run_verification(
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 2
+
+    if (root / "skills").is_dir():
+        for skill_md in sorted((root / "skills").glob("*/SKILL.md")):
+            if skill_md.parent.name in SKILL_ADVISORY_EXEMPT:
+                continue
+            nlines = len(skill_md.read_text(encoding="utf-8", errors="replace").splitlines())
+            if nlines > SKILL_ADVISORY_LINES:
+                rel = skill_md.relative_to(root).as_posix()
+                print(
+                    f"ADVISORY: {rel} is {nlines} lines (> {SKILL_ADVISORY_LINES}); "
+                    "verify static checks live in scripts/ and external facts in kb_providers.json "
+                    "— never shallow-split a cohesive concept."
+                )
 
     tests_dir = root / "tests"
     if tests_dir.is_dir() and list(tests_dir.glob("test_*.py")):

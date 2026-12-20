@@ -13,3 +13,16 @@
    under `800` lines, and strict LF (`\n`, zero `\r`) across tracked text files.
 5. **Local-Only Separation**: Never track `mcp_config.json`, `venvs/`, `.venv/`,
    tokens, credentials, Marketplace plugins, or machine-local plugins.
+
+## Skill Evolution & Cohesion-First Anti-Drift Rules
+
+1. **3-Way Routing**: Put static checks in `diff_gate_triage.py` /
+   `_plugin_verifier.py`, external specs/repos/errata in
+   `global-skill-router/kb_providers.json`, and only semantic judgment & stop
+   boundaries in `SKILL.md`.
+2. **1-Hop Concept Cohesion**: Cap always-on `<skills>` `description:` at
+   `<= 550` chars (`< 8,500 B` global); keep each `SKILL.md` self-contained
+   without splitting one concept into `< 30L` micro-reference `.md` shards.
+3. **De-Projectization & Paired Canary**: Generalize project findings into
+   portable invariants and pair each detector/router edit with `1` positive
+   trigger + `1` benign control (`test_golden_canary.py`: `100%` recall, `0` FP).

@@ -30,3 +30,19 @@ this directory). Manages 9 portable `Noosak/*` Git submodules (`../<name>.git`,
 - All tracked files: `.md < 600` chars/line, `.py < 800` lines, strict LF
   (`\n`, zero `\r`), `0` `preflight_sanitize.py --check-skill-decoupling`
   findings. Never track `mcp_config.json`, `venvs/`, `.venv/`, or tokens.
+
+## Skill Evolution & Cohesion-First Anti-Drift Rules
+
+- **3-Way Routing**: (a) static/syntax checks -> `diff_gate_triage.py` or
+  `_plugin_verifier.py`; (b) external specs, upstream repos & errata ->
+  `global-skill-router/kb_providers.json` (zero manual prose copy);
+  (c) semantic judgment & stop boundaries -> `SKILL.md`.
+- **1-Hop Concept Cohesion**: Hard-cap always-on `<user_rules>` and `<skills>`
+  `description:` (`<= 550` chars, `< 8,500 B` global), while keeping each
+  `SKILL.md` self-contained around one complete capability; forbid chopping one
+  concept into `< 30L` micro-reference `.md` shards (`1` standalone lookup table
+  or template <-> `1` reference file).
+- **De-Projectization & Paired Canary**: Generalize project post-mortems into
+  project-agnostic invariants and pair every detector/router change with `1`
+  positive trigger + `1` benign near-miss control (`test_golden_canary.py` must
+  stay `100%` recall / `0` false positives).

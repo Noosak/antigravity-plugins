@@ -124,6 +124,122 @@ class ManageSubmodulesTest(unittest.TestCase):
             self.assertIn("kind must be in", errs)
             self.assertIn("sources must be a non-empty list", errs)
 
+    def test_plugin_verifier_cohesion_links_and_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp)
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text('{"name": "demo"}\n', encoding="utf-8", newline="\n")
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+
+            skill_dir = plugin / "skills" / "demo-skill"
+            ref_dir = skill_dir / "references"
+            ref_dir.mkdir(parents=True)
+            (ref_dir / "template.tsv").write_text("col1\tcol2\n", encoding="utf-8", newline="\n")
+            (ref_dir / "frag.md").write_text("# Tiny\nshort\n", encoding="utf-8", newline="\n")
+            long_desc = "x" * 560
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: wrong-name\ndescription: \"{long_desc}\"\n---\n\n"
+                "See [missing](./references/nope.md) and `<plugin>/scripts/missing.py`.\n\n"
+                "## Boundary & Stop Conditions\n- [OUT_OF_BOUNDARY]\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            errs = "\n".join(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False))
+            self.assertIn("frontmatter name 'wrong-name' != directory 'demo-skill'", errs)
+            self.assertIn("frontmatter description too long", errs)
+            self.assertIn("broken internal link './references/nope.md'", errs)
+            self.assertIn("broken internal link 'scripts/missing.py'", errs)
+            self.assertIn("micro-fragment reference markdown", errs)
+            self.assertNotIn("template.tsv", errs)
+
+    def test_verify_cross_plugin_integrity_and_gitlink_mismatch(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("alpha", "beta", "architecture-review", "global-skill-router"):
+                (root / name).mkdir(parents=True)
+
+            alpha_skill = root / "alpha" / "skills" / "shared"
+            beta_skill = root / "beta" / "skills" / "shared"
+            alpha_skill.mkdir(parents=True)
+            beta_skill.mkdir(parents=True)
+            fm = "---\nname: shared\ndescription: \"ok\"\n---\n"
+            (alpha_skill / "SKILL.md").write_text(fm, encoding="utf-8", newline="\n")
+            (beta_skill / "SKILL.md").write_text(fm, encoding="utf-8", newline="\n")
+
+            router = root / "architecture-review" / "skills" / "systems-architecture" / "scripts"
+            router.mkdir(parents=True)
+            (router / "_triage_skill_router.py").write_text(
+                '_want("shared", "x")\n_want("ghost-skill", "x")\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            gsr_rules = root / "global-skill-router" / "rules"
+            gsr_rules.mkdir(parents=True)
+            (gsr_rules / "AGENTS.md").write_text(
+                "## Cross-Plugin Lifecycle Chains\n- `shared` -> `missing-chain` -> `gitea-swarm-ops`\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / "global-skill-router" / "kb_providers.json").write_text(
+                '{"schema_version": 1, "registry": "gsr", "providers": [{"id": "p", "title": "P", '
+                '"unanchored_stop": "[BLOCKED_SPEC_UNANCHORED]", "sources": ['
+                '{"kind": "local_script", "plugin": "alpha", "scripts": ["scripts/nope.py"]}]}]}\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            errs = "\n".join(
+                manage_submodules.verify_cross_plugin_integrity(
+                    root, expected=("alpha", "beta", "architecture-review", "global-skill-router")
+                )
+            )
+            self.assertIn("duplicate skill name 'shared'", errs)
+            self.assertIn("_triage_skill_router.py references missing skill 'ghost-skill'", errs)
+            self.assertIn("lifecycle chain references missing skill 'missing-chain'", errs)
+            self.assertNotIn("gitea-swarm-ops", errs)
+            self.assertIn("missing local_script 'alpha/scripts/nope.py'", errs)
+
+            # Verify cmd_verify catches gitlink != HEAD.
+            bare = root / "sub_remote.git"
+            super_dir = root / "super"
+            sub_dir = super_dir / "alpha"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "init", "-b", "main", str(super_dir)], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(super_dir), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(super_dir), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "init", "-b", "main", str(sub_dir)], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub_dir), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "config", "user.email", "t@example.com"], check=True)
+            (sub_dir / "f.txt").write_text("1\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c1"], check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(super_dir), "add", "alpha"], check=True)
+            subprocess.run(["git", "-C", str(super_dir), "commit", "-m", "link1"], check=True, stdout=subprocess.PIPE)
+            (sub_dir / "f.txt").write_text("2\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(sub_dir), "add", "f.txt"], check=True)
+            subprocess.run(["git", "-C", str(sub_dir), "commit", "-m", "c2"], check=True, stdout=subprocess.PIPE)
+            (super_dir / ".gitmodules").write_text(
+                '[submodule "alpha"]\n\tpath = alpha\n\turl = ../alpha.git\n\tbranch = main\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            (super_dir / ".gitignore").write_text("/*\n!/.gitignore\n!/alpha\n", encoding="utf-8", newline="\n")
+            import io
+            from contextlib import redirect_stderr
+
+            buf = io.StringIO()
+            with mock.patch.object(manage_submodules, "EXPECTED_SUBMODULES", ("alpha",)):
+                with redirect_stderr(buf):
+                    rc = manage_submodules.cmd_verify(super_dir, offline=True, check_gitlink=True)
+            self.assertEqual(rc, 2)
+            self.assertIn("gitlink", buf.getvalue())
+            self.assertIn("!= HEAD", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

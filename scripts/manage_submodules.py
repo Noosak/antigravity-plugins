@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -33,6 +34,8 @@ def _clean_git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_VARS}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+GLOBAL_SKILL_DESC_MAX_BYTES = 8500
+LOCAL_ONLY_SKILLS = {"gitea-swarm-ops"}
 EXPECTED_SUBMODULES = (
     "architecture-review",
     "formal-verification",
@@ -177,7 +180,97 @@ def cmd_install_hooks(root: Path) -> int:
     return 0
 
 
-def cmd_verify(root: Path, offline: bool = False) -> int:
+def _parse_skill_frontmatter(text: str) -> tuple[str, str]:
+    if not text.startswith("---\n"):
+        return "", ""
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return "", ""
+    name = ""
+    desc = ""
+    for line in text[4:end].splitlines():
+        if line.startswith("name:") and not name:
+            name = line.split(":", 1)[1].strip().strip('"').strip("'")
+        elif line.startswith("description:") and not desc:
+            desc = line.split(":", 1)[1].strip().strip('"').strip("'")
+    return name, desc
+
+
+def verify_cross_plugin_integrity(
+    root: Path, expected: tuple[str, ...] = EXPECTED_SUBMODULES
+) -> list[str]:
+    """Verify unique skill names, global description budget, router refs, and KB scripts."""
+    errors: list[str] = []
+    skills_map: dict[str, str] = {}
+    total_desc_bytes = 0
+
+    for sub in expected:
+        sub_dir = root / sub
+        if not sub_dir.is_dir():
+            continue
+        for skill_md in sorted(sub_dir.glob("skills/*/SKILL.md")):
+            loc = f"{sub}/{skill_md.relative_to(sub_dir).as_posix()}"
+            fm_name, fm_desc = _parse_skill_frontmatter(
+                skill_md.read_text(encoding="utf-8", errors="replace")
+            )
+            skill_name = fm_name or skill_md.parent.name
+            if skill_name in skills_map:
+                errors.append(f"duplicate skill name '{skill_name}': {skills_map[skill_name]} vs {loc}")
+            else:
+                skills_map[skill_name] = loc
+            total_desc_bytes += len(fm_desc.encode("utf-8"))
+
+    if total_desc_bytes >= GLOBAL_SKILL_DESC_MAX_BYTES:
+        errors.append(
+            f"global skill frontmatter descriptions {total_desc_bytes} >= {GLOBAL_SKILL_DESC_MAX_BYTES} B"
+        )
+
+    router_py = root / "architecture-review/skills/systems-architecture/scripts/_triage_skill_router.py"
+    if router_py.is_file():
+        router_text = router_py.read_text(encoding="utf-8", errors="replace")
+        for target in sorted(set(re.findall(r'_want\(\s*"([^"]+)"', router_text))):
+            if target not in skills_map:
+                errors.append(f"_triage_skill_router.py references missing skill '{target}'")
+
+    gsr_md = root / "global-skill-router/rules/AGENTS.md"
+    if gsr_md.is_file():
+        gsr_text = gsr_md.read_text(encoding="utf-8", errors="replace")
+        marker = "## Cross-Plugin Lifecycle Chains"
+        if marker in gsr_text:
+            tail = gsr_text.split(marker, 1)[1]
+            for target in sorted(set(re.findall(r"`([a-z][a-z0-9-]+)`", tail))):
+                if target not in skills_map and target not in LOCAL_ONLY_SKILLS:
+                    errors.append(
+                        f"global-skill-router/rules/AGENTS.md lifecycle chain references missing skill '{target}'"
+                    )
+
+    for sub in expected:
+        kb_path = root / sub / "kb_providers.json"
+        if not kb_path.is_file():
+            continue
+        try:
+            kb_data = json.loads(kb_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"{sub}/kb_providers.json unreadable: {exc}")
+            continue
+        for prov in kb_data.get("providers", []) if isinstance(kb_data, dict) else []:
+            if not isinstance(prov, dict):
+                continue
+            for src in prov.get("sources", []):
+                if not isinstance(src, dict) or src.get("kind") != "local_script":
+                    continue
+                plugin_name = src.get("plugin")
+                if plugin_name not in expected:
+                    continue
+                for script_rel in src.get("scripts", []):
+                    if not isinstance(script_rel, str) or not (root / plugin_name / script_rel).is_file():
+                        errors.append(
+                            f"{sub}/kb_providers.json missing local_script '{plugin_name}/{script_rel}'"
+                        )
+    return errors
+
+
+def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) -> int:
     errors: list[str] = []
     gm_path = root / ".gitmodules"
     gi_path = root / ".gitignore"
@@ -201,10 +294,20 @@ def cmd_verify(root: Path, offline: bool = False) -> int:
         dirty = _git(sub, "status", "--porcelain").stdout.strip()
         if dirty:
             errors.append(f"submodule {name} has uncommitted/untracked changes:\n{dirty}")
+        if check_gitlink:
+            sub_head = _git(sub, "rev-parse", "HEAD").stdout.strip()
+            link_sha = _gitlink_sha(root, name)
+            if sub_head and link_sha != sub_head:
+                errors.append(
+                    f"submodule {name}: gitlink ({link_sha[:7] or 'missing'}) != HEAD ({sub_head[:7]}); "
+                    "run 'python -B scripts/manage_submodules.py sync-pointers'"
+                )
         if not offline:
             ok, msg = is_pushed_to_origin_main(sub)
             if not ok:
                 errors.append(f"submodule {name}: {msg}")
+
+    errors.extend(verify_cross_plugin_integrity(root))
 
     if errors:
         print("SUBMODULE VERIFY FAILED:", file=sys.stderr)
@@ -240,13 +343,22 @@ def cmd_verify(root: Path, offline: bool = False) -> int:
 
 
 def cmd_sync_pointers(root: Path) -> int:
-    rc = cmd_verify(root, offline=False)
+    rc = cmd_verify(root, offline=False, check_gitlink=False)
     if rc != 0:
         return rc
     proc = _git(root, "add", "--", *EXPECTED_SUBMODULES)
     if proc.returncode != 0:
         print(f"ERROR: git add failed: {proc.stderr.strip()}", file=sys.stderr)
         return proc.returncode
+    mismatches = []
+    for name in EXPECTED_SUBMODULES:
+        sub_head = _git(root / name, "rev-parse", "HEAD").stdout.strip()
+        link_sha = _gitlink_sha(root, name)
+        if not sub_head or link_sha != sub_head:
+            mismatches.append(f"{name} (link={link_sha[:7] or 'missing'} != head={sub_head[:7]})")
+    if mismatches:
+        print(f"ERROR: staged gitlink mismatch: {', '.join(mismatches)}", file=sys.stderr)
+        return 2
     print("Staged updated submodule gitlinks for commit.")
     return 0
 
