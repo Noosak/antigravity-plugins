@@ -1,0 +1,32 @@
+# Antigravity Plugins Superproject Maintenance Rules
+
+Directory-scoped rules for `Noosak/antigravity-plugins` (0 B overhead outside
+this directory). Manages 9 portable `Noosak/*` Git submodules (`../<name>.git`,
+`branch = main`); Marketplace plugins and machine-local plugins (such as
+`gitea-ops`) stay excluded by the whitelist `.gitignore`.
+
+## Two-Step Update Discipline
+
+1. **Edit in place**: Never use shadow copies or filesystem junctions.
+2. **Fetch first**: Run `git fetch origin && git status -sb` before editing or
+   on status checks; report local, ahead, or behind state upfront.
+3. **Child first, then superproject**: Inside each modified child submodule,
+   run `diff_gate_triage.py --repo <child>` and `python -B scripts/verify_plugin.py`,
+   commit as `Noosak` noreply without skipping hooks, and `git push origin main`
+   **before** updating the superproject.
+4. **Sync gitlinks**: At the superproject root, run
+   `python -B scripts/manage_submodules.py sync-pointers`,
+   `diff_gate_triage.py --repo .`, `python -B scripts/verify_plugin.py`, commit,
+   and `git push origin main`. Never record an unpushed child SHA.
+
+## Context-Budget & Portability Iron Law
+
+- Domain plugins (`formal-verification`, `hardware-pcb-dev`, `systems-lang-dev`,
+  `esp-idf-freertos-dev`, `zephyr-linux-dev`, `embedded-debug-re`,
+  `pstack-essentials`) MUST NOT contain `rules/*.md` (`0 B` always-on tax); put
+  domain guidance inside on-demand `skills/*/SKILL.md`.
+- Always-on caps: `architecture-review/rules/AGENTS.md < 3,500 B`,
+  `global-skill-router/rules/AGENTS.md < 2,000 B`, `< 400` chars/line.
+- All tracked files: `.md < 600` chars/line, `.py < 800` lines, strict LF
+  (`\n`, zero `\r`), `0` `preflight_sanitize.py --check-skill-decoupling`
+  findings. Never track `mcp_config.json`, `venvs/`, `.venv/`, or tokens.

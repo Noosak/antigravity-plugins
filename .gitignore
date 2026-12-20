@@ -1,6 +1,7 @@
 # Whitelist tracked superproject files and the 9 Noosak/* Git submodules;
 # automatically ignore third-party Marketplace plugins and machine-local plugins (e.g. gitea-ops).
 /*
+!/AGENTS.md
 !/.gitignore
 !/.gitmodules
 !/.githooks

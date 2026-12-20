@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import manage_submodules  # noqa: E402
+import _plugin_verifier  # noqa: E402
 
 
 class ManageSubmodulesTest(unittest.TestCase):
@@ -72,6 +73,23 @@ class ManageSubmodulesTest(unittest.TestCase):
         with mock.patch.dict("os.environ", injected, clear=True):
             cleaned = manage_submodules._clean_git_env()
         self.assertEqual(cleaned, {"PATH": "/usr/bin"})
+
+    def test_plugin_verifier_enforces_rules_placement_and_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp)
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text('{"name": "demo"}\n', encoding="utf-8", newline="\n")
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+            (plugin / "rules").mkdir()
+            (plugin / "rules" / "AGENTS.md").write_text("# Rules\nCompact policy.\n", encoding="utf-8", newline="\n")
+
+            errs_disallowed = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=False)
+            self.assertTrue(any("must not contain always-on rules" in e for e in errs_disallowed), errs_disallowed)
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=True, rules_max_bytes=100), [])
+            errs_over = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=True, rules_max_bytes=10)
+            self.assertTrue(any("rules/AGENTS.md size" in e for e in errs_over), errs_over)
 
 
 if __name__ == "__main__":

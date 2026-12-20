@@ -1,0 +1,305 @@
+"""Shared fail-closed plugin verification kernel for Noosak/* plugin repositories."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+MD_MAX_LINE_CHARS = 600
+PY_MAX_LINES = 800
+AGENTS_MAX_LINE_CHARS = 400
+LF_REQUIRED_SUFFIXES = {
+    ".md", ".py", ".sh", ".ps1", ".json", ".toml", ".tsv",
+    ".yaml", ".yml", ".tla", ".cfg", ".smt2", ".gitignore",
+}
+LF_REQUIRED_NAMES = {"LICENSE", ".gitignore", ".gitmodules", "pre-commit"}
+FORBIDDEN_DIRS = {"venvs", ".venv", "node_modules"}
+FORBIDDEN_NAMES = {".gitea_token", ".env", "mcp_config.json", "mcp_config.local.json"}
+FORBIDDEN_SUFFIXES = {".token", ".key", ".pem"}
+BOUNDARY_HEADING = "## Boundary & Stop Conditions"
+BOUNDARY_STOP_TOKENS = (
+    "[OUT_OF_BOUNDARY]",
+    "[BLOCKED_SPEC_UNANCHORED]",
+    "[BLOCKED_MISSING_PREREQ]",
+    "[ESCALATE_TO_PLANNER]",
+    "PARTIAL / UNVERIFIED",
+)
+_GIT_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip inherited GIT_* hook overrides so subprocesses target their own repo."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_VARS}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _repo_files(root: Path) -> list[Path]:
+    probe = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        env=clean_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if probe.returncode == 0:
+        out: list[Path] = []
+        for rel_b in probe.stdout.split(b"\x00"):
+            if not rel_b:
+                continue
+            p = root / rel_b.decode("utf-8", errors="surrogateescape")
+            if p.is_file():
+                out.append(p)
+        return sorted(out)
+
+    skip = {".git", ".venv", "venvs", "__pycache__", "node_modules"}
+    return sorted(
+        p for p in root.rglob("*") if p.is_file() and not any(s in p.parts for s in skip)
+    )
+
+
+def _check_frontmatter(text: str, rel: str) -> list[str]:
+    if not text.startswith("---\n"):
+        return [f"missing YAML frontmatter opener in {rel}"]
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return [f"unterminated YAML frontmatter in {rel}"]
+    fm_lines = text[4:end].splitlines()
+    errs: list[str] = []
+    if not any(line.startswith("name:") for line in fm_lines):
+        errs.append(f"frontmatter missing name in {rel}")
+    if not any(line.startswith("description:") for line in fm_lines):
+        errs.append(f"frontmatter missing description in {rel}")
+    return errs
+
+
+def _check_boundary_section(text: str, rel: str) -> list[str]:
+    if BOUNDARY_HEADING not in text:
+        return [f"missing '{BOUNDARY_HEADING}' section in {rel}"]
+    if not any(tok in text for tok in BOUNDARY_STOP_TOKENS):
+        return [f"missing canonical stop token in {rel}"]
+    return []
+
+
+def check_repo(
+    root: Path,
+    *,
+    allow_rules_agents_md: bool = False,
+    rules_max_bytes: int = 3500,
+    exempt_boundary_skills: tuple[str, ...] = (),
+) -> list[str]:
+    """Validate budgets, LF hygiene, leak guard, rule placement, and skill boundaries."""
+    errors: list[str] = []
+    for req in ("plugin.json", "README.md", "CONTRIBUTING.md", "LICENSE", ".githooks/pre-commit"):
+        if not (root / req).is_file():
+            errors.append(f"missing {req}")
+
+    for json_name in ("plugin.json", "hooks.json"):
+        jp = root / json_name
+        if jp.is_file():
+            try:
+                json.loads(jp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"invalid {json_name}: {exc}")
+
+    rules_dir = root / "rules"
+    if allow_rules_agents_md:
+        agents_path = rules_dir / "AGENTS.md"
+        if not agents_path.is_file():
+            errors.append("missing rules/AGENTS.md")
+        else:
+            raw_agents = agents_path.read_bytes()
+            if len(raw_agents) >= rules_max_bytes:
+                errors.append(f"rules/AGENTS.md size {len(raw_agents)} >= {rules_max_bytes} B")
+            max_ag = max(
+                (len(line) for line in raw_agents.decode("utf-8", errors="replace").splitlines()),
+                default=0,
+            )
+            if max_ag >= AGENTS_MAX_LINE_CHARS:
+                errors.append(f"rules/AGENTS.md max line {max_ag} >= {AGENTS_MAX_LINE_CHARS} chars")
+    elif rules_dir.is_dir() and list(rules_dir.glob("*.md")):
+        errors.append(
+            "domain plugin must not contain always-on rules/*.md; move rules into on-demand skills/*/SKILL.md"
+        )
+
+    skills_dir = root / "skills"
+    if skills_dir.is_dir():
+        for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+            rel = skill_md.relative_to(root).as_posix()
+            text = skill_md.read_text(encoding="utf-8", errors="replace")
+            errors.extend(_check_frontmatter(text, rel))
+            if skill_md.parent.name not in exempt_boundary_skills:
+                errors.extend(_check_boundary_section(text, rel))
+
+    for item in _repo_files(root):
+        rel_parts = item.relative_to(root).parts
+        rel = item.relative_to(root).as_posix()
+        name = item.name
+        if any(part in FORBIDDEN_DIRS for part in rel_parts):
+            errors.append(f"forbidden directory file visible to git: {rel}")
+        if name in FORBIDDEN_NAMES or name.startswith(".env.") or (
+            name.startswith("mcp_config") and name.endswith(".json") and not name.endswith(".example.json")
+        ):
+            errors.append(f"forbidden local/secret file visible to git: {rel}")
+        if item.suffix.lower() in FORBIDDEN_SUFFIXES:
+            errors.append(f"forbidden secret suffix visible to git: {rel}")
+
+        suffix = item.suffix.lower()
+        check_lf = (
+            suffix in LF_REQUIRED_SUFFIXES
+            or name in LF_REQUIRED_NAMES
+            or ".githooks/" in f"/{rel}"
+        )
+        if check_lf and b"\r" in item.read_bytes():
+            errors.append(f"CR/CRLF line endings found in {rel}")
+
+        if suffix == ".md":
+            for lineno, line in enumerate(
+                item.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+            ):
+                if len(line) >= MD_MAX_LINE_CHARS:
+                    errors.append(
+                        f"Markdown line too long ({len(line)} >= {MD_MAX_LINE_CHARS}): {rel}:{lineno}"
+                    )
+        elif suffix == ".py":
+            nlines = len(item.read_text(encoding="utf-8", errors="replace").splitlines())
+            if nlines >= PY_MAX_LINES:
+                errors.append(f"Python file too large ({nlines} >= {PY_MAX_LINES} lines): {rel}")
+
+    return errors
+
+
+def find_preflight_script(root: Path) -> Path | None:
+    env_path = os.environ.get("PREFLIGHT_SANITIZE_PY", "").strip()
+    if env_path and Path(env_path).is_file():
+        return Path(env_path)
+    for cand in (
+        root / "scripts" / "preflight_sanitize.py",
+        root.parent / "formal-verification" / "scripts" / "preflight_sanitize.py",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def install_hooks(root: Path) -> int:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "config", "core.hooksPath", ".githooks"],
+        env=clean_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(f"ERROR: git config core.hooksPath failed: {proc.stderr.strip()}", file=sys.stderr)
+        return proc.returncode
+    print(f"Configured git core.hooksPath=.githooks for {root}")
+    return 0
+
+
+def run_verification(
+    root: Path,
+    *,
+    allow_rules_agents_md: bool = False,
+    rules_max_bytes: int = 3500,
+    exempt_boundary_skills: tuple[str, ...] = (),
+    test_python: str | None = None,
+    extra_test_env: dict[str, str] | None = None,
+    extra_check_fn: Callable[[Path], int] | None = None,
+) -> int:
+    """Run full fail-closed verification gate for a plugin repository."""
+    parser = argparse.ArgumentParser(description=f"Verify plugin {root.name}.")
+    parser.add_argument("--install-hooks", action="store_true", help="Set core.hooksPath=.githooks")
+    parser.add_argument(
+        "--skip-external-sanitize",
+        action="store_true",
+        help="Allow running standalone without preflight_sanitize.py",
+    )
+    parser.add_argument(
+        "--allow-missing-z3",
+        action="store_true",
+        help="Accepted for compatibility with Z3-backed plugins",
+    )
+    args = parser.parse_args()
+
+    if args.install_hooks:
+        return install_hooks(root)
+
+    errors = check_repo(
+        root,
+        allow_rules_agents_md=allow_rules_agents_md,
+        rules_max_bytes=rules_max_bytes,
+        exempt_boundary_skills=exempt_boundary_skills,
+    )
+    if errors:
+        print("VERIFY FAILED (budget/hygiene/LF errors):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+
+    tests_dir = root / "tests"
+    if tests_dir.is_dir() and list(tests_dir.glob("test_*.py")):
+        tp = subprocess.run(
+            [test_python or sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests_dir), "-v"],
+            cwd=str(root),
+            env=clean_git_env(extra_test_env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        print(tp.stdout, end="")
+        if tp.returncode != 0 or "skipped=" in tp.stdout:
+            print("VERIFY FAILED (unit tests failed or skipped)", file=sys.stderr)
+            return 2
+
+    if extra_check_fn is not None:
+        rc = extra_check_fn(root)
+        if rc != 0:
+            return rc
+
+    preflight = find_preflight_script(root)
+    if preflight is None:
+        if args.skip_external_sanitize:
+            print(f"VERIFY PARTIAL / UNVERIFIED ({root.name}: external preflight_sanitize skipped)")
+            return 0
+        print(
+            "ERROR: preflight_sanitize.py not found in ../formal-verification/scripts or PREFLIGHT_SANITIZE_PY",
+            file=sys.stderr,
+        )
+        return 2
+
+    sp = subprocess.run(
+        [sys.executable, "-B", str(preflight), "--root", str(root), "--check-skill-decoupling"],
+        env=clean_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    print(sp.stdout, end="")
+    if sp.returncode != 0:
+        print("VERIFY FAILED (preflight_sanitize rejected repo)", file=sys.stderr)
+        return sp.returncode
+
+    print(f"VERIFY PASSED ({root.name}: budgets, leak guard, and decoupling checks clean)")
+    return 0
