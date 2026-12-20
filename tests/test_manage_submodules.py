@@ -91,6 +91,39 @@ class ManageSubmodulesTest(unittest.TestCase):
             errs_over = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=True, rules_max_bytes=10)
             self.assertTrue(any("rules/AGENTS.md size" in e for e in errs_over), errs_over)
 
+    def test_plugin_verifier_validates_kb_providers_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp)
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text('{"name": "demo"}\n', encoding="utf-8", newline="\n")
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+
+            good_kb = (
+                '{"schema_version": 1, "registry": "demo", "providers": ['
+                '{"id": "p1", "title": "T1", "unanchored_stop": "[BLOCKED_SPEC_UNANCHORED]", '
+                '"sources": [{"kind": "mcp_repo", "targets": ["org/repo"]}]}]}\n'
+            )
+            (plugin / "kb_providers.json").write_text(good_kb, encoding="utf-8", newline="\n")
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False), [])
+
+            bad_kb = (
+                '{"schema_version": 2, "registry": "", "providers": ['
+                '{"id": "p1", "title": "T1", "unanchored_stop": "STOP", '
+                '"sources": [{"kind": "unknown_kind"}]}, '
+                '{"id": "p1", "title": "", "unanchored_stop": "[BLOCKED_SPEC_UNANCHORED]", '
+                '"sources": []}]}\n'
+            )
+            (plugin / "kb_providers.json").write_text(bad_kb, encoding="utf-8", newline="\n")
+            errs = "\n".join(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False))
+            self.assertIn("schema_version must be 1", errs)
+            self.assertIn("registry must be a non-empty string", errs)
+            self.assertIn("duplicate provider id: p1", errs)
+            self.assertIn("unanchored_stop must be one of", errs)
+            self.assertIn("kind must be in", errs)
+            self.assertIn("sources must be a non-empty list", errs)
+
 
 if __name__ == "__main__":
     unittest.main()

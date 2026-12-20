@@ -29,6 +29,13 @@ BOUNDARY_STOP_TOKENS = (
     "[ESCALATE_TO_PLANNER]",
     "PARTIAL / UNVERIFIED",
 )
+KB_SOURCE_KINDS = {
+    "mcp_repo",
+    "mcp_tool",
+    "local_compile_db",
+    "local_script",
+    "workspace_glob",
+}
 _GIT_OVERRIDE_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -95,6 +102,61 @@ def _check_boundary_section(text: str, rel: str) -> list[str]:
     return []
 
 
+def _check_kb_providers(kb_path: Path) -> list[str]:
+    try:
+        data = json.loads(kb_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid kb_providers.json: {exc}"]
+    if not isinstance(data, dict):
+        return ["kb_providers.json root must be a JSON object"]
+
+    errs: list[str] = []
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != 1:
+        errs.append("kb_providers.json schema_version must be 1")
+    registry = data.get("registry")
+    if not isinstance(registry, str) or not registry.strip():
+        errs.append("kb_providers.json registry must be a non-empty string")
+    providers = data.get("providers")
+    if not isinstance(providers, list) or not providers:
+        errs.append("kb_providers.json providers must be a non-empty list")
+        return errs
+
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(providers):
+        if not isinstance(entry, dict):
+            errs.append(f"kb_providers.json providers[{idx}] must be an object")
+            continue
+        pid = entry.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            errs.append(f"kb_providers.json providers[{idx}] id must be a non-empty string")
+            pid_label = f"providers[{idx}]"
+        elif pid in seen_ids:
+            errs.append(f"kb_providers.json duplicate provider id: {pid}")
+            pid_label = pid
+        else:
+            seen_ids.add(pid)
+            pid_label = pid
+        title = entry.get("title")
+        if not isinstance(title, str) or not title.strip():
+            errs.append(f"kb_providers.json {pid_label} title must be a non-empty string")
+        stop = entry.get("unanchored_stop")
+        if stop not in BOUNDARY_STOP_TOKENS:
+            errs.append(
+                f"kb_providers.json {pid_label} unanchored_stop must be one of {BOUNDARY_STOP_TOKENS}"
+            )
+        sources = entry.get("sources")
+        if not isinstance(sources, list) or not sources:
+            errs.append(f"kb_providers.json {pid_label} sources must be a non-empty list")
+            continue
+        for sidx, src in enumerate(sources):
+            if not isinstance(src, dict) or src.get("kind") not in KB_SOURCE_KINDS:
+                errs.append(
+                    f"kb_providers.json {pid_label} sources[{sidx}] kind must be in {sorted(KB_SOURCE_KINDS)}"
+                )
+    return errs
+
+
 def check_repo(
     root: Path,
     *,
@@ -115,6 +177,10 @@ def check_repo(
                 json.loads(jp.read_text(encoding="utf-8"))
             except Exception as exc:
                 errors.append(f"invalid {json_name}: {exc}")
+
+    kb_path = root / "kb_providers.json"
+    if kb_path.is_file():
+        errors.extend(_check_kb_providers(kb_path))
 
     rules_dir = root / "rules"
     if allow_rules_agents_md:
