@@ -292,6 +292,47 @@ class ManageSubmodulesTest(unittest.TestCase):
                 errs_global,
             )
 
+    def test_plugin_verifier_validates_agents_markdown_and_surface_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "alpha"
+            plugin.mkdir(parents=True)
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text(
+                '{"name": "alpha", "disabled": true}\n', encoding="utf-8", newline="\n"
+            )
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+            agents_dir = plugin / "agents"
+            agents_dir.mkdir()
+            (agents_dir / "gate-auditor.md").write_text(
+                "---\n"
+                "name: gate-auditor\n"
+                "description: Clean-context read-only auditor.\n"
+                "subagent: true\n"
+                "mainAgent: false\n"
+                "tools: [read_file]\n"
+                "---\n\nAudit strictly.\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False), [])
+
+            summary = manage_submodules.summarize_always_on_surface(Path(tmp), expected=("alpha",))
+            self.assertEqual(summary["agent_count"], 1)
+            self.assertEqual(summary["ship_disabled_count"], 1)
+
+            (agents_dir / "bad.md").write_text(
+                "---\nname: wrong\ndescription: broken\n---\n\nBody.\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs = "\n".join(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False))
+            self.assertIn("frontmatter name 'wrong' != file stem 'bad'", errs)
+            self.assertIn("missing 'subagent: true'", errs)
+            self.assertIn("missing 'mainAgent: false'", errs)
+            self.assertIn("missing explicit 'tools:'", errs)
+
 
 if __name__ == "__main__":
     unittest.main()

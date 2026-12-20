@@ -155,6 +155,32 @@ def _check_frontmatter(text: str, rel: str, expected_name: str | None = None) ->
     return errs
 
 
+def _check_agent_markdown(text: str, rel: str, expected_name: str) -> list[str]:
+    actual_name, desc_val, parse_errs = parse_skill_frontmatter(text)
+    if parse_errs:
+        return [f"{err} in {rel}" for err in parse_errs]
+    errs: list[str] = []
+    if actual_name is None:
+        errs.append(f"frontmatter missing name in {rel}")
+    elif actual_name != expected_name:
+        errs.append(f"frontmatter name '{actual_name}' != file stem '{expected_name}' in {rel}")
+    if not desc_val:
+        errs.append(f"frontmatter missing description in {rel}")
+    elif len(desc_val) > SKILL_DESC_MAX_CHARS:
+        errs.append(
+            f"frontmatter description too long ({len(desc_val)} > {SKILL_DESC_MAX_CHARS} chars) in {rel}"
+        )
+    end = text.find("\n---\n", 4)
+    fm_lines = [line.strip() for line in text[4:end].splitlines()]
+    if not any(re.match(r"^subagent:\s*true$", ln) for ln in fm_lines):
+        errs.append(f"frontmatter missing 'subagent: true' in {rel}")
+    if not any(re.match(r"^mainAgent:\s*false$", ln) for ln in fm_lines):
+        errs.append(f"frontmatter missing 'mainAgent: false' in {rel}")
+    if not any(re.match(r"^tools:\s*\[?.+", ln) or ln == "tools:" for ln in fm_lines):
+        errs.append(f"frontmatter missing explicit 'tools:' in {rel}")
+    return errs
+
+
 def _check_skill_internal_links(root: Path, skill_md: Path, text: str, rel: str) -> list[str]:
     errs: list[str] = []
     seen: set[str] = set()
@@ -334,6 +360,13 @@ def check_repo(
             errors.extend(_check_skill_internal_links(root, skill_md, text, rel))
             if skill_md.parent.name not in exempt_boundary_skills:
                 errors.extend(_check_boundary_section(text, rel))
+
+    agents_dir = root / "agents"
+    if agents_dir.is_dir():
+        for agent_md in sorted(agents_dir.glob("*.md")):
+            rel = agent_md.relative_to(root).as_posix()
+            text = agent_md.read_text(encoding="utf-8", errors="replace")
+            errors.extend(_check_agent_markdown(text, rel, expected_name=agent_md.stem))
 
     ref_mds = list(root.glob("skills/*/references/*.md")) + list(root.glob("references/*.md"))
     for ref_md in sorted(ref_mds):

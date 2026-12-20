@@ -181,15 +181,28 @@ def summarize_always_on_surface(
     rules_bytes = 0
     skill_count = 0
     skill_desc_bytes = 0
+    agent_count = 0
+    ship_disabled_count = 0
     for sub in expected:
         sub_dir = root / sub
         if not sub_dir.is_dir():
             continue
+        pj = sub_dir / "plugin.json"
+        if pj.is_file():
+            try:
+                pj_data = json.loads(pj.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pj_data = None
+            if isinstance(pj_data, dict) and pj_data.get("disabled") is True:
+                ship_disabled_count += 1
         rules_dir = sub_dir / "rules"
         if rules_dir.is_dir():
             for rule_md in sorted(rules_dir.glob("*.md")):
                 if rule_md.is_file():
                     rules_bytes += rule_md.stat().st_size
+        agents_dir = sub_dir / "agents"
+        if agents_dir.is_dir():
+            agent_count += sum(1 for a in agents_dir.glob("*.md") if a.is_file())
         for skill_md in sorted(sub_dir.glob("skills/*/SKILL.md")):
             skill_count += 1
             _name, fm_desc, _errs = parse_skill_frontmatter(
@@ -214,6 +227,8 @@ def summarize_always_on_surface(
         "rules_bytes": rules_bytes,
         "skill_count": skill_count,
         "skill_desc_bytes": skill_desc_bytes,
+        "agent_count": agent_count,
+        "ship_disabled_count": ship_disabled_count,
         "local_mcp_servers": local_mcp_servers,
     }
 
@@ -225,6 +240,7 @@ def _print_always_on_summary(
     print(
         f"Always-On Surface: rules={s['rules_bytes']} B, "
         f"skills={s['skill_count']} ({s['skill_desc_bytes']}/{GLOBAL_SKILL_DESC_MAX_BYTES} B), "
+        f"agents={s['agent_count']}, ship_disabled={s['ship_disabled_count']}, "
         f"local_mcp_servers={s['local_mcp_servers']}"
     )
 
