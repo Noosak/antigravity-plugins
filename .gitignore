@@ -1,0 +1,20 @@
+# Whitelist tracked superproject files and the 9 Noosak/* Git submodules;
+# automatically ignore third-party Marketplace plugins and machine-local plugins (e.g. gitea-ops).
+/*
+!/.gitignore
+!/.gitmodules
+!/.githooks
+!/CONTRIBUTING.md
+!/LICENSE
+!/README.md
+!/scripts
+!/tests
+!/architecture-review
+!/formal-verification
+!/hardware-pcb-dev
+!/systems-lang-dev
+!/esp-idf-freertos-dev
+!/zephyr-linux-dev
+!/embedded-debug-re
+!/pstack-essentials
+!/global-skill-router

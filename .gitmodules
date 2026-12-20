@@ -1,0 +1,36 @@
+[submodule "architecture-review"]
+	path = architecture-review
+	url = ../architecture-review.git
+	branch = main
+[submodule "formal-verification"]
+	path = formal-verification
+	url = ../formal-verification.git
+	branch = main
+[submodule "hardware-pcb-dev"]
+	path = hardware-pcb-dev
+	url = ../hardware-pcb-dev.git
+	branch = main
+[submodule "systems-lang-dev"]
+	path = systems-lang-dev
+	url = ../systems-lang-dev.git
+	branch = main
+[submodule "esp-idf-freertos-dev"]
+	path = esp-idf-freertos-dev
+	url = ../esp-idf-freertos-dev.git
+	branch = main
+[submodule "zephyr-linux-dev"]
+	path = zephyr-linux-dev
+	url = ../zephyr-linux-dev.git
+	branch = main
+[submodule "embedded-debug-re"]
+	path = embedded-debug-re
+	url = ../embedded-debug-re.git
+	branch = main
+[submodule "pstack-essentials"]
+	path = pstack-essentials
+	url = ../pstack-essentials.git
+	branch = main
+[submodule "global-skill-router"]
+	path = global-skill-router
+	url = ../global-skill-router.git
+	branch = main

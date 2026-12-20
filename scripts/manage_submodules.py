@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Manage and fail-closed verify the 9 Noosak/* plugin Git submodules.
+
+Usage:
+    python scripts/manage_submodules.py status
+    python scripts/manage_submodules.py install-hooks
+    python scripts/manage_submodules.py verify [--offline]
+    python scripts/manage_submodules.py sync-pointers
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+_GIT_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+)
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Strip parent-hook GIT_* overrides so submodule commands read their own repo."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_VARS}
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_SUBMODULES = (
+    "architecture-review",
+    "formal-verification",
+    "hardware-pcb-dev",
+    "systems-lang-dev",
+    "esp-idf-freertos-dev",
+    "zephyr-linux-dev",
+    "embedded-debug-re",
+    "pstack-essentials",
+    "global-skill-router",
+)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        env=_clean_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def parse_gitmodules(text: str) -> dict[str, dict[str, str]]:
+    """Parse `.gitmodules` sections into `{section_name: {key: value}}`."""
+    entries: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        m_sec = re.match(r'^\[submodule\s+"([^"]+)"\]$', line)
+        if m_sec:
+            current = m_sec.group(1)
+            entries[current] = {}
+            continue
+        if current is not None and "=" in line:
+            k, v = line.split("=", 1)
+            entries[current][k.strip()] = v.strip()
+    return entries
+
+
+def parse_gitignore_whitelist(text: str) -> set[str]:
+    """Return top-level whitelisted paths (`!/<name>`) from `.gitignore`."""
+    allowed: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("!/") and "/" not in line[2:]:
+            allowed.add(line[2:])
+    return allowed
+
+
+def validate_gitmodules_and_gitignore(
+    gitmodules_text: str, gitignore_text: str, expected: tuple[str, ...] = EXPECTED_SUBMODULES
+) -> list[str]:
+    """Check expected submodules, portable relative URLs, branch, and whitelist parity."""
+    errors: list[str] = []
+    entries = parse_gitmodules(gitmodules_text)
+    whitelist = parse_gitignore_whitelist(gitignore_text)
+
+    if set(entries.keys()) != set(expected):
+        missing = sorted(set(expected) - set(entries.keys()))
+        extra = sorted(set(entries.keys()) - set(expected))
+        if missing:
+            errors.append(f".gitmodules missing submodules: {missing}")
+        if extra:
+            errors.append(f".gitmodules unexpected submodules: {extra}")
+
+    for name in expected:
+        if name not in whitelist:
+            errors.append(f".gitignore missing whitelist entry !/{name}")
+        meta = entries.get(name)
+        if not meta:
+            continue
+        want_url = f"../{name}.git"
+        if meta.get("path") != name:
+            errors.append(f".gitmodules {name} path={meta.get('path')!r}, expected {name!r}")
+        if meta.get("url") != want_url:
+            errors.append(f".gitmodules {name} url={meta.get('url')!r}, expected {want_url!r}")
+        if meta.get("branch") != "main":
+            errors.append(f".gitmodules {name} branch={meta.get('branch')!r}, expected 'main'")
+    return errors
+
+
+def _gitlink_sha(root: Path, name: str) -> str:
+    proc = _git(root, "ls-files", "--stage", "--", name)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ""
+    parts = proc.stdout.strip().split()
+    return parts[1] if len(parts) >= 2 and parts[0] == "160000" else ""
+
+
+def is_pushed_to_origin_main(sub_dir: Path) -> tuple[bool, str]:
+    """Return `(ok, reason)` checking HEAD is an ancestor of refs/remotes/origin/main."""
+    head = _git(sub_dir, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        return False, "missing HEAD"
+    ref = _git(sub_dir, "rev-parse", "--verify", "refs/remotes/origin/main")
+    if ref.returncode != 0:
+        return False, "missing refs/remotes/origin/main"
+    anc = _git(sub_dir, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main")
+    if anc.returncode != 0:
+        return False, "HEAD is not pushed to origin/main (dangling gitlink risk)"
+    return True, head.stdout.strip()[:7]
+
+
+def cmd_status(root: Path) -> int:
+    print(f"{'Submodule':<22} {'HEAD':<9} {'Link':<9} {'Tree':<7} {'Sync'}")
+    print("-" * 70)
+    for name in EXPECTED_SUBMODULES:
+        sub = root / name
+        if not sub.is_dir():
+            print(f"{name:<22} {'MISSING':<9} {'-':<9} {'-':<7} MISSING")
+            continue
+        head = _git(sub, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+        link_full = _gitlink_sha(root, name)
+        link = link_full[:7] if link_full else "(new)"
+        dirty = bool(_git(sub, "status", "--porcelain").stdout.strip())
+        tree = "DIRTY" if dirty else "clean"
+        ok, sync_msg = is_pushed_to_origin_main(sub)
+        sync = "pushed" if ok else sync_msg
+        if link_full and link != head:
+            sync += " [gitlink!=HEAD]"
+        print(f"{name:<22} {head:<9} {link:<9} {tree:<7} {sync}")
+    return 0
+
+
+def cmd_install_hooks(root: Path) -> int:
+    targets = [root, *(root / name for name in EXPECTED_SUBMODULES)]
+    for tgt in targets:
+        if not tgt.is_dir():
+            print(f"ERROR: missing directory {tgt}", file=sys.stderr)
+            return 1
+        proc = _git(tgt, "config", "core.hooksPath", ".githooks")
+        if proc.returncode != 0:
+            print(f"ERROR: failed to set hooksPath in {tgt}: {proc.stderr.strip()}", file=sys.stderr)
+            return proc.returncode
+        print(f"Configured core.hooksPath=.githooks for {tgt.name}")
+    return 0
+
+
+def cmd_verify(root: Path, offline: bool = False) -> int:
+    errors: list[str] = []
+    gm_path = root / ".gitmodules"
+    gi_path = root / ".gitignore"
+    if not gm_path.is_file():
+        errors.append("missing .gitmodules")
+    if not gi_path.is_file():
+        errors.append("missing .gitignore")
+    if gm_path.is_file() and gi_path.is_file():
+        errors.extend(
+            validate_gitmodules_and_gitignore(
+                gm_path.read_text(encoding="utf-8"),
+                gi_path.read_text(encoding="utf-8"),
+            )
+        )
+
+    for name in EXPECTED_SUBMODULES:
+        sub = root / name
+        if not sub.is_dir():
+            errors.append(f"missing submodule directory: {name}")
+            continue
+        dirty = _git(sub, "status", "--porcelain").stdout.strip()
+        if dirty:
+            errors.append(f"submodule {name} has uncommitted/untracked changes:\n{dirty}")
+        if not offline:
+            ok, msg = is_pushed_to_origin_main(sub)
+            if not ok:
+                errors.append(f"submodule {name}: {msg}")
+
+    if errors:
+        print("SUBMODULE VERIFY FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+
+    for name in EXPECTED_SUBMODULES:
+        sub_verify = root / name / "scripts" / "verify_plugin.py"
+        if not sub_verify.is_file():
+            print(f"SUBMODULE VERIFY FAILED: missing {sub_verify}", file=sys.stderr)
+            return 2
+        proc = subprocess.run(
+            [sys.executable, "-B", str(sub_verify)],
+            cwd=str(root / name),
+            env=_clean_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(proc.stdout, end="")
+            print(f"SUBMODULE VERIFY FAILED in {name}", file=sys.stderr)
+            return proc.returncode
+        summary = [ln for ln in proc.stdout.splitlines() if "VERIFY PASSED" in ln]
+        print(f"  [OK] {name}: {summary[-1] if summary else 'passed'}")
+
+    print(f"SUBMODULE VERIFY PASSED ({len(EXPECTED_SUBMODULES)}/{len(EXPECTED_SUBMODULES)} submodules clean)")
+    return 0
+
+
+def cmd_sync_pointers(root: Path) -> int:
+    rc = cmd_verify(root, offline=False)
+    if rc != 0:
+        return rc
+    proc = _git(root, "add", "--", *EXPECTED_SUBMODULES)
+    if proc.returncode != 0:
+        print(f"ERROR: git add failed: {proc.stderr.strip()}", file=sys.stderr)
+        return proc.returncode
+    print("Staged updated submodule gitlinks for commit.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Manage Noosak/* plugin Git submodules.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="Show submodule HEAD, gitlink, tree cleanliness, and sync")
+    sub.add_parser("install-hooks", help="Set core.hooksPath=.githooks on superproject and submodules")
+    p_ver = sub.add_parser("verify", help="Fail-closed verify all submodules and their gates")
+    p_ver.add_argument("--offline", action="store_true", help="Skip origin/main ancestor check")
+    sub.add_parser("sync-pointers", help="Verify pushed submodules and stage updated gitlinks")
+    args = parser.parse_args()
+
+    if args.cmd == "status":
+        return cmd_status(REPO_ROOT)
+    if args.cmd == "install-hooks":
+        return cmd_install_hooks(REPO_ROOT)
+    if args.cmd == "verify":
+        return cmd_verify(REPO_ROOT, offline=args.offline)
+    if args.cmd == "sync-pointers":
+        return cmd_sync_pointers(REPO_ROOT)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
