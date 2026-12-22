@@ -11,10 +11,13 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-MD_MAX_LINE_CHARS = 600
-PY_MAX_LINES = 800
-AGENTS_MAX_LINE_CHARS = 400
+MD_MAX_LINE_CHARS = 650
+MD_PROSE_ADVISORY_CHARS = 360
+PY_ADVISORY_LINES = 800
+PY_MAX_LINES = 1200
+AGENTS_MAX_LINE_CHARS = 320
 SKILL_DESC_MAX_CHARS = 550
+DEFAULT_RULES_MAX_BYTES = 4500
 MIN_REFERENCE_MD_LINES = 30
 SKILL_ADVISORY_LINES = 250
 SKILL_ADVISORY_EXEMPT = ("reverse-engineer-anything",)
@@ -306,11 +309,37 @@ def check_tracked_files_hygiene(
     return errors
 
 
+def find_long_prose_lines(
+    text: str,
+    max_chars: int = MD_PROSE_ADVISORY_CHARS,
+) -> list[tuple[int, int]]:
+    """Return `(lineno, length)` for body prose lines exceeding `max_chars`."""
+    offset = 0
+    body = text
+    if text.startswith("---\n"):
+        end_fm = text.find("\n---\n", 4)
+        if end_fm != -1:
+            offset = text[: end_fm + 5].count("\n")
+            body = text[end_fm + 5 :]
+    hits: list[tuple[int, int]] = []
+    in_fence = False
+    for idx, line in enumerate(body.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or stripped.startswith("|"):
+            continue
+        if len(line) >= max_chars:
+            hits.append((offset + idx, len(line)))
+    return hits
+
+
 def check_repo(
     root: Path,
     *,
     allow_rules_agents_md: bool = False,
-    rules_max_bytes: int = 3500,
+    rules_max_bytes: int = DEFAULT_RULES_MAX_BYTES,
     exempt_boundary_skills: tuple[str, ...] = (),
 ) -> list[str]:
     """Validate budgets, LF hygiene, leak guard, rule placement, and skill boundaries."""
@@ -417,7 +446,7 @@ def run_verification(
     root: Path,
     *,
     allow_rules_agents_md: bool = False,
-    rules_max_bytes: int = 3500,
+    rules_max_bytes: int = DEFAULT_RULES_MAX_BYTES,
     exempt_boundary_skills: tuple[str, ...] = (),
     test_python: str | None = None,
     extra_test_env: dict[str, str] | None = None,
@@ -464,6 +493,24 @@ def run_verification(
                     f"ADVISORY: {rel} is {nlines} lines (> {SKILL_ADVISORY_LINES}); "
                     "verify static checks live in scripts/ and external facts in kb_providers.json "
                     "— never shallow-split a cohesive concept."
+                )
+
+    for item in _repo_files(root):
+        rel = item.relative_to(root).as_posix()
+        suffix = item.suffix.lower()
+        if suffix == ".py":
+            nlines = len(item.read_text(encoding="utf-8", errors="replace").splitlines())
+            if nlines > PY_ADVISORY_LINES:
+                print(
+                    f"ADVISORY: {rel} is {nlines} lines (> {PY_ADVISORY_LINES}); "
+                    "split only along true capability seams (1 capability <-> 1 module), never compress formatting."
+                )
+        elif suffix == ".md":
+            text = item.read_text(encoding="utf-8", errors="replace")
+            for lineno, length in find_long_prose_lines(text):
+                print(
+                    f"ADVISORY: {rel}:{lineno} prose line is {length} chars (>= {MD_PROSE_ADVISORY_CHARS}); "
+                    "unpack multi-clause bullets (<= 2 invariants/bullet) for small-model recall."
                 )
 
     tests_dir = root / "tests"

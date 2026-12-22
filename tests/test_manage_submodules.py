@@ -333,6 +333,55 @@ class ManageSubmodulesTest(unittest.TestCase):
             self.assertIn("missing 'mainAgent: false'", errs)
             self.assertIn("missing explicit 'tools:'", errs)
 
+    def test_recalibrated_budgets_and_prose_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "beta"
+            plugin.mkdir(parents=True)
+            for name in ("README.md", "CONTRIBUTING.md", "LICENSE"):
+                (plugin / name).write_text("ok\n", encoding="utf-8", newline="\n")
+            (plugin / "plugin.json").write_text('{"name": "beta"}\n', encoding="utf-8", newline="\n")
+            (plugin / ".githooks").mkdir()
+            (plugin / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+
+            # 850-line .py passes (< 1200 hard cap); 1205-line .py fails.
+            mod = plugin / "tool.py"
+            mod.write_text("# line\n" * 850, encoding="utf-8", newline="\n")
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=False), [])
+            mod.write_text("# line\n" * 1205, encoding="utf-8", newline="\n")
+            errs_py = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=False)
+            self.assertTrue(any("1205 >= 1200 lines" in e for e in errs_py), errs_py)
+            mod.unlink()
+
+            # rules/AGENTS.md: default cap 4500 B and max line 320 chars.
+            rules_dir = plugin / "rules"
+            rules_dir.mkdir()
+            ag = rules_dir / "AGENTS.md"
+            ag.write_text(("a" * 200 + "\n") * 19 + "ok\n", encoding="utf-8", newline="\n")  # 3822 B
+            self.assertEqual(_plugin_verifier.check_repo(plugin, allow_rules_agents_md=True), [])
+            ag.write_text(("b" * 200 + "\n") * 23, encoding="utf-8", newline="\n")  # 4623 B
+            errs_sz = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=True)
+            self.assertTrue(any("rules/AGENTS.md size" in e for e in errs_sz), errs_sz)
+            ag.write_text("c" * 325 + "\n", encoding="utf-8", newline="\n")
+            errs_ln = _plugin_verifier.check_repo(plugin, allow_rules_agents_md=True)
+            self.assertTrue(any("max line 325 >= 320 chars" in e for e in errs_ln), errs_ln)
+
+        md = (
+            "---\n"
+            f"description: {'d' * 400}\n"
+            "---\n"
+            "\n"
+            "```text\n"
+            f"{'x' * 420}\n"
+            "```\n"
+            f"| h | {'t' * 420} |\n"
+            f"{'p' * 370}\n"
+            "~~~\n"
+            f"{'y' * 410}\n"
+            "~~~\n"
+            f"- {'q' * 365}\n"
+        )
+        self.assertEqual(_plugin_verifier.find_long_prose_lines(md), [(9, 370), (13, 367)])
+
 
 if __name__ == "__main__":
     unittest.main()
