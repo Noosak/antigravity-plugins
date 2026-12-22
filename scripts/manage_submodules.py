@@ -319,7 +319,12 @@ def verify_cross_plugin_integrity(
     return errors
 
 
-def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) -> int:
+def cmd_verify(
+    root: Path,
+    offline: bool = False,
+    check_gitlink: bool = True,
+    skip_child_tests: bool = False,
+) -> int:
     errors: list[str] = []
     gm_path = root / ".gitmodules"
     gi_path = root / ".gitignore"
@@ -332,6 +337,7 @@ def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) ->
             validate_gitmodules_and_gitignore(
                 gm_path.read_text(encoding="utf-8"),
                 gi_path.read_text(encoding="utf-8"),
+                expected=EXPECTED_SUBMODULES,
             )
         )
 
@@ -364,6 +370,14 @@ def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) ->
             print(f"  - {err}", file=sys.stderr)
         return 2
 
+    if skip_child_tests:
+        print(
+            f"SUBMODULE TOPOLOGY & PUSH VERIFY PASSED "
+            f"({len(EXPECTED_SUBMODULES)}/{len(EXPECTED_SUBMODULES)} submodules clean)"
+        )
+        _print_always_on_summary(root)
+        return 0
+
     for name in EXPECTED_SUBMODULES:
         sub_verify = root / name / "scripts" / "verify_plugin.py"
         if not sub_verify.is_file():
@@ -392,8 +406,8 @@ def cmd_verify(root: Path, offline: bool = False, check_gitlink: bool = True) ->
     return 0
 
 
-def cmd_sync_pointers(root: Path) -> int:
-    rc = cmd_verify(root, offline=False, check_gitlink=False)
+def cmd_sync_pointers(root: Path, full: bool = False) -> int:
+    rc = cmd_verify(root, offline=False, check_gitlink=False, skip_child_tests=not full)
     if rc != 0:
         return rc
     proc = _git(root, "add", "--", *EXPECTED_SUBMODULES)
@@ -420,7 +434,8 @@ def main() -> int:
     sub.add_parser("install-hooks", help="Set core.hooksPath=.githooks on superproject and submodules")
     p_ver = sub.add_parser("verify", help="Fail-closed verify all submodules and their gates")
     p_ver.add_argument("--offline", action="store_true", help="Skip origin/main ancestor check")
-    sub.add_parser("sync-pointers", help="Verify pushed submodules and stage updated gitlinks")
+    p_sync = sub.add_parser("sync-pointers", help="Verify pushed submodules and stage updated gitlinks")
+    p_sync.add_argument("--full", action="store_true", help="Also run every child verify_plugin.py")
     args = parser.parse_args()
 
     if args.cmd == "status":
@@ -430,7 +445,7 @@ def main() -> int:
     if args.cmd == "verify":
         return cmd_verify(REPO_ROOT, offline=args.offline)
     if args.cmd == "sync-pointers":
-        return cmd_sync_pointers(REPO_ROOT)
+        return cmd_sync_pointers(REPO_ROOT, full=args.full)
     return 2
 
 

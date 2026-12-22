@@ -382,6 +382,65 @@ class ManageSubmodulesTest(unittest.TestCase):
         )
         self.assertEqual(_plugin_verifier.find_long_prose_lines(md), [(9, 370), (13, 367)])
 
+    def test_cmd_sync_pointers_fast_topology_and_full_verify_contract(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "super"
+            bare = Path(tmp) / "alpha.git"
+            sub = root / "alpha"
+            git_env = _plugin_verifier.clean_git_env()
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "init", "-b", "main", str(root)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], env=git_env, check=True)
+            subprocess.run(["git", "init", "-b", "main", str(sub)], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub), "config", "user.name", "Test"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub), "config", "user.email", "t@example.com"], env=git_env, check=True)
+            (sub / "scripts").mkdir(parents=True)
+            (sub / "scripts" / "verify_plugin.py").write_text("print('VERIFY PASSED')\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(sub), "add", "-A"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub), "commit", "-m", "c1"], env=git_env, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "-C", str(sub), "remote", "add", "origin", str(bare)], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub), "push", "-u", "origin", "main"], env=git_env, check=True, stderr=subprocess.PIPE)
+            (root / ".gitmodules").write_text(
+                '[submodule "alpha"]\n\tpath = alpha\n\turl = ../alpha.git\n\tbranch = main\n',
+                encoding="utf-8", newline="\n",
+            )
+            (root / ".gitignore").write_text("/*\n!/.gitignore\n!/.gitmodules\n!/alpha\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(root), "add", ".gitmodules", ".gitignore", "alpha"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], env=git_env, check=True, stdout=subprocess.PIPE)
+
+            # Fast sync-pointers skips child verify_plugin.py subprocess calls.
+            with mock.patch.object(manage_submodules, "EXPECTED_SUBMODULES", ("alpha",)), \
+                 mock.patch.object(manage_submodules, "verify_cross_plugin_integrity", return_value=[]), \
+                 mock.patch.object(manage_submodules.subprocess, "run", wraps=subprocess.run) as wrap_fast:
+                self.assertEqual(manage_submodules.cmd_sync_pointers(root), 0)
+                self.assertFalse(any("verify_plugin.py" in " ".join(map(str, c.args[0])) for c in wrap_fast.call_args_list))
+
+            # Unpushed commit still fails closed even in fast mode.
+            (sub / "unpushed.txt").write_text("x\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(sub), "add", "unpushed.txt"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(sub), "commit", "-m", "c2"], env=git_env, check=True, stdout=subprocess.PIPE)
+            with mock.patch.object(manage_submodules, "EXPECTED_SUBMODULES", ("alpha",)), \
+                 mock.patch.object(manage_submodules, "verify_cross_plugin_integrity", return_value=[]):
+                self.assertEqual(manage_submodules.cmd_sync_pointers(root), 2)
+
+            # Dirty tree fails closed in fast mode.
+            (sub / "dirty.txt").write_text("d\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-C", str(sub), "push", "origin", "main"], env=git_env, check=True, stderr=subprocess.PIPE)
+            with mock.patch.object(manage_submodules, "EXPECTED_SUBMODULES", ("alpha",)), \
+                 mock.patch.object(manage_submodules, "verify_cross_plugin_integrity", return_value=[]):
+                self.assertEqual(manage_submodules.cmd_sync_pointers(root), 2)
+            (sub / "dirty.txt").unlink()
+
+            # Full cmd_verify (skip_child_tests=False) executes child verify_plugin.py.
+            with mock.patch.object(manage_submodules, "EXPECTED_SUBMODULES", ("alpha",)), \
+                 mock.patch.object(manage_submodules, "verify_cross_plugin_integrity", return_value=[]), \
+                 mock.patch.object(manage_submodules.subprocess, "run", wraps=subprocess.run) as wrap_run:
+                self.assertEqual(manage_submodules.cmd_verify(root, offline=False, check_gitlink=False, skip_child_tests=False), 0)
+                self.assertTrue(any("verify_plugin.py" in " ".join(map(str, c.args[0])) for c in wrap_run.call_args_list))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,13 +11,18 @@ this directory). Manages 9 portable `Noosak/*` Git submodules (`../<name>.git`,
 2. **Fetch first**: Run `git fetch origin && git status -sb` before editing or
    on status checks; report local, ahead, or behind state upfront.
 3. **Child first, then superproject**: Inside each modified child submodule,
-   run `diff_gate_triage.py --repo <child>` and `python -B scripts/verify_plugin.py`,
-   commit as `Noosak` noreply without skipping hooks, and `git push origin main`
-   **before** updating the superproject.
+   run `diff_gate_triage.py --repo "<literal_path>"` in its own command before
+   `git -C "<literal_path>" commit` (`PreToolUse` validates stamps before shell
+   execution and does not expand `$var` paths). Verify with
+   `python -B scripts/verify_plugin.py`, commit as `Noosak` noreply without
+   skipping hooks, and `git push origin main` **before** updating the superproject.
 4. **Sync gitlinks**: At the superproject root, run
-   `python -B scripts/manage_submodules.py sync-pointers`,
-   `diff_gate_triage.py --repo .`, `python -B scripts/verify_plugin.py`, commit,
-   and `git push origin main`. Never record an unpushed child SHA.
+   `python -B scripts/manage_submodules.py sync-pointers` (fast topology, push,
+   and cross-plugin check; pass `--full` if needed), then run
+   `diff_gate_triage.py --repo "<literal_path>"` in a separate command before
+   `git commit` (`.githooks/pre-commit` runs the full 9-submodule
+   `scripts/verify_plugin.py` suite once), and `git push origin main`. Never
+   record an unpushed child SHA.
 
 ## Context-Budget & Portability Iron Law
 
