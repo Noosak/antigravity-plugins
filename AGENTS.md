@@ -1,61 +1,78 @@
 # Antigravity Plugins Superproject Maintenance Rules
 
-Directory-scoped rules for `Noosak/antigravity-plugins` (0 B overhead outside
-this directory). Manages 9 portable `Noosak/*` Git submodules (`../<name>.git`,
-`branch = main`); Marketplace plugins and machine-local plugins (such as
-`gitea-ops`) stay excluded by the whitelist `.gitignore`.
+These rules apply only inside the `Noosak/antigravity-plugins` superproject root.
+They add zero always-on context outside this directory.
+The superproject tracks 9 portable `Noosak/*` Git submodules using relative URLs
+(`../<name>.git`, `branch = main`).
+Third-party Marketplace plugins and machine-local plugins stay ignored by `.gitignore`.
 
-## Two-Step Update Discipline
+## Parent-Only Boundary and Git Discipline
 
-1. **Edit in place**: Never use shadow copies or filesystem junctions.
-2. **Fetch first**: Run `git fetch origin && git status -sb` before editing or
-   on status checks; report local, ahead, or behind state upfront.
-3. **Child first, then superproject**: Inside each modified child submodule,
-   run `diff_gate_triage.py --repo "<literal_path>"` in its own command before
-   `git -C "<literal_path>" commit` (`PreToolUse` validates stamps before shell
-   execution and does not expand `$var` paths). Verify with
-   `python -B scripts/verify_plugin.py`, commit as `Noosak` noreply without
-   skipping hooks, and `git push origin main` **before** updating the superproject.
-4. **Sync gitlinks**: At the superproject root, run
-   `python -B scripts/manage_submodules.py sync-pointers` (fast topology, push,
-   and cross-plugin check; pass `--full` if needed), then run
-   `diff_gate_triage.py --repo "<literal_path>"` in a separate command before
-   `git commit` (`.githooks/pre-commit` runs the full 9-submodule
-   `scripts/verify_plugin.py` suite once), and `git push origin main`. Never
-   record an unpushed child SHA.
+- Edit files in place without shadow copies or filesystem junctions.
+- Run `git fetch origin && git status -sb` before editing or reporting status.
+- State local, ahead, behind, and dirty status upfront before making changes.
+- Keep Stage 1 changes inside parent directories (`bin/`, `config/`, `tools/`,
+  `.gitignore`, and root docs) and leave all 9 child submodules untouched.
+- For later child-submodule updates, run triage in its own command before committing
+  in that child repository.
+- Verify, commit under the `Noosak` noreply identity without skipping hooks, and
+  push `origin/main` in each modified child before updating superproject gitlinks.
+- Run `python -B scripts/manage_submodules.py sync-pointers` at the root, run triage
+  in a separate command, commit cleanly, and push `origin/main`.
+- Never record an unpushed child SHA in the superproject.
 
-## Context-Budget & Portability Iron Law
+## Five Stage-1 Foundation Pillars
 
-- Domain plugins (`formal-verification`, `hardware-pcb-dev`, `systems-lang-dev`,
-  `esp-idf-freertos-dev`, `zephyr-linux-dev`, `embedded-debug-re`,
-  `pstack-essentials`) MUST NOT contain `rules/*.md` (`0 B` always-on tax); put
-  domain guidance inside on-demand `skills/*/SKILL.md`.
-- Always-on caps: `architecture-review/rules/AGENTS.md < 4,500 B`,
-  `global-skill-router/rules/AGENTS.md < 2,000 B`, `< 320` chars/line (prefer
-  atomic sub-bullets over compressed telegraph prose).
-- All tracked files: `.md < 650` chars/line hard cap (for single-line GFM
-  tables/frontmatter) with `< 360` chars/line body prose target (`<= 2`
-  invariants/bullet); `.py > 800` lines advisory cohesion signal (`< 1,200`
-  lines hard ceiling, aligned with `CG-01`); strict LF (`\n`, zero `\r`); `0`
-  `preflight_sanitize.py --check-skill-decoupling` findings. Never track
-  `mcp_config.json`, `venvs/`, `.venv/`, or tokens.
+- **Native CST gate engine**: `tools/agy-gate` is a zero-runtime-dependency Rust
+  binary powered by `tree-sitter` for Rust, C, C++, Python, and Bash.
+  It parses syntax trees directly instead of relying on fragile regex heuristics.
+- **Standard frameworks and declarative gates**: Prefer native test runners such as
+  `cargo test`, `cargo nextest`, or `CMakePresets.json` with `CTest` alongside
+  declarative `.toml`, `.smt2`, and `.tla` configs.
+  Follow the touch-to-retire rule: when modifying an ad-hoc wrapper script, fold
+  its checks into a standard config instead of extending the script.
+- **RoPE Δ-hop decay and local `.agy.toml`**: Combine coarse extension routing from
+  `config/coarse_routes.toml` with repository-local `.agy.toml` overrides.
+  Weight context by graph distance, field peers, and lifecycle pairs so plugins
+  never hardcode repository-specific paths.
+- **Four-step mechanical anti-sycophancy loop**: Inspect diffs before commit to
+  catch four appeasement patterns: lint gags, error swallows, assertion weakening,
+  and shallow splits.
+  Fix root causes instead of silencing checks or shrinking assertions.
+- **Cognitive locality and focal projection**: Measure per-callable nesting depth,
+  disconnected state islands, scattered type methods, and deduplicated arity
+  instead of enforcing mechanical 800-line or 1200-line file-size hard fails.
+  Use `agy-gate focus` to emit model-tier slices of 120 lines (`Lite`), 240 lines
+  (`Standard`), or 400 lines (`Deep`) matching the active `modelName`.
 
-## Skill Evolution & Cohesion-First Anti-Drift Rules
+## Self-Maintenance and Self-Update Lifecycle
 
-- **3-Way Routing**: (a) static/syntax checks -> `diff_gate_triage.py` or
-  `_plugin_verifier.py`; (b) external specs, upstream repos & errata ->
-  `global-skill-router/kb_providers.json` (zero manual prose copy);
-  (c) semantic judgment & stop boundaries -> `SKILL.md`.
-- **1-Hop Concept Cohesion**: Hard-cap always-on `<user_rules>` and `<skills>`
-  `description:` (`<= 550` chars, `< 8,500 B` global), while keeping each
-  `SKILL.md` self-contained around one complete capability; forbid chopping one
-  concept into `< 30L` micro-reference `.md` shards (`1` standalone lookup table
-  or template <-> `1` reference file).
-- **De-Projectization & Paired Canary**: Generalize project post-mortems into
-  project-agnostic invariants and pair every detector/router change with `1`
-  positive trigger + `1` benign near-miss control (`test_golden_canary.py` must
-  stay `100%` recall / `0` false positives).
-- **`1-In, 1-Out` Anti-Accretion Compaction**: New post-mortem lessons must
-  either become executable script detectors or consolidate/replace lower-signal
-  prose clauses rather than stacking `5+` semicolon clauses onto existing
-  bullets or checklist cells.
+- **Immutable dual-OS launcher cache**: `bin/agy-gate-run` keys compiled binaries by
+  `.src_hash` so Windows and POSIX hosts rebuild automatically when `tools/agy-gate`
+  sources change.
+- **Pre-commit query and canary self-check**: Superproject commits compile all
+  `config/queries/*.scm` files and run paired positive and benign controls in
+  `config/canaries/core_gates.toml` to keep 100% recall and zero false positives.
+- **Four-way post-mortem intake valve**: Route every new lesson to its owning home
+  instead of appending clauses to existing bullets.
+  1. Put static syntax and diff checks into `tools/agy-gate` and `.scm` queries.
+  2. Put layer ranks, anchors, and proofs into declarative `.toml`, `.smt2`, or `.tla` files.
+  3. Put external spec and errata pointers into `global-skill-router/kb_providers.json`.
+  4. Put semantic judgment and stop boundaries into on-demand `SKILL.md` files.
+- **Plugin SPI roadmap**: Stage 2 introduces per-plugin `agy_plugin.toml` manifests
+  paired with `agy-gate plugin-audit` coupling checks.
+  Stage 1 keeps all 9 child submodules untouched while parent tooling stabilizes.
+
+## Context-Budget and Portability Rules
+
+- Domain plugins must not contain `rules/*.md` files.
+  Keep domain guidance inside on-demand `skills/*/SKILL.md` files.
+- Keep `architecture-review/rules/AGENTS.md` under 4,500 bytes and
+  `global-skill-router/rules/AGENTS.md` under 2,000 bytes.
+- Write plain, direct sentences in markdown bullets with fewer than 4 clause
+  separators per bullet and keep body lines readable under 360 characters.
+- Use strict LF (`\n`, zero `\r`) across all tracked text files.
+- Never track `mcp_config.json`, virtual environments, credentials, build caches,
+  or machine-local absolute paths.
+- Keep zero project-specific tokens outside the `banned_project_tokens` definition
+  line in `config/triage_rules.toml`.

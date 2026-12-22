@@ -8,8 +8,11 @@
 !/CONTRIBUTING.md
 !/LICENSE
 !/README.md
+!/bin
+!/config
 !/scripts
 !/tests
+!/tools
 !/architecture-review
 !/formal-verification
 !/hardware-pcb-dev
@@ -19,3 +22,7 @@
 !/embedded-debug-re
 !/pstack-essentials
 !/global-skill-router
+target/
+*.pdb
+*.pyc
+__pycache__/

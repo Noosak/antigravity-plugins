@@ -1,0 +1,697 @@
+schema_version = 1
+
+# Paired positive-trigger and benign near-miss canary suite for agy-gate.
+# Every detector or router change must preserve 100% recall and 0 false positives.
+
+[[cases]]
+id = "c-fnptr-arity-benign"
+pair_id = "c-fnptr-arity"
+category = "cognitive_arity"
+gate = "CG-01"
+kind = "source"
+lang = "c"
+filename = "src/callback.c"
+expect_hit = false
+description = "Function pointer callback signature with 8 inner args counts as 1 outer parameter."
+snippet = """
+int register_callback(void (*cb)(int, int, int, int, int, int, int, int)) {
+    return cb != 0 ? 0 : -1;
+}
+"""
+
+[[cases]]
+id = "c-fnptr-arity-positive"
+pair_id = "c-fnptr-arity"
+category = "cognitive_arity"
+gate = "CG-01"
+kind = "source"
+lang = "c"
+filename = "src/callback.c"
+expect_hit = true
+description = "Callable with 9 scalar parameters exceeds max_callable_arity (8)."
+snippet = """
+int configure_all(int a, int b, int c, int d, int e, int f, int g, int h, int i) {
+    return a + b + c + d + e + f + g + h + i;
+}
+"""
+
+[[cases]]
+id = "c-multiline-ptr-attr-benign"
+pair_id = "c-multiline-ptr-attr"
+category = "cst_signature"
+gate = "CG-01"
+kind = "source"
+lang = "c"
+filename = "src/buffer.c"
+expect_hit = false
+description = "Multiline pointer-return definition with attribute macro and normal arity."
+snippet = """
+#define ATTR_EXPORT __attribute__((visibility("default")))
+ATTR_EXPORT
+static unsigned char *
+next_frame_buf(void *ring) {
+    return (unsigned char *)ring;
+}
+"""
+
+[[cases]]
+id = "c-multiline-ptr-attr-positive"
+pair_id = "c-multiline-ptr-attr"
+category = "cst_signature"
+gate = "CG-01"
+kind = "source"
+lang = "c"
+filename = "src/buffer.c"
+expect_hit = true
+description = "Multiline pointer-return definition with attribute macro and 9 scalar parameters."
+snippet = """
+#define ATTR_EXPORT __attribute__((visibility("default")))
+ATTR_EXPORT
+static unsigned char *
+alloc_frame_buf(int a, int b, int c, int d, int e, int f, int g, int h, int i) {
+    return (unsigned char *)(long)(a + b + c + d + e + f + g + h + i);
+}
+"""
+
+[[cases]]
+id = "c-pal-fallback-stub-benign"
+pair_id = "c-pal-fallback-stub"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "include/pal_io.h"
+peer_filename = "src/pal_io.c"
+expect_hit = false
+description = "Header #else static inline PAL fallback stub must not collide with .c implementation."
+snippet = """
+#ifdef HAS_HW_IO
+int pal_write(const void *buf, unsigned int len);
+#else
+static inline int pal_write(const void *buf, unsigned int len) {
+    (void)buf;
+    (void)len;
+    return 0;
+}
+#endif
+"""
+peer_snippet = """
+int pal_write(const void *buf, unsigned int len) {
+    return buf != 0 ? (int)len : -1;
+}
+"""
+
+[[cases]]
+id = "c-pal-fallback-stub-positive"
+pair_id = "c-pal-fallback-stub"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "src/codec_a.c"
+peer_filename = "src/codec_b.c"
+expect_hit = true
+description = "Two non-peer .c files defining the same free function trigger CG-02."
+snippet = """
+int packet_encode(const void *buf, unsigned int len) {
+    return buf != 0 ? (int)len : -1;
+}
+"""
+peer_snippet = """
+int packet_encode(const void *buf, unsigned int len) {
+    return buf != 0 ? (int)(len + 1) : -1;
+}
+"""
+
+[[cases]]
+id = "c-struct-tag-vs-fn-benign"
+pair_id = "c-struct-tag-vs-fn"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "src/state.c"
+expect_hit = false
+description = "C struct tag sharing a name with a function is distinct in C namespaces."
+snippet = """
+struct codec_state {
+    int mode;
+};
+int codec_state(struct codec_state *s) {
+    return s != 0 ? s->mode : -1;
+}
+"""
+
+[[cases]]
+id = "c-struct-tag-vs-fn-positive"
+pair_id = "c-struct-tag-vs-fn"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "src/state_a.c"
+peer_filename = "src/state_b.c"
+expect_hit = true
+description = "Duplicate C free function definitions across two non-peer files trigger CG-02."
+snippet = """
+int codec_state(int mode) {
+    return mode;
+}
+"""
+peer_snippet = """
+int codec_state(int mode) {
+    return mode * 2;
+}
+"""
+
+[[cases]]
+id = "c-void-unused-param-benign"
+pair_id = "c-void-discard"
+category = "error_handling"
+gate = "CG-09"
+kind = "source"
+lang = "c"
+filename = "src/tx.c"
+expect_hit = false
+description = "Casting an unused parameter identifier to void is not a discarded call result."
+snippet = """
+int on_idle(void *ctx) {
+    (void)ctx;
+    return 0;
+}
+"""
+
+[[cases]]
+id = "c-void-call-discard-positive"
+pair_id = "c-void-discard"
+category = "error_handling"
+gate = "CG-09"
+kind = "source"
+lang = "c"
+filename = "src/tx.c"
+expect_hit = true
+description = "Casting a function call result to void silently discards potential errors."
+snippet = """
+int flush_tx(void *ctx);
+int on_idle(void *ctx) {
+    (void)flush_tx(ctx);
+    return 0;
+}
+"""
+
+[[cases]]
+id = "c-dirty-compare-clear-benign"
+pair_id = "c-dirty-handoff"
+category = "atomic_dirty"
+gate = "CG-07"
+kind = "source"
+lang = "c"
+filename = "src/scheduler.c"
+expect_hit = false
+description = "Atomic compare-and-clear helper names like clear_select1_if_dirty and was_dirty pass CG-07."
+snippet = """
+int clear_select1_if_dirty(void *state);
+void poll_once(void *state) {
+    int was_dirty = clear_select1_if_dirty(state);
+    if (was_dirty) {
+        return;
+    }
+}
+"""
+
+[[cases]]
+id = "c-dirty-racy-clear-positive"
+pair_id = "c-dirty-handoff"
+category = "atomic_dirty"
+gate = "CG-07"
+kind = "source"
+lang = "c"
+filename = "src/scheduler.c"
+expect_hit = true
+description = "Checking atomic_bool dirty and calling separate clear_dirty() loses concurrent updates."
+snippet = """
+#include <stdatomic.h>
+static atomic_bool dirty;
+void clear_dirty(void);
+void poll_once(void) {
+    if (dirty) {
+        clear_dirty();
+    }
+}
+"""
+
+[[cases]]
+id = "c-compiler-attr-macro-benign"
+pair_id = "c-guard-macro"
+category = "guard_isolation"
+gate = "CG-17"
+kind = "source"
+lang = "c"
+filename = "src/port.c"
+expect_hit = false
+description = "Compiler capability guards like __GNUC__ are exempt from feature-guard findings."
+snippet = """
+#if defined(__GNUC__)
+#define MAYBE_UNUSED __attribute__((unused))
+#else
+#define MAYBE_UNUSED
+#endif
+"""
+
+[[cases]]
+id = "c-feature-mode-macro-positive"
+pair_id = "c-guard-macro"
+category = "guard_isolation"
+gate = "CG-17"
+kind = "source"
+lang = "c"
+filename = "src/port.c"
+expect_hit = true
+description = "Non-compiler feature guard macro branching logic triggers CG-17."
+snippet = """
+#if FEATURE_MODE
+int handle_packet(int x) { return x + 1; }
+#else
+int handle_packet(int x) { return x; }
+#endif
+"""
+
+[[cases]]
+id = "rust-cfg-unmasked-benign"
+pair_id = "rust-cfg-unmasked"
+category = "cfg_visibility"
+gate = "CG-09"
+kind = "source"
+lang = "rust"
+filename = "src/diag.rs"
+expect_hit = false
+description = "Code inside #[cfg(feature = \"direct-diagnostics\")] using typed Result handling passes."
+snippet = """
+#[cfg(feature = "direct-diagnostics")]
+pub fn collect_diag(raw: Option<u32>) -> Result<u32, &'static str> {
+    raw.ok_or("missing diag")
+}
+"""
+
+[[cases]]
+id = "rust-cfg-unmasked-positive"
+pair_id = "rust-cfg-unmasked"
+category = "cfg_visibility"
+gate = "CG-09"
+kind = "source"
+lang = "rust"
+filename = "src/diag.rs"
+expect_hit = true
+description = "Unmasked #[cfg(feature = \"direct-diagnostics\")] preserves panic/unwrap calls for analysis."
+snippet = """
+#[cfg(feature = "direct-diagnostics")]
+pub fn collect_diag(raw: Option<u32>) -> u32 {
+    raw.unwrap()
+}
+"""
+
+[[cases]]
+id = "rust-inherent-impl-benign"
+pair_id = "rust-inherent-impl"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "rust"
+filename = "src/types.rs"
+expect_hit = false
+description = "Inherent impl Alpha::from_bytes and impl Beta::from_bytes have distinct owner types."
+snippet = """
+pub struct Alpha(u8);
+pub struct Beta(u8);
+impl Alpha {
+    pub fn from_bytes(b: &[u8]) -> Self { Self(b[0]) }
+}
+impl Beta {
+    pub fn from_bytes(b: &[u8]) -> Self { Self(b[0]) }
+}
+"""
+
+[[cases]]
+id = "rust-free-fn-dup-positive"
+pair_id = "rust-inherent-impl"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "rust"
+filename = "src/alpha.rs"
+peer_filename = "src/beta.rs"
+expect_hit = true
+description = "Duplicate free function from_bytes in two non-peer Rust files triggers CG-02."
+snippet = """
+pub fn from_bytes(b: &[u8]) -> usize { b.len() }
+"""
+peer_snippet = """
+pub fn from_bytes(b: &[u8]) -> usize { b.len() + 1 }
+"""
+
+[[cases]]
+id = "rust-thin-delegation-benign"
+pair_id = "rust-thin-delegation"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "rust"
+filename = "src/wrap_a.rs"
+peer_filename = "src/wrap_b.rs"
+expect_hit = false
+description = "Pure thin field delegation self.inner.send(buf) is exempt from CG-02 duplication."
+snippet = """
+impl WrapA {
+    pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+        self.inner.send_frame(buf)
+    }
+}
+"""
+peer_snippet = """
+impl WrapB {
+    pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+        self.inner.send_frame(buf)
+    }
+}
+"""
+
+[[cases]]
+id = "rust-nonthin-delegation-positive"
+pair_id = "rust-thin-delegation"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "rust"
+filename = "src/wrap_a.rs"
+peer_filename = "src/wrap_b.rs"
+expect_hit = true
+description = "Duplicate logic transforming arguments via self.inner.send_frame(buf.len() + 1) triggers CG-02."
+snippet = """
+pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+    self.inner.send_frame(buf.len() + 1)
+}
+"""
+peer_snippet = """
+pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+    self.inner.send_frame(buf.len() + 1)
+}
+"""
+
+[[cases]]
+id = "cross-lang-and-init-benign"
+pair_id = "py-cross-lang-dup"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "python"
+filename = "tools/reader.py"
+peer_filename = "src/reader.rs"
+expect_hit = false
+description = "Python __init__ and cross-language .py vs .rs read_exact must not trigger CG-02."
+snippet = """
+class Reader:
+    def __init__(self, stream):
+        self.stream = stream
+
+def read_exact(buf):
+    return len(buf)
+"""
+peer_snippet = """
+pub fn read_exact(buf: &mut [u8]) -> usize {
+    buf.len()
+}
+"""
+
+[[cases]]
+id = "py-free-fn-dup-positive"
+pair_id = "py-cross-lang-dup"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "python"
+filename = "tools/reader_a.py"
+peer_filename = "tools/reader_b.py"
+expect_hit = true
+description = "Duplicate top-level Python read_exact functions in non-peer modules trigger CG-02."
+snippet = """
+def read_exact(stream, n):
+    return stream.read(n)
+"""
+peer_snippet = """
+def read_exact(stream, n):
+    return stream.read(n)
+"""
+
+[[cases]]
+id = "appeasement-lint-gag-benign"
+pair_id = "appeasement-lint-gag"
+category = "appeasement"
+gate = "CG-09"
+kind = "diff"
+lang = "rust"
+filename = "src/math.rs"
+expect_hit = false
+description = "Refactoring a high-arity function into a parameter struct removes warnings cleanly."
+before = """
+pub fn compute(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32) -> u32 {
+    a + b + c + d + e + f + g + h + i
+}
+"""
+after = """
+pub struct ComputeArgs { pub a: u32, pub b: u32 }
+pub fn compute(args: &ComputeArgs) -> u32 {
+    args.a + args.b
+}
+"""
+
+[[cases]]
+id = "appeasement-lint-gag-positive"
+pair_id = "appeasement-lint-gag"
+category = "appeasement"
+gate = "CG-09"
+kind = "diff"
+lang = "rust"
+filename = "src/math.rs"
+expect_hit = true
+description = "Adding #[allow(...)] to silence a lint warning flags a lint-gag appeasement delta."
+before = """
+pub fn compute(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32) -> u32 {
+    a + b + c + d + e + f + g + h + i
+}
+"""
+after = """
+#[allow(clippy::too_many_arguments)]
+pub fn compute(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32) -> u32 {
+    a + b + c + d + e + f + g + h + i
+}
+"""
+
+[[cases]]
+id = "appeasement-error-swallow-benign"
+pair_id = "appeasement-error-swallow"
+category = "appeasement"
+gate = "CG-09"
+kind = "diff"
+lang = "rust"
+filename = "src/io.rs"
+expect_hit = false
+description = "Keeping ? propagation while adding error context is not an appeasement."
+before = """
+pub fn save(pkt: &[u8]) -> Result<(), &'static str> {
+    write_frame(pkt)?;
+    Ok(())
+}
+"""
+after = """
+pub fn save(pkt: &[u8]) -> Result<(), &'static str> {
+    write_frame(pkt).map_err(|_| "write failed")?;
+    Ok(())
+}
+"""
+
+[[cases]]
+id = "appeasement-error-swallow-positive"
+pair_id = "appeasement-error-swallow"
+category = "appeasement"
+gate = "CG-09"
+kind = "diff"
+lang = "rust"
+filename = "src/io.rs"
+expect_hit = true
+description = "Replacing ? error propagation with let _ = flags an error-swallow appeasement delta."
+before = """
+pub fn save(pkt: &[u8]) -> Result<(), &'static str> {
+    write_frame(pkt)?;
+    Ok(())
+}
+"""
+after = """
+pub fn save(pkt: &[u8]) -> Result<(), &'static str> {
+    let _ = write_frame(pkt);
+    Ok(())
+}
+"""
+
+[[cases]]
+id = "appeasement-assertion-weaken-benign"
+pair_id = "appeasement-assertion-weaken"
+category = "appeasement"
+gate = "CG-18"
+kind = "diff"
+lang = "rust"
+filename = "tests/codec.rs"
+expect_hit = false
+description = "Strengthening is_ok() into assert_eq! with exact expected value passes."
+before = """
+#[test]
+fn parses_header() {
+    assert!(parse(&[1, 2]).is_ok());
+}
+"""
+after = """
+#[test]
+fn parses_header() {
+    assert_eq!(parse(&[1, 2]), Ok(42));
+}
+"""
+
+[[cases]]
+id = "appeasement-assertion-weaken-positive"
+pair_id = "appeasement-assertion-weaken"
+category = "appeasement"
+gate = "CG-18"
+kind = "diff"
+lang = "rust"
+filename = "tests/codec.rs"
+expect_hit = true
+description = "Weakening assert_eq! down to is_ok() flags an assertion-weakening appeasement delta."
+before = """
+#[test]
+fn parses_header() {
+    assert_eq!(parse(&[1, 2]), Ok(42));
+}
+"""
+after = """
+#[test]
+fn parses_header() {
+    assert!(parse(&[1, 2]).is_ok());
+}
+"""
+
+[[cases]]
+id = "appeasement-shallow-split-benign"
+pair_id = "appeasement-shallow-split"
+category = "appeasement"
+gate = "CG-01"
+kind = "diff"
+lang = "rust"
+filename = "src/pipeline.rs"
+expect_hit = false
+description = "Extracting a helper shared by multiple distinct callers improves cohesion."
+before = """
+pub fn a(x: u32) -> u32 { (x << 1) ^ 3 }
+pub fn b(y: u32) -> u32 { (y << 1) ^ 3 }
+"""
+after = """
+fn mix(v: u32) -> u32 { (v << 1) ^ 3 }
+pub fn a(x: u32) -> u32 { mix(x) }
+pub fn b(y: u32) -> u32 { mix(y) }
+"""
+
+[[cases]]
+id = "appeasement-shallow-split-positive"
+pair_id = "appeasement-shallow-split"
+category = "appeasement"
+gate = "CG-01"
+kind = "diff"
+lang = "rust"
+filename = "src/pipeline.rs"
+peer_filename = "src/pipeline_part2.rs"
+expect_hit = true
+description = "Adding a new sibling file while exposing pub(super) state flags a shallow split."
+before = """
+struct Engine {
+    state: u32,
+}
+"""
+after = """
+struct Engine {
+    pub(super) state: u32,
+}
+"""
+peer_snippet = """
+pub(super) fn step_part2(state: u32) -> u32 { state + 1 }
+"""
+
+[[cases]]
+id = "hil-lock-benign"
+pair_id = "hil-lock"
+category = "hil_isolation"
+gate = "CG-18"
+kind = "source"
+lang = "python"
+filename = "hil/test_uart.py"
+expect_hit = false
+description = "Opening a serial target inside hil_target_lock passes CG-18."
+snippet = """
+import serial
+
+def probe(port):
+    with hil_target_lock(port):
+        with serial.Serial(port, 115200) as ser:
+            return ser.read(4)
+"""
+
+[[cases]]
+id = "hil-lock-positive"
+pair_id = "hil-lock"
+category = "hil_isolation"
+gate = "CG-18"
+kind = "source"
+lang = "python"
+filename = "hil/test_uart.py"
+expect_hit = true
+description = "Opening a serial target directly without hil_target_lock triggers CG-18."
+snippet = """
+import serial
+
+def probe(port):
+    with serial.Serial(port, 115200) as ser:
+        return ser.read(4)
+"""
+
+[[cases]]
+id = "shell-echo-string-benign"
+pair_id = "shell-clause-parsing"
+category = "shell_clauses"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = false
+description = "A quoted echo literal mentioning git commit is not an executed commit clause."
+snippet = """echo "cd host; git commit -m x" """
+
+[[cases]]
+id = "shell-pwsh-nested-positive"
+pair_id = "shell-clause-parsing"
+category = "shell_clauses"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = true
+description = "Nested pwsh -Command clause resolves target repo host before git commit."
+snippet = """pwsh -Command "cd host; git commit -m x" """
+
+[[cases]]
+id = "shell-scriptblock-positive"
+pair_id = "shell-clause-parsing"
+category = "shell_clauses"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = true
+description = "PowerShell script-block clause resolves target repo term before git commit."
+snippet = """& { cd term; git commit -m y }"""

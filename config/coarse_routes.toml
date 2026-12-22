@@ -1,0 +1,79 @@
+schema_version = 1
+max_rules = 12
+
+[[routes]]
+id = "rust-c-cpp"
+extensions = [".rs", ".c", ".cc", ".cpp", ".h", ".hpp"]
+skill = "rust-c-cpp-engineering"
+mcp_hint = "serena"
+
+[[routes]]
+id = "tla-model"
+extensions = [".tla", ".cfg"]
+skill = "protocol-model-checking"
+
+[[routes]]
+id = "smt-proof"
+extensions = [".smt2"]
+skill = "smt-proof-z3"
+mcp_hint = "z3_smt"
+
+[[routes]]
+id = "esp-idf-manifest"
+filenames = ["sdkconfig", "sdkconfig.defaults", "idf_component.yml", "Kconfig.projbuild"]
+globs = ["sdkconfig*"]
+skill = "esp-idf-dev"
+mcp_hint = "espressif_docs"
+
+[[routes]]
+id = "zephyr-manifest"
+extensions = [".dts", ".dtsi", ".overlay"]
+filenames = ["prj.conf", "west.yml"]
+skill = "zephyr-dev"
+mcp_hint = "zephyr_docs"
+
+[[routes]]
+id = "kicad-design"
+extensions = [".kicad_sch", ".kicad_pcb", ".kicad_dru", ".kicad_pro", ".kicad_sym", ".kicad_mod"]
+skill = "kicad-audit-gate"
+
+[[routes]]
+id = "spice-rf"
+extensions = [".cir", ".sp", ".s1p", ".s2p", ".s4p", ".s8p"]
+skill = "pcb-cross-verification"
+
+[[routes]]
+id = "hw-spec"
+globs = ["spec/*.yaml", "spec/*/*.yaml", "datasheets/*.pdf"]
+skill = "hardware-architecture"
+
+[[routes]]
+id = "adr-arch"
+globs = ["docs/adr/*.md", "adr/*.md"]
+skill = "systems-architecture"
+
+[[routes]]
+id = "bench-perf"
+globs = ["**/bench*", "**/perf*", "**/live-bench/**"]
+skill = "benchmark-checklist"
+
+[[routes]]
+id = "sim-hil"
+globs = ["**/sim/**", "**/cosim/**", "**/hil/**"]
+skill = "simulation-testing"
+
+[query_routes]
+architecture = ["systems-architecture", "blast-radius"]
+formal = ["formal-verification", "smt-proof-z3", "protocol-model-checking"]
+z3 = ["smt-proof-z3"]
+tla = ["protocol-model-checking"]
+esp-idf = ["esp-idf-dev", "freertos-dev"]
+freertos = ["freertos-dev", "esp-idf-dev"]
+zephyr = ["zephyr-dev"]
+linux = ["linux-dev"]
+usb = ["embedded-usb-debug"]
+hardware = ["hardware-architecture", "pcb-cross-verification"]
+kicad = ["kicad-audit-gate"]
+spice = ["pcb-cross-verification"]
+benchmark = ["benchmark-checklist"]
+simulation = ["simulation-testing"]

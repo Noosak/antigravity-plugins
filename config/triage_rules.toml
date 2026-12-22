@@ -1,0 +1,109 @@
+schema_version = 1
+
+banned_project_tokens = ["A2DP", "OpenA2DP", "WDAP", "engineering-howto", "aptx-linux", "usbip-win"]
+
+compiler_capability_macros = ["__GNUC__", "__clang__", "_MSC_VER", "__cplusplus", "__STDC_VERSION__", "__has_attribute", "__has_builtin"]
+
+boilerplate_symbols = ["default", "fmt", "drop", "clone", "new", "from", "into", "display", "debug", "eq", "hash", "ord", "main", "setup", "teardown", "reset"]
+
+[thresholds]
+max_skills = 3
+max_stdout_bytes = 4096
+max_samples_per_group = 3
+max_callable_nesting = 5
+max_callable_arity = 8
+max_pub_super_fields = 6
+rope_decay_gamma = 0.5
+anti_telegraph_max_clauses = 4
+audit_shard_max_gates = 3
+stamp_ttl_seconds = 1800
+
+[[gates]]
+id = "CG-01"
+title = "Cognitive locality and module cohesion"
+checklist = "Check per-callable nesting depth, disconnected state islands, scattered type methods, and deduplicated high-arity callables. Ignore function-pointer signature arity and do not enforce mechanical 800-line or 1200-line hard-fail caps."
+
+[[gates]]
+id = "CG-02"
+title = "Single authoritative definition"
+checklist = "Prevent duplicate callable definitions within the same language namespace family. Exempt thin field delegation, inherent methods on distinct receiver types, header #else static inline fallbacks, and sibling backend peers."
+
+[[gates]]
+id = "CG-03"
+title = "ABI and conditional-guard isolation"
+checklist = "Isolate foreign ABI declarations, platform branches, and feature guards behind dedicated boundary modules. Size authentication and threat-model controls proportionally to the exposed boundary."
+
+[[gates]]
+id = "CG-04"
+title = "Layer rank and dependency DAG"
+checklist = "Enforce declared architecture layer ranks in declarative config. Reject cyclic imports and upward dependencies across layer boundaries."
+
+[[gates]]
+id = "CG-05"
+title = "Pool and slot ownership"
+checklist = "Bound resource pools and track slot ownership explicitly. Enforce capacity limits at admission without silent over-allocation."
+
+[[gates]]
+id = "CG-06"
+title = "Drain-before-free teardown"
+checklist = "Drain in-flight work, timers, and callbacks before freeing backing buffers or handles. Avoid abrupt process aborts inside library or shutdown paths."
+
+[[gates]]
+id = "CG-07"
+title = "Epoch fencing and atomic dirty handoff"
+checklist = "Fence reused slots and handles with generation epochs so stale completions are rejected. Use atomic compare-and-clear semantics for dirty flags instead of non-atomic check-then-clear sequences."
+
+[[gates]]
+id = "CG-08"
+title = "Atomic rollback and state symmetry"
+checklist = "Pair acquire and connect transitions with symmetric release and cleanup paths. Roll back partial mutations on failure so state remains consistent."
+
+[[gates]]
+id = "CG-09"
+title = "Typed error taxonomy and explicit handling"
+checklist = "Return typed errors across boundaries and handle fallible results explicitly. Do not discard call return values with (void)call() or silence failures using lint gags or dropped errors."
+
+[[gates]]
+id = "CG-10"
+title = "Bounded data plane and O(1) scaling"
+checklist = "Keep steady-state data paths allocation-free, lock-bounded, and O(1) per item. Avoid unbounded task spawning or dynamic heap growth inside hot loops."
+
+[[gates]]
+id = "CG-11"
+title = "Monotonic clocks and timebase hygiene"
+checklist = "Use monotonic clocks for deadlines, intervals, and elapsed-time budgets. Reserve wall-clock APIs for timestamps meant for display or persisted logs."
+
+[[gates]]
+id = "CG-12"
+title = "Deadlock freedom and lock ordering"
+checklist = "Enforce a strict lock acquisition order across shared state. Drop locks before invoking external callbacks or blocking I/O to avoid inversions."
+
+[[gates]]
+id = "CG-13"
+title = "Non-brittle timeouts and retry bounds"
+checklist = "Derive timeouts from measured physical or protocol budgets rather than brittle tiny literals. Bound every retry loop with explicit backoff and termination criteria."
+
+[[gates]]
+id = "CG-14"
+title = "Capability negotiation and version skew"
+checklist = "Negotiate protocol features and schema versions explicitly at connect or load time. Fail closed with actionable diagnostics when required capabilities are missing."
+
+[[gates]]
+id = "CG-15"
+title = "Minimal dependencies per profile contract"
+checklist = "Keep dependency additions proportional to the active profile contract while honoring explicit workspace AGENTS.md stage exemptions. Remove unused crates and packages."
+
+[[gates]]
+id = "CG-16"
+title = "Distinct stripped deliverables"
+checklist = "Confirm release artifacts build cleanly, are stripped as required by policy, and represent distinct deliverables without stale copies."
+
+[[gates]]
+id = "CG-17"
+title = "Native test frameworks and declarative gates"
+checklist = "Run native test frameworks such as cargo test, cargo nextest, or CMakePresets.json with CTest alongside declarative TOML, SMT2, and TLA+ configs. Retire touched ad-hoc wrapper scripts into standard configs, and keep non-compiler feature macros out of generic modules."
+
+[[gates]]
+id = "CG-18"
+title = "Deterministic isolation, HIL lock, and doc parity"
+checklist = "Isolate tests deterministically, acquire the target lockfile before hardware access, and perform read-back verification after writes. Keep assertions NDEBUG-safe and synchronize anchored documentation constants."
