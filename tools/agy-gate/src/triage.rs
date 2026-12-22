@@ -1,11 +1,12 @@
 use crate::cst;
 use crate::graph_rope;
 use crate::types::{
-    AppeasementKind, AuditShard, CoarseRoutesConfig, CognitiveReport, FocalSlice, GateFinding,
-    Lang, LocalAgyConfig, ModelTier, ParsedFile, RopeContext, RoutedSkill, TriageConfig,
-    TriageReport, TriageThresholds, WeightedRoute,
+    AppeasementDelta, AppeasementKind, AuditShard, CoarseRoutesConfig, CognitiveReport,
+    DeclarativeRuleSpec, FocalSlice, GateFinding, GateRuleSpec, Lang, LocalAgyConfig, ModelTier,
+    ParsedFile, PluginSpiManifest, RopeContext, RoutedSkill, RuleScope, TriageConfig, TriageReport,
+    TriageThresholds, WeightedRoute,
 };
-use globset::{Glob, GlobSetBuilder};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STAMP_DIR_NAME: &str = "agy_triage_stamps";
-
+const AUDIT_SHARD_MAX_BYTES: usize = 6144;
+const AUDIT_INDEX_MAX_BYTES: usize = 16384;
 const SKIP_SCAN_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -25,6 +27,7 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "__pycache__",
     ".cargo",
 ];
+const SKIP_PLUGIN_DIRS: &[&str] = &["config", "tools", "scripts", "bin"];
 
 #[derive(Debug, Clone)]
 pub struct TriageArgs {
@@ -34,6 +37,7 @@ pub struct TriageArgs {
     pub query: Option<String>,
     pub json: bool,
     pub audit_pack: bool,
+    pub shard: Option<usize>,
     pub tier: Option<String>,
     pub config_dir: Option<PathBuf>,
     pub fail_on_triggers: bool,
@@ -58,6 +62,41 @@ pub struct TriageStamp {
     pub content_digest: String,
     #[serde(default)]
     pub routed_skills: Vec<RoutedSkill>,
+    #[serde(default)]
+    pub unresolved_appeasements: usize,
+    #[serde(default)]
+    pub triggered_gates: Vec<String>,
+    #[serde(default)]
+    pub co_mutated_contracts: Vec<String>,
+    #[serde(default)]
+    pub findings_total: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StampReceipt {
+    pub routed_skills: Vec<RoutedSkill>,
+    pub unresolved_appeasements: usize,
+    pub triggered_gates: Vec<String>,
+    pub co_mutated_contracts: Vec<String>,
+    pub findings_total: usize,
+    pub ttl_hint: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastModelRecord {
+    pub model_name: String,
+    #[serde(default)]
+    pub ts: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyOverrides {
+    pub policy_files: Vec<String>,
+    pub exempt_gates: BTreeMap<String, String>,
+    pub push_on_commit: Option<bool>,
+    pub allow_appeasements: Vec<String>,
+    pub hot_paths: Vec<String>,
+    pub disable_rules: BTreeSet<String>,
 }
 
 fn default_stamp_ttl_field() -> u64 {
@@ -65,87 +104,126 @@ fn default_stamp_ttl_field() -> u64 {
 }
 
 pub fn parse_triage_args(args: &[String]) -> Result<TriageArgs, String> {
-    let mut repo = PathBuf::from(".");
-    let mut base = None;
-    let mut all_files = false;
-    let mut query = None;
-    let mut json = false;
-    let mut audit_pack = false;
-    let mut tier = None;
-    let mut config_dir = None;
-    let mut fail_on_triggers = false;
-    let mut no_stamp = false;
-
+    let mut out = TriageArgs {
+        repo: PathBuf::from("."),
+        base: None,
+        all_files: false,
+        query: None,
+        json: false,
+        audit_pack: false,
+        shard: None,
+        tier: None,
+        config_dir: None,
+        fail_on_triggers: false,
+        no_stamp: false,
+    };
     let mut i = 0;
     while i < args.len() {
-        let arg = args[i].as_str();
-        if let Some(val) = arg.strip_prefix("--repo=") {
-            repo = PathBuf::from(val);
-        } else if let Some(val) = arg.strip_prefix("--base=") {
-            base = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--query=") {
-            query = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--tier=") {
-            tier = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--config-dir=") {
-            config_dir = Some(PathBuf::from(val));
-        } else {
-            match arg {
-                "--repo" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--repo requires a path argument")?;
-                    repo = PathBuf::from(v);
-                }
-                "--base" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--base requires a revision argument")?;
-                    base = Some(v.clone());
-                }
-                "--all-files" => all_files = true,
-                "--query" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--query requires a text argument")?;
-                    query = Some(v.clone());
-                }
-                "--json" => json = true,
-                "--audit-pack" => audit_pack = true,
-                "--tier" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or("--tier requires lite|standard|deep")?;
-                    validate_tier_flag(v)?;
-                    tier = Some(v.clone());
-                }
-                "--config-dir" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--config-dir requires a path argument")?;
-                    config_dir = Some(PathBuf::from(v));
-                }
-                "--fail-on-triggers" => fail_on_triggers = true,
-                "--no-stamp" => no_stamp = true,
-                other => return Err(format!("unknown triage argument: {other}")),
-            }
-        }
-        i += 1;
+        i = parse_one_triage_arg(args, i, &mut out)?;
     }
-
-    if let Some(ref t) = tier {
+    if let Some(ref t) = out.tier {
         validate_tier_flag(t)?;
     }
+    if out.shard.is_some() {
+        out.audit_pack = true;
+    }
+    Ok(out)
+}
 
-    Ok(TriageArgs {
-        repo,
-        base,
-        all_files,
-        query,
-        json,
-        audit_pack,
-        tier,
-        config_dir,
-        fail_on_triggers,
-        no_stamp,
-    })
+fn parse_one_triage_arg(args: &[String], i: usize, out: &mut TriageArgs) -> Result<usize, String> {
+    let arg = args[i].as_str();
+    if let Some(v) = arg.strip_prefix("--repo=") {
+        out.repo = PathBuf::from(v);
+        return Ok(i + 1);
+    }
+    if let Some(v) = arg.strip_prefix("--base=") {
+        out.base = Some(v.to_string());
+        return Ok(i + 1);
+    }
+    if let Some(v) = arg.strip_prefix("--query=") {
+        out.query = Some(v.to_string());
+        return Ok(i + 1);
+    }
+    if let Some(v) = arg.strip_prefix("--tier=") {
+        out.tier = Some(v.to_string());
+        return Ok(i + 1);
+    }
+    if let Some(v) = arg.strip_prefix("--config-dir=") {
+        out.config_dir = Some(PathBuf::from(v));
+        return Ok(i + 1);
+    }
+    if let Some(v) = arg.strip_prefix("--shard=") {
+        out.shard = Some(parse_shard_id(v)?);
+        return Ok(i + 1);
+    }
+    match arg {
+        "--repo" => {
+            out.repo = PathBuf::from(next_arg(args, i, "--repo requires a path argument")?);
+            Ok(i + 2)
+        }
+        "--base" => {
+            out.base = Some(next_arg(args, i, "--base requires a revision argument")?.clone());
+            Ok(i + 2)
+        }
+        "--query" => {
+            out.query = Some(next_arg(args, i, "--query requires a text argument")?.clone());
+            Ok(i + 2)
+        }
+        "--tier" => {
+            let v = next_arg(args, i, "--tier requires lite|standard|deep")?;
+            validate_tier_flag(v)?;
+            out.tier = Some(v.clone());
+            Ok(i + 2)
+        }
+        "--config-dir" => {
+            out.config_dir = Some(PathBuf::from(next_arg(
+                args,
+                i,
+                "--config-dir requires a path argument",
+            )?));
+            Ok(i + 2)
+        }
+        "--shard" => {
+            let v = next_arg(args, i, "--shard requires a 1-based shard id")?;
+            out.shard = Some(parse_shard_id(v)?);
+            Ok(i + 2)
+        }
+        "--all-files" => {
+            out.all_files = true;
+            Ok(i + 1)
+        }
+        "--json" => {
+            out.json = true;
+            Ok(i + 1)
+        }
+        "--audit-pack" => {
+            out.audit_pack = true;
+            Ok(i + 1)
+        }
+        "--fail-on-triggers" => {
+            out.fail_on_triggers = true;
+            Ok(i + 1)
+        }
+        "--no-stamp" => {
+            out.no_stamp = true;
+            Ok(i + 1)
+        }
+        other => Err(format!("unknown triage argument: {other}")),
+    }
+}
+
+fn next_arg<'a>(args: &'a [String], i: usize, err: &str) -> Result<&'a String, String> {
+    args.get(i + 1).ok_or_else(|| err.to_string())
+}
+
+fn parse_shard_id(raw: &str) -> Result<usize, String> {
+    let id = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --shard '{raw}'; expected positive integer"))?;
+    if id == 0 {
+        return Err("invalid --shard '0'; shard ids are 1-based".to_string());
+    }
+    Ok(id)
 }
 
 fn validate_tier_flag(t: &str) -> Result<(), String> {
@@ -161,54 +239,54 @@ pub fn parse_focus_args(args: &[String]) -> Result<FocusArgs, String> {
     let mut symbol: Option<String> = None;
     let mut tier: Option<String> = None;
     let mut json = false;
-
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(val) = arg.strip_prefix("--repo=") {
-            repo = PathBuf::from(val);
-        } else if let Some(val) = arg.strip_prefix("--file=") {
-            file = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--symbol=") {
-            symbol = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--tier=") {
-            tier = Some(val.to_string());
+        if let Some(v) = arg.strip_prefix("--repo=") {
+            repo = PathBuf::from(v);
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--file=") {
+            file = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--symbol=") {
+            symbol = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--tier=") {
+            tier = Some(v.to_string());
+            i += 1;
         } else {
             match arg {
                 "--repo" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--repo requires a path argument")?;
-                    repo = PathBuf::from(v);
+                    repo = PathBuf::from(next_arg(args, i, "--repo requires a path argument")?);
+                    i += 2;
                 }
                 "--file" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--file requires a relative path")?;
-                    file = Some(v.clone());
+                    file = Some(next_arg(args, i, "--file requires a relative path")?.clone());
+                    i += 2;
                 }
                 "--symbol" => {
-                    i += 1;
-                    let v = args
-                        .get(i)
-                        .ok_or("--symbol requires a symbol name or line number")?;
-                    symbol = Some(v.clone());
+                    symbol = Some(
+                        next_arg(args, i, "--symbol requires a symbol name or line number")?.clone(),
+                    );
+                    i += 2;
                 }
                 "--tier" => {
-                    i += 1;
-                    let v = args.get(i).ok_or("--tier requires lite|standard|deep")?;
+                    let v = next_arg(args, i, "--tier requires lite|standard|deep")?;
                     validate_tier_flag(v)?;
                     tier = Some(v.clone());
+                    i += 2;
                 }
-                "--json" => json = true,
+                "--json" => {
+                    json = true;
+                    i += 1;
+                }
                 other => return Err(format!("unknown focus argument: {other}")),
             }
         }
-        i += 1;
     }
-
     if let Some(ref t) = tier {
         validate_tier_flag(t)?;
     }
-
     Ok(FocusArgs {
         repo,
         file: file.ok_or("focus requires --file <rel>")?,
@@ -221,7 +299,7 @@ pub fn parse_focus_args(args: &[String]) -> Result<FocusArgs, String> {
 pub fn run_cli(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: agy-gate triage [--repo <path>] [--base <rev>] [--all-files] [--query <text>] [--json] [--audit-pack] [--tier <lite|standard|deep>] [--config-dir <path>] [--fail-on-triggers] [--no-stamp]"
+            "usage: agy-gate triage [--repo <path>] [--base <rev>] [--all-files] [--query <text>] [--json] [--audit-pack] [--shard <id>] [--tier <lite|standard|deep>] [--config-dir <path>] [--fail-on-triggers] [--no-stamp]"
         );
         return 0;
     }
@@ -250,26 +328,74 @@ pub fn run_cli(args: &[String]) -> i32 {
             return code;
         }
     };
-
-    if parsed.json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("ERROR: failed to serialize triage report: {e}");
-                return 1;
-            }
-        }
-    } else if parsed.audit_pack {
-        print!("{}", format_audit_pack(&report, &triage_cfg.thresholds));
-    } else {
-        print!("{}", format_human_report(&report, &triage_cfg.thresholds));
+    if let Err(code) = print_triage_output(&parsed, &report, &triage_cfg) {
+        return code;
     }
-
     if parsed.fail_on_triggers && !report.findings.is_empty() {
         1
     } else {
         0
     }
+}
+
+fn print_triage_output(
+    parsed: &TriageArgs,
+    report: &TriageReport,
+    triage_cfg: &TriageConfig,
+) -> Result<(), i32> {
+    if parsed.json {
+        let s = serde_json::to_string_pretty(report).map_err(|e| {
+            eprintln!("ERROR: failed to serialize triage report: {e}");
+            1
+        })?;
+        println!("{s}");
+        return Ok(());
+    }
+    if parsed.audit_pack {
+        if let Some(sid) = parsed.shard {
+            let text = format_audit_pack_shard(
+                report,
+                &triage_cfg.thresholds,
+                sid,
+                parsed.base.as_deref(),
+            )
+            .map_err(|e| {
+                eprintln!("ERROR: {e}");
+                2
+            })?;
+            print!("{text}");
+        } else {
+            print!("{}", format_audit_pack(report, &triage_cfg.thresholds));
+        }
+        return Ok(());
+    }
+    let stamp_ok = !parsed.no_stamp
+        && parsed.base.is_none()
+        && !parsed.all_files
+        && parsed.query.is_none()
+        && !report.changed_files.is_empty()
+        && stamp_path_for(Path::new(&report.repo), &stamp_dir()).is_file();
+    let allow_app = if !report.policy_overrides.is_empty() {
+        discover_policy_overrides_full(
+            Path::new(&report.repo),
+            &report.changed_files,
+            triage_cfg.thresholds.rope_decay_gamma,
+        )
+        .allow_appeasements
+    } else {
+        Vec::new()
+    };
+    print!(
+        "{}",
+        format_human_report_full(
+            report,
+            &triage_cfg.gates,
+            &allow_app,
+            &triage_cfg.thresholds,
+            stamp_ok
+        )
+    );
+    Ok(())
 }
 
 pub fn run_focus_cli(args: &[String]) -> i32 {
@@ -294,7 +420,7 @@ pub fn run_focus_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let query_pack = match cst::QueryPack::load_from_dir(&cfg_dir.join("queries")) {
+    let query_pack = match cst::QueryPack::load_and_validate(&cfg_dir.join("queries"), &triage_cfg.rules) {
         Ok(q) => q,
         Err(e) => {
             eprintln!("ERROR: {e}");
@@ -320,21 +446,12 @@ pub fn run_focus_cli(args: &[String]) -> i32 {
         eprintln!("ERROR: unsupported or unparseable file '{rel}'");
         return 1;
     };
-    let parsed = cst::parse_source_with_config(
-        &rel,
-        lang,
-        &source,
-        &triage_cfg.compiler_capability_macros,
-        Some(&query_pack),
-    );
+    let parsed = cst::parse_source_with_config(&rel, lang, &source, Some(&triage_cfg), Some(&query_pack));
     let tier = resolve_model_tier(opts.tier.as_deref());
-    let Some(slice) =
-        cst::build_focal_slice(base_dir, &rel, &opts.symbol, tier, &parsed, &source)
-    else {
+    let Some(slice) = cst::build_focal_slice_with_config(base_dir, &rel, &opts.symbol, tier, &parsed, &source, Some(&triage_cfg)) else {
         eprintln!("ERROR: symbol/line '{}' not found in '{rel}'", opts.symbol);
         return 1;
     };
-
     if opts.json {
         match serde_json::to_string_pretty(&slice) {
             Ok(s) => println!("{s}"),
@@ -344,16 +461,10 @@ pub fn run_focus_cli(args: &[String]) -> i32 {
             }
         }
     } else {
-        println!(
-            "=== Focus: {}:{} ({}-{}) ===",
-            slice.file, slice.symbol, slice.start_line, slice.end_line
-        );
+        println!("FOCUS {}:{}@{}..{}", slice.file, slice.symbol, slice.start_line, slice.end_line);
         println!("{}", slice.content);
         if !slice.related_locations.is_empty() {
-            println!("Related locations:");
-            for loc in &slice.related_locations {
-                println!("  - {loc}");
-            }
+            println!("RELATED [{}]", slice.related_locations.join(", "));
         }
     }
     0
@@ -384,37 +495,7 @@ pub fn git_toplevel(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    Some(clean_canonical_path(Path::new(&text)))
-}
-
-pub fn git_toplevel_with_git_dir(git_dir: &Path, work_tree: Option<&Path>) -> Option<PathBuf> {
-    let mut cmd = Command::new("git");
-    for (k, _) in std::env::vars_os() {
-        let key = k.to_string_lossy().to_ascii_uppercase();
-        if key.starts_with("GIT_") && key != "GIT_EXEC_PATH" && key != "GIT_TERMINAL_PROMPT" {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.arg("--git-dir").arg(git_dir);
-    if let Some(wt) = work_tree {
-        cmd.arg("--work-tree").arg(wt);
-    }
-    let out = cmd.args(["rev-parse", "--show-toplevel"]).output().ok()?;
-    if !out.status.success() {
-        if let Some(wt) = work_tree {
-            return Some(clean_canonical_path(wt));
-        }
-        return git_dir.parent().map(clean_canonical_path);
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    Some(clean_canonical_path(Path::new(&text)))
+    (!text.is_empty()).then(|| clean_canonical_path(Path::new(&text)))
 }
 
 pub fn git_head_sha(repo_top: &Path) -> String {
@@ -445,8 +526,7 @@ pub fn git_is_dirty(repo_top: &Path) -> bool {
 
 pub fn clean_canonical_path(path: &Path) -> PathBuf {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = strip_windows_verbatim(&canon.to_string_lossy());
-    PathBuf::from(s)
+    PathBuf::from(strip_windows_verbatim(&canon.to_string_lossy()))
 }
 
 fn strip_windows_verbatim(s: &str) -> String {
@@ -470,7 +550,6 @@ pub fn normalize_repo_key(path: &Path) -> String {
         s = s.to_ascii_lowercase();
     }
     while s.len() > 1 && s.ends_with('/') {
-        // Keep Windows drive root like "c:/".
         if s.len() == 3 && s.as_bytes()[1] == b':' {
             break;
         }
@@ -482,35 +561,22 @@ pub fn normalize_repo_key(path: &Path) -> String {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn repo_key_hash(repo_top: &Path) -> String {
-    let key = normalize_repo_key(repo_top);
-    sha256_hex(key.as_bytes())
+    sha256_hex(normalize_repo_key(repo_top).as_bytes())
 }
 
 pub fn stamp_dir() -> PathBuf {
     std::env::temp_dir().join(STAMP_DIR_NAME)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LastModelRecord {
-    pub model_name: String,
-    #[serde(default)]
-    pub ts: f64,
-}
-
 pub fn read_last_model_name(dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(dir.join("last_model.json")).ok()?;
     let rec: LastModelRecord = serde_json::from_str(&raw).ok()?;
     let trimmed = rec.model_name.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn resolve_model_tier(explicit_tier: Option<&str>) -> ModelTier {
@@ -538,14 +604,7 @@ pub fn now_epoch_secs() -> f64 {
 
 pub fn compute_staging_invariant_digest(repo_top: &Path) -> Result<String, String> {
     let out = clean_git_cmd(repo_top)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-        ])
+        .args(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"])
         .output()
         .map_err(|e| format!("failed to run git status in '{}': {e}", repo_top.display()))?;
     if !out.status.success() {
@@ -555,86 +614,81 @@ pub fn compute_staging_invariant_digest(repo_top: &Path) -> Result<String, Strin
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let raw = &out.stdout;
-    if raw.is_empty() {
+    let paths = parse_porcelain_paths(&out.stdout);
+    if paths.is_empty() {
         return Ok(String::new());
     }
+    let mut hasher = Sha256::new();
+    for rel in paths {
+        hash_worktree_entry(repo_top, &rel, &mut hasher);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
 
-    let mut paths: BTreeSet<String> = BTreeSet::new();
-    let mut parts = raw.split(|&b| b == 0).peekable();
+fn parse_porcelain_paths(raw: &[u8]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    let mut parts = raw.split(|&b| b == 0);
     while let Some(entry) = parts.next() {
         if entry.len() < 4 {
             continue;
         }
-        let x = entry[0];
-        let y = entry[1];
-        let path_bytes = &entry[3..];
-        let rel = normalize_slash(&String::from_utf8_lossy(path_bytes));
+        let (x, y) = (entry[0], entry[1]);
+        let rel = normalize_slash(&String::from_utf8_lossy(&entry[3..]));
         if !rel.is_empty() {
             paths.insert(rel);
         }
         let is_rename = x == b'R' || y == b'R';
         let is_copy = x == b'C' || y == b'C';
-        if is_rename || is_copy {
-            if let Some(orig_bytes) = parts.next() {
-                if is_rename {
-                    let orig = normalize_slash(&String::from_utf8_lossy(orig_bytes));
-                    if !orig.is_empty() {
-                        paths.insert(orig);
-                    }
-                }
+        if !(is_rename || is_copy) {
+            continue;
+        }
+        let Some(orig_bytes) = parts.next() else { continue };
+        if is_rename {
+            let orig = normalize_slash(&String::from_utf8_lossy(orig_bytes));
+            if !orig.is_empty() {
+                paths.insert(orig);
             }
         }
     }
+    paths
+}
 
-    if paths.is_empty() {
-        return Ok(String::new());
-    }
-
-    let mut hasher = Sha256::new();
-    for rel in paths {
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let full = repo_top.join(&rel);
-        match fs::symlink_metadata(&full) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                hasher.update(b"SYMLINK:");
-                match fs::read_link(&full) {
-                    Ok(t) => hasher.update(t.to_string_lossy().as_bytes()),
-                    Err(_) => hasher.update(b"UNREADABLE"),
-                }
-            }
-            Ok(meta) if meta.is_file() => match fs::read(&full) {
-                Ok(bytes) => {
-                    let file_digest = sha256_hex(&bytes);
-                    hasher.update(file_digest.as_bytes());
-                }
-                Err(_) => hasher.update(b"UNREADABLE"),
-            },
-            Ok(meta) if meta.is_dir() => {
-                if full.join(".git").exists() {
-                    hasher.update(b"SUBMODULE:");
-                    hasher.update(git_head_sha(&full).as_bytes());
-                    hasher.update(b":");
-                    match clean_git_cmd(&full)
-                        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
-                        .output()
-                    {
-                        Ok(sub_st) if sub_st.status.success() => {
-                            hasher.update(sha256_hex(&sub_st.stdout).as_bytes());
-                        }
-                        _ => hasher.update(b"STATUS_ERR"),
-                    }
-                } else {
-                    hasher.update(b"DIR");
-                }
-            }
-            _ => hasher.update(b"DELETED"),
+fn hash_worktree_entry(repo_top: &Path, rel: &str, hasher: &mut Sha256) {
+    hasher.update(rel.as_bytes());
+    hasher.update(b"\0");
+    let full = repo_top.join(rel);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            hasher.update(b"SYMLINK:");
+            let target = fs::read_link(&full).ok();
+            let bytes = target.as_ref().map(|t| t.to_string_lossy().into_owned());
+            hasher.update(bytes.as_deref().unwrap_or("UNREADABLE").as_bytes());
         }
-        hasher.update(b"\0");
+        Ok(meta) if meta.is_file() => match fs::read(&full) {
+            Ok(bytes) => hasher.update(sha256_hex(&bytes).as_bytes()),
+            Err(_) => hasher.update(b"UNREADABLE"),
+        },
+        Ok(meta) if meta.is_dir() => hash_dir_entry(&full, hasher),
+        _ => hasher.update(b"DELETED"),
     }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    hasher.update(b"\0");
+}
+
+fn hash_dir_entry(full: &Path, hasher: &mut Sha256) {
+    if !full.join(".git").exists() {
+        hasher.update(b"DIR");
+        return;
+    }
+    hasher.update(b"SUBMODULE:");
+    hasher.update(git_head_sha(full).as_bytes());
+    hasher.update(b":");
+    let sub_st = clean_git_cmd(full)
+        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
+        .output();
+    match sub_st {
+        Ok(out) if out.status.success() => hasher.update(sha256_hex(&out.stdout).as_bytes()),
+        _ => hasher.update(b"STATUS_ERR"),
+    }
 }
 
 pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -652,9 +706,7 @@ pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
         .unwrap_or(0);
     let tmp_name = format!(
         ".{}.{pid}.{nanos}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("stamp")
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("stamp")
     );
     let tmp_path = parent.join(tmp_name);
     if let Err(e) = fs::write(&tmp_path, format!("{json}\n")) {
@@ -686,6 +738,19 @@ pub fn write_triage_stamp_to_dir(
     ttl_hint: u64,
     dir: &Path,
 ) -> Result<(), String> {
+    let receipt = StampReceipt {
+        routed_skills: routed_skills.to_vec(),
+        ttl_hint,
+        ..StampReceipt::default()
+    };
+    write_triage_stamp_receipt_to_dir(repo_top, &receipt, dir)
+}
+
+pub fn write_triage_stamp_receipt_to_dir(
+    repo_top: &Path,
+    receipt: &StampReceipt,
+    dir: &Path,
+) -> Result<(), String> {
     let content_digest = compute_staging_invariant_digest(repo_top)?;
     if content_digest.is_empty() {
         return Ok(());
@@ -693,12 +758,15 @@ pub fn write_triage_stamp_to_dir(
     let stamp = TriageStamp {
         head_sha: git_head_sha(repo_top),
         ts: now_epoch_secs(),
-        ttl_seconds: ttl_hint,
+        ttl_seconds: receipt.ttl_hint,
         content_digest,
-        routed_skills: routed_skills.to_vec(),
+        routed_skills: receipt.routed_skills.clone(),
+        unresolved_appeasements: receipt.unresolved_appeasements,
+        triggered_gates: receipt.triggered_gates.clone(),
+        co_mutated_contracts: receipt.co_mutated_contracts.clone(),
+        findings_total: receipt.findings_total,
     };
-    let path = stamp_path_for(repo_top, dir);
-    write_atomic_json(&path, &stamp)
+    write_atomic_json(&stamp_path_for(repo_top, dir), &stamp)
 }
 
 pub fn is_stamp_valid(
@@ -726,11 +794,7 @@ pub fn is_stamp_valid(
 }
 
 fn short_sha(s: &str) -> &str {
-    if s.len() > 7 {
-        &s[..7]
-    } else {
-        s
-    }
+    if s.len() > 7 { &s[..7] } else { s }
 }
 
 pub fn find_child_git_repos(root: &Path, max_depth: usize) -> Vec<PathBuf> {
@@ -747,18 +811,14 @@ fn walk_child_git_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if SKIP_SCAN_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        subdirs.push(p);
-    }
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            p.is_dir() && !SKIP_SCAN_DIRS.contains(&name)
+        })
+        .collect();
     subdirs.sort();
     for sub in subdirs {
         if sub.join(".git").exists() {
@@ -771,35 +831,31 @@ fn walk_child_git_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut Ve
 
 pub fn resolve_default_config_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..6 {
-            let Some(dir) = cur else {
-                break;
-            };
-            let cand = dir.join("config");
-            if cand.join("triage_rules.toml").is_file() || cand.join("coarse_routes.toml").is_file()
-            {
-                return cand;
-            }
-            cur = dir.parent();
+        if let Some(found) = find_config_ancestor(&exe, 6) {
+            return found;
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut cur = manifest.parent();
-    for _ in 0..4 {
-        let Some(dir) = cur else {
-            break;
-        };
-        let cand = dir.join("config");
-        if cand.join("triage_rules.toml").is_file() || cand.join("coarse_routes.toml").is_file() {
-            return cand;
-        }
-        cur = dir.parent();
+    if let Some(found) = find_config_ancestor(&manifest, 4) {
+        return found;
     }
     std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|p| p.join("config")))
         .unwrap_or_else(|| PathBuf::from("config"))
+}
+
+fn find_config_ancestor(start: &Path, hops: usize) -> Option<PathBuf> {
+    let mut cur = start.parent();
+    for _ in 0..hops {
+        let dir = cur?;
+        let cand = dir.join("config");
+        if cand.join("triage_rules.toml").is_file() || cand.join("coarse_routes.toml").is_file() {
+            return Some(cand);
+        }
+        cur = dir.parent();
+    }
+    None
 }
 
 pub fn load_triage_config_checked(config_dir: &Path) -> Result<TriageConfig, String> {
@@ -814,14 +870,48 @@ pub fn load_triage_config_checked(config_dir: &Path) -> Result<TriageConfig, Str
 
 pub fn load_coarse_routes_checked(config_dir: &Path) -> Result<CoarseRoutesConfig, String> {
     let path = config_dir.join("coarse_routes.toml");
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CoarseRoutesConfig::default());
-        }
+    let mut cfg = match fs::read_to_string(&path) {
+        Ok(raw) => toml::from_str::<CoarseRoutesConfig>(&raw)
+            .map_err(|e| format!("invalid TOML in '{}': {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CoarseRoutesConfig::default(),
         Err(e) => return Err(format!("failed reading '{}': {e}", path.display())),
     };
-    toml::from_str(&raw).map_err(|e| format!("invalid TOML in '{}': {e}", path.display()))
+    load_plugin_spi_routes(config_dir, &mut cfg);
+    Ok(cfg)
+}
+
+pub fn load_plugin_spi_routes(cfg_dir: &Path, coarse_cfg: &mut CoarseRoutesConfig) {
+    let Some(plugins_root) = cfg_dir.parent().filter(|p| p.is_dir()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(plugins_root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    let mut seen_ids: BTreeSet<String> = coarse_cfg.routes.iter().map(|r| r.id.clone()).collect();
+    for dir in dirs {
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') || SKIP_PLUGIN_DIRS.contains(&name) {
+            continue;
+        }
+        let manifest_path = dir.join("agy_plugin.toml");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let manifest = match toml::from_str::<PluginSpiManifest>(&raw) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("WARN: invalid SPI manifest '{}': {e}", manifest_path.display());
+                continue;
+            }
+        };
+        for rule in manifest.coarse_routes {
+            if seen_ids.insert(rule.id.clone()) {
+                coarse_cfg.routes.push(rule);
+            }
+        }
+    }
 }
 
 pub fn load_triage_config(config_dir: &Path) -> TriageConfig {
@@ -842,35 +932,21 @@ fn looks_like_workspace_container(parent: &Path) -> bool {
     if parent.parent().is_none() || !parent.is_dir() {
         return false;
     }
-    if parent.join("AGENTS.md").is_file()
-        || parent.join("GEMINI.md").is_file()
-        || parent.join(".agy.toml").is_file()
-        || parent.join(".agy").join("project.toml").is_file()
-        || parent.join(".gitmodules").is_file()
-    {
+    let has_marker = ["AGENTS.md", "GEMINI.md", ".agy.toml", ".gitmodules"]
+        .iter()
+        .any(|m| parent.join(m).is_file())
+        || parent.join(".agy").join("project.toml").is_file();
+    if has_marker {
         return true;
     }
     let Ok(entries) = fs::read_dir(parent) else {
         return false;
     };
-    let mut git_children = 0usize;
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() && p.join(".git").exists() {
-            git_children += 1;
-            if git_children >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PolicyOverrides {
-    pub policy_files: Vec<String>,
-    pub exempt_gates: BTreeMap<String, String>,
-    pub push_on_commit: Option<bool>,
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir() && e.path().join(".git").exists())
+        .count()
+        >= 2
 }
 
 fn config_dir_prefix_from_rel(cfg_rel: &str) -> &str {
@@ -888,156 +964,132 @@ pub fn discover_policy_overrides(repo_top: &Path) -> (Vec<String>, BTreeMap<Stri
     (full.policy_files, full.exempt_gates)
 }
 
+#[derive(Default)]
+struct PolicyAcc {
+    out: PolicyOverrides,
+    seen_policy: BTreeSet<String>,
+    exempt_rank: BTreeMap<String, (i32, u8)>,
+    push_rank: (i32, u8),
+}
+
+impl PolicyAcc {
+    fn new() -> Self {
+        Self {
+            push_rank: (i32::MIN, 0),
+            ..Self::default()
+        }
+    }
+
+    fn record_file(&mut self, label: String) {
+        if self.seen_policy.insert(label.clone()) {
+            self.out.policy_files.push(label);
+        }
+    }
+
+    fn apply_cfg(&mut self, label: String, rank: (i32, u8), cfg: LocalAgyConfig) {
+        self.record_file(label);
+        if let Some(poc) = cfg.policy.push_on_commit {
+            if rank >= self.push_rank {
+                self.out.push_on_commit = Some(poc);
+                self.push_rank = rank;
+            }
+        }
+        for (gate, reason) in cfg.policy.exempt_gates {
+            let key = gate.to_ascii_uppercase();
+            let prev = self.exempt_rank.get(&key).copied().unwrap_or((i32::MIN, 0));
+            if rank >= prev {
+                self.out.exempt_gates.insert(key.clone(), reason);
+                self.exempt_rank.insert(key, rank);
+            }
+        }
+        for w in cfg.policy.allow_appeasements {
+            if !w.trim().is_empty() && !self.out.allow_appeasements.contains(&w) {
+                self.out.allow_appeasements.push(w);
+            }
+        }
+        for hp in cfg.hot_paths {
+            if !hp.trim().is_empty() && !self.out.hot_paths.contains(&hp) {
+                self.out.hot_paths.push(hp);
+            }
+        }
+        for dr in cfg.disable_rules {
+            let key = dr.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                self.out.disable_rules.insert(key);
+            }
+        }
+    }
+}
+
 pub fn discover_policy_overrides_full(
     repo_top: &Path,
     changed_files: &[String],
     gamma: f64,
 ) -> PolicyOverrides {
-    let mut policy_files: Vec<String> = Vec::new();
-    let mut seen_policy: BTreeSet<String> = BTreeSet::new();
-    let mut exempt_gates: BTreeMap<String, String> = BTreeMap::new();
-    let mut exempt_rank: BTreeMap<String, (i32, u8)> = BTreeMap::new();
-    let mut push_on_commit: Option<bool> = None;
-    let mut push_rank: (i32, u8) = (i32::MIN, 0);
-
+    let mut acc = PolicyAcc::new();
     for name in ["AGENTS.md", "GEMINI.md"] {
-        if repo_top.join(name).is_file() && seen_policy.insert(name.to_string()) {
-            policy_files.push(name.to_string());
+        if repo_top.join(name).is_file() {
+            acc.record_file(name.to_string());
         }
     }
-
     let parent_container = repo_top.parent().filter(|p| looks_like_workspace_container(p));
     if let Some(parent) = parent_container {
         for name in ["AGENTS.md", "GEMINI.md"] {
-            let label = format!("../{name}");
-            if parent.join(name).is_file() && seen_policy.insert(label.clone()) {
-                policy_files.push(label);
+            if parent.join(name).is_file() {
+                acc.record_file(format!("../{name}"));
             }
         }
+        load_dir_agy_configs(parent, "../", -1, &mut acc);
     }
-
-    let mut apply_cfg = |label: String, rank: (i32, u8), cfg: LocalAgyConfig| {
-        if seen_policy.insert(label.clone()) {
-            policy_files.push(label);
-        }
-        if let Some(poc) = cfg.policy.push_on_commit {
-            if rank >= push_rank {
-                push_on_commit = Some(poc);
-                push_rank = rank;
-            }
-        }
-        for (gate, reason) in cfg.policy.exempt_gates {
-            let key = gate.to_ascii_uppercase();
-            let prev = exempt_rank.get(&key).copied().unwrap_or((i32::MIN, 0));
-            if rank >= prev {
-                exempt_gates.insert(key.clone(), reason);
-                exempt_rank.insert(key, rank);
-            }
-        }
-    };
-
-    if let Some(parent) = parent_container {
-        for (sub_order, cfg_rel) in [".agy.toml", ".agy/project.toml"].iter().enumerate() {
-            if let Ok(raw) = fs::read_to_string(parent.join(cfg_rel)) {
-                if let Ok(cfg) = toml::from_str::<LocalAgyConfig>(&raw) {
-                    apply_cfg(format!("../{cfg_rel}"), (-1, sub_order as u8), cfg);
-                }
-            }
-        }
-    }
-
-    // Repo-local overrides take precedence over parent workspace container.
-    for (sub_order, cfg_rel) in [".agy.toml", ".agy/project.toml"].iter().enumerate() {
-        if let Ok(raw) = fs::read_to_string(repo_top.join(cfg_rel)) {
-            if let Ok(cfg) = toml::from_str::<LocalAgyConfig>(&raw) {
-                apply_cfg((*cfg_rel).to_string(), (0, sub_order as u8), cfg);
-            }
-        }
-    }
-
-    // Subdirectory ancestor configs (deeper directory wins over shallower/root).
+    load_dir_agy_configs(repo_top, "", 0, &mut acc);
     for rel in changed_files {
-        for (_distance, _weight, cfg_rel, cfg) in
+        for (_dist, _weight, cfg_rel, cfg) in
             graph_rope::discover_ancestor_configs(repo_top, rel, gamma)
         {
             let prefix = config_dir_prefix_from_rel(&cfg_rel);
-            let dir_depth = if prefix.is_empty() {
+            let depth = if prefix.is_empty() {
                 0
             } else {
                 prefix.split('/').filter(|s| !s.is_empty()).count() as i32
             };
-            let sub_order = if cfg_rel.ends_with(".agy/project.toml") {
-                1u8
-            } else {
-                0u8
-            };
-            apply_cfg(cfg_rel, (dir_depth, sub_order), cfg);
+            let order = u8::from(cfg_rel.ends_with(".agy/project.toml"));
+            acc.apply_cfg(cfg_rel, (depth, order), cfg);
         }
     }
+    acc.out
+}
 
-    PolicyOverrides {
-        policy_files,
-        exempt_gates,
-        push_on_commit,
+fn load_dir_agy_configs(dir: &Path, prefix: &str, rank_depth: i32, acc: &mut PolicyAcc) {
+    for (sub_order, cfg_rel) in [".agy.toml", ".agy/project.toml"].iter().enumerate() {
+        let Ok(raw) = fs::read_to_string(dir.join(cfg_rel)) else {
+            continue;
+        };
+        if let Ok(cfg) = toml::from_str::<LocalAgyConfig>(&raw) {
+            acc.apply_cfg(format!("{prefix}{cfg_rel}"), (rank_depth, sub_order as u8), cfg);
+        }
     }
 }
 
 fn load_declared_subrepos(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for cfg_rel in [".agy.toml", ".agy/project.toml"] {
-        if let Ok(raw) = fs::read_to_string(root.join(cfg_rel)) {
-            if let Ok(cfg) = toml::from_str::<LocalAgyConfig>(&raw) {
-                for s in cfg.subrepos {
-                    let norm = normalize_slash(s.trim())
-                        .trim_start_matches("./")
-                        .trim_end_matches('/')
-                        .to_string();
-                    if !norm.is_empty() {
-                        out.push(norm);
-                    }
-                }
+        let Ok(raw) = fs::read_to_string(root.join(cfg_rel)) else {
+            continue;
+        };
+        let Ok(cfg) = toml::from_str::<LocalAgyConfig>(&raw) else {
+            continue;
+        };
+        for s in cfg.subrepos {
+            let norm = normalize_slash(s.trim())
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string();
+            if !norm.is_empty() {
+                out.push(norm);
             }
         }
     }
     out
-}
-
-pub fn is_test_or_bench_path(rel: &str) -> bool {
-    let norm = normalize_slash(rel).to_ascii_lowercase();
-    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return false;
-    }
-    const DIR_MARKERS: &[&str] = &[
-        "tests",
-        "test",
-        "benches",
-        "bench",
-        "fuzz",
-        "examples",
-        "live-bench",
-        "hil",
-        "hw-test",
-        "bench-live",
-        "sim",
-        "cosim",
-    ];
-    for seg in &parts[..parts.len().saturating_sub(1)] {
-        if DIR_MARKERS.contains(seg) {
-            return true;
-        }
-    }
-    let name = parts[parts.len() - 1];
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    matches!(stem, "tests" | "test")
-        || name.starts_with("test_")
-        || name.starts_with("bench_")
-        || name.starts_with("verify_")
-        || name.contains("_test.")
-        || name.contains("_test_support.")
 }
 
 fn is_primary_build_manifest(lower_name: &str) -> bool {
@@ -1087,14 +1139,10 @@ pub fn classify_manifest_gates(rel: &str) -> Vec<(&'static str, &'static str)> {
     let norm_lower = normalize_slash(rel).to_ascii_lowercase();
     let lower_name = norm_lower.rsplit('/').next().unwrap_or(&norm_lower);
     let mut hits = Vec::new();
-    let test_bench = is_test_or_bench_path(rel);
-
     if is_primary_build_manifest(lower_name) {
-        if test_bench {
+        if cst::is_test_path(rel) {
             hits.push(("CG-17", "Test/bench build manifest changed"));
-            return hits;
-        }
-        if triggers_cg15_cg16(lower_name) {
+        } else if triggers_cg15_cg16(lower_name) {
             hits.push(("CG-15", "Package/build manifest changed; check minimal dep graph"));
             hits.push(("CG-16", "Package/build manifest changed; verify split deliverable separation"));
         } else {
@@ -1102,7 +1150,6 @@ pub fn classify_manifest_gates(rel: &str) -> Vec<(&'static str, &'static str)> {
         }
         return hits;
     }
-
     if is_secondary_cg17_file(&norm_lower, lower_name) {
         hits.push(("CG-17", "Build, linker, patch, CI, or script file changed"));
     }
@@ -1110,19 +1157,76 @@ pub fn classify_manifest_gates(rel: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 fn is_formal_file(rel: &str) -> bool {
-    let norm_lower = normalize_slash(rel).to_ascii_lowercase();
-    norm_lower.starts_with("formal/")
-        || norm_lower.contains("/formal/")
-        || norm_lower.ends_with(".tla")
-        || norm_lower.ends_with(".cfg")
-        || norm_lower.ends_with(".smt2")
+    let lower = normalize_slash(rel).to_ascii_lowercase();
+    lower.starts_with("formal/") || lower.contains("/formal/") || is_formal_contract_ext(rel)
 }
 
 fn is_formal_contract_ext(rel: &str) -> bool {
-    let norm_lower = normalize_slash(rel).to_ascii_lowercase();
-    norm_lower.ends_with(".tla")
-        || norm_lower.ends_with(".cfg")
-        || norm_lower.ends_with(".smt2")
+    let lower = normalize_slash(rel).to_ascii_lowercase();
+    lower.ends_with(".tla") || lower.ends_with(".cfg") || lower.ends_with(".smt2")
+}
+
+fn detect_co_mutated_contracts(changed_files: &[String]) -> Vec<String> {
+    let mut has_prod = false;
+    let mut contracts = BTreeSet::new();
+    for rel in changed_files {
+        let lower = normalize_slash(rel).to_ascii_lowercase();
+        let is_contract = cst::is_test_path(rel)
+            || lower.contains("canaries/")
+            || is_formal_contract_ext(rel);
+        if is_contract {
+            contracts.insert(normalize_slash(rel));
+        } else if Lang::from_path(Path::new(rel)).is_some() || !classify_manifest_gates(rel).is_empty() {
+            has_prod = true;
+        }
+    }
+    if has_prod {
+        contracts.into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn compile_glob_set(patterns: &[String]) -> GlobSet {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        if let Ok(g) = Glob::new(pat) {
+            builder.add(g);
+        } else {
+            eprintln!("WARN: ignoring invalid glob '{pat}'");
+        }
+    }
+    builder.build().unwrap_or_else(|_| GlobSet::empty())
+}
+
+fn appeasement_kind_names(kind: AppeasementKind) -> (&'static str, &'static str) {
+    match kind {
+        AppeasementKind::LintGag => ("LintGag", "lint_gag"),
+        AppeasementKind::ErrorSwallow => ("ErrorSwallow", "error_swallow"),
+        AppeasementKind::AssertionWeakening => ("AssertionWeakening", "assertion_weakening"),
+        AppeasementKind::ShallowSplit => ("ShallowSplit", "shallow_split"),
+    }
+}
+
+fn is_appeasement_waived(delta: &AppeasementDelta, waivers: &[String]) -> bool {
+    let (pascal, snake) = appeasement_kind_names(delta.kind);
+    let file_norm = normalize_slash(&delta.file);
+    for raw in waivers {
+        let w = raw.trim();
+        if w == "*" || w.eq_ignore_ascii_case(pascal) || w.eq_ignore_ascii_case(snake) {
+            return true;
+        }
+        if let Some((prefix, pat)) = w.split_once(':') {
+            let matches_kind = prefix.eq_ignore_ascii_case(pascal) || prefix.eq_ignore_ascii_case(snake);
+            if matches_kind && Glob::new(pat).is_ok_and(|g| g.compile_matcher().is_match(&file_norm)) {
+                return true;
+            }
+        }
+        if Glob::new(w).is_ok_and(|g| g.compile_matcher().is_match(&file_norm)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn match_coarse_routes(
@@ -1131,73 +1235,76 @@ pub fn match_coarse_routes(
     query: Option<&str>,
 ) -> Vec<RoutedSkill> {
     let mut best: BTreeMap<String, (f64, String, Option<String>)> = BTreeMap::new();
-
     for rule in &cfg.routes {
-        let mut glob_builder = GlobSetBuilder::new();
-        for g in &rule.globs {
-            if let Ok(compiled) = Glob::new(g) {
-                glob_builder.add(compiled);
-            }
-        }
-        let glob_set = glob_builder.build().ok();
-        let exts: BTreeSet<String> = rule
-            .extensions
-            .iter()
-            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
-            .collect();
-        let names: BTreeSet<String> = rule
-            .filenames
-            .iter()
-            .map(|n| n.to_ascii_lowercase())
-            .collect();
-
-        for rel in changed_files {
-            let norm = normalize_slash(rel);
-            let norm_lower = norm.to_ascii_lowercase();
-            let base_name = norm_lower.rsplit('/').next().unwrap_or(&norm_lower);
-            let ext = base_name.rsplit('.').next().filter(|_| base_name.contains('.'));
-
-            let ext_hit = ext.map(|e| exts.contains(e)).unwrap_or(false);
-            let name_hit = names.contains(base_name);
-            let glob_hit = glob_set
-                .as_ref()
-                .map(|gs| gs.is_match(&norm) || gs.is_match(&norm_lower))
-                .unwrap_or(false);
-
-            if ext_hit || name_hit || glob_hit {
-                let score = if glob_hit || name_hit { 1.0 } else { 0.85 };
-                let entry = best
-                    .entry(rule.skill.clone())
-                    .or_insert_with(|| {
-                        (
-                            score,
-                            format!("coarse:{} ({rel})", rule.id),
-                            rule.mcp_hint.clone(),
-                        )
-                    });
-                if score > entry.0 {
-                    let hint = rule.mcp_hint.clone().or_else(|| entry.2.clone());
-                    *entry = (score, format!("coarse:{} ({rel})", rule.id), hint);
-                } else if entry.2.is_none() && rule.mcp_hint.is_some() {
-                    entry.2 = rule.mcp_hint.clone();
-                }
-            }
-        }
+        apply_coarse_rule(rule, changed_files, &mut best);
     }
-
     if let Some(q) = query {
         let q_lower = q.to_ascii_lowercase();
         for (kw, skills) in &cfg.query_routes {
-            if q_lower.contains(&kw.to_ascii_lowercase()) {
-                for sk in skills {
-                    best.entry(sk.clone())
-                        .or_insert_with(|| (1.2, format!("query:{kw}"), None));
-                }
+            if !q_lower.contains(&kw.to_ascii_lowercase()) {
+                continue;
+            }
+            for sk in skills {
+                best.entry(sk.clone())
+                    .or_insert_with(|| (1.2, format!("query:{kw}"), None));
             }
         }
     }
+    sort_routed_skills(best)
+}
 
-    let mut out: Vec<RoutedSkill> = best
+fn apply_coarse_rule(
+    rule: &crate::types::CoarseRouteRule,
+    changed_files: &[String],
+    best: &mut BTreeMap<String, (f64, String, Option<String>)>,
+) {
+    let glob_set = compile_glob_set(&rule.globs);
+    let exts: BTreeSet<String> = rule
+        .extensions
+        .iter()
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    let names: BTreeSet<String> = rule
+        .filenames
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    for rel in changed_files {
+        let norm = normalize_slash(rel);
+        let lower = norm.to_ascii_lowercase();
+        let base_name = lower.rsplit('/').next().unwrap_or(&lower);
+        let ext = base_name.rsplit('.').next().filter(|_| base_name.contains('.'));
+        let ext_hit = ext.is_some_and(|e| exts.contains(e));
+        let name_hit = names.contains(base_name);
+        let glob_hit = glob_set.is_match(&norm) || glob_set.is_match(&lower);
+        if !(ext_hit || name_hit || glob_hit) {
+            continue;
+        }
+        let score = if glob_hit || name_hit { 1.0 } else { 0.85 };
+        upsert_skill(best, &rule.skill, score, format!("coarse:{}({rel})", rule.id), rule.mcp_hint.clone());
+    }
+}
+
+fn upsert_skill(
+    map: &mut BTreeMap<String, (f64, String, Option<String>)>,
+    skill: &str,
+    score: f64,
+    evidence: String,
+    mcp_hint: Option<String>,
+) {
+    let entry = map
+        .entry(skill.to_string())
+        .or_insert_with(|| (score, evidence.clone(), mcp_hint.clone()));
+    if score > entry.0 {
+        let hint = mcp_hint.or_else(|| entry.2.clone());
+        *entry = (score, evidence, hint);
+    } else if entry.2.is_none() && mcp_hint.is_some() {
+        entry.2 = mcp_hint;
+    }
+}
+
+fn sort_routed_skills(map: BTreeMap<String, (f64, String, Option<String>)>) -> Vec<RoutedSkill> {
+    let mut out: Vec<RoutedSkill> = map
         .into_iter()
         .map(|(skill, (score, evidence, mcp_hint))| RoutedSkill {
             skill,
@@ -1223,40 +1330,20 @@ pub fn route_skills(
     max_skills: usize,
 ) -> (Vec<RoutedSkill>, Option<String>) {
     let mut merged: BTreeMap<String, (f64, String, Option<String>)> = BTreeMap::new();
-
     for wr in weighted {
         for sk in &wr.skills {
-            let entry = merged.entry(sk.clone()).or_insert_with(|| {
-                (
-                    wr.weight,
-                    format!("rope:d={} ({})", wr.distance, wr.source_config),
-                    None,
-                )
-            });
-            if wr.weight > entry.0 {
-                let prev_hint = entry.2.clone();
-                *entry = (
-                    wr.weight,
-                    format!("rope:d={} ({})", wr.distance, wr.source_config),
-                    prev_hint,
-                );
-            }
+            upsert_skill(
+                &mut merged,
+                sk,
+                wr.weight,
+                format!("rope:d={}({})", wr.distance, wr.source_config),
+                None,
+            );
         }
     }
-
     for cr in coarse {
-        let entry = merged
-            .entry(cr.skill.clone())
-            .or_insert_with(|| (cr.score, cr.evidence.clone(), cr.mcp_hint.clone()));
-        if cr.score > entry.0 {
-            let hint = cr.mcp_hint.clone().or_else(|| entry.2.clone());
-            *entry = (cr.score, cr.evidence.clone(), hint);
-        } else if entry.2.is_none() && cr.mcp_hint.is_some() {
-            entry.2 = cr.mcp_hint.clone();
-        }
+        upsert_skill(&mut merged, &cr.skill, cr.score, cr.evidence.clone(), cr.mcp_hint.clone());
     }
-
-    // Only route systems-architecture on explicit --query or 0->1 ADR files (docs/adr/).
     let has_adr = changed_files
         .iter()
         .any(|f| normalize_slash(f).to_ascii_lowercase().contains("docs/adr/"));
@@ -1272,168 +1359,102 @@ pub fn route_skills(
                 .or_insert_with(|| (1.1, "query:architecture".to_string(), None));
         }
     }
-
-    let mut skills: Vec<RoutedSkill> = merged
-        .into_iter()
-        .map(|(skill, (score, evidence, mcp_hint))| RoutedSkill {
-            skill,
-            score,
-            evidence,
-            mcp_hint,
-        })
-        .collect();
-    skills.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.skill.cmp(&b.skill))
-    });
-
-    let wave_split_hint = if skills.len() > max_skills && max_skills > 0 {
+    let mut skills = sort_routed_skills(merged);
+    let hint = if max_skills > 0 && skills.len() > max_skills {
         let names: Vec<&str> = skills.iter().map(|s| s.skill.as_str()).collect();
-        let hint = format!(
-            "[Wave Split Hint] diff spans {} domains ({}); split by layer wave",
-            skills.len(),
-            names.join(", ")
-        );
+        let h = format!("WAVE_SPLIT domains={} [{}]", skills.len(), names.join(","));
         skills.truncate(max_skills);
-        Some(hint)
+        Some(h)
     } else {
         None
     };
-
-    (skills, wave_split_hint)
+    (skills, hint)
 }
 
 fn detect_dirty_submodules(repo_top: &Path, base_ref: Option<&str>) -> Vec<String> {
     let mut dirty = BTreeSet::new();
-    if let Ok(out) = clean_git_cmd(repo_top)
-        .args(["submodule", "status"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(first) = line.chars().next() {
-                    if matches!(first, '+' | '-' | 'U') {
-                        let rest = line[1..].trim();
-                        if let Some(path) = rest.split_whitespace().nth(1) {
-                            dirty.insert(normalize_slash(path));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    collect_submodule_status_lines(repo_top, &mut dirty);
     if let Some(b) = base_ref {
-        if let Ok(out) = clean_git_cmd(repo_top)
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--raw",
-                "-z",
-                "--abbrev=40",
-                "--ignore-submodules=none",
-                b,
-            ])
-            .output()
-        {
-            if out.status.success() {
-                scan_raw_z_for_gitlinks(&out.stdout, &mut dirty);
-            }
+        run_diff_raw_gitlinks(repo_top, &["diff", "--raw", "-z", "--abbrev=40", "--ignore-submodules=none", b], &mut dirty);
+        return dirty.into_iter().collect();
+    }
+    let head_ok = run_diff_raw_gitlinks(
+        repo_top,
+        &["diff", "--raw", "-z", "--abbrev=40", "--ignore-submodules=none", "HEAD"],
+        &mut dirty,
+    );
+    if !head_ok {
+        run_diff_raw_gitlinks(
+            repo_top,
+            &["diff", "--raw", "-z", "--abbrev=40", "--ignore-submodules=none"],
+            &mut dirty,
+        );
+    }
+    run_diff_raw_gitlinks(
+        repo_top,
+        &["diff", "--raw", "-z", "--abbrev=40", "--ignore-submodules=none", "--cached"],
+        &mut dirty,
+    );
+    collect_dirty_staged_gitlinks(repo_top, &mut dirty);
+    dirty.into_iter().collect()
+}
+
+fn collect_submodule_status_lines(repo_top: &Path, dirty: &mut BTreeSet<String>) {
+    let Ok(out) = clean_git_cmd(repo_top).args(["submodule", "status"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if !matches!(line.chars().next(), Some('+' | '-' | 'U')) {
+            continue;
         }
-    } else {
-        let head_out = clean_git_cmd(repo_top)
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--raw",
-                "-z",
-                "--abbrev=40",
-                "--ignore-submodules=none",
-                "HEAD",
-            ])
-            .output();
-        let ran_head = match head_out {
-            Ok(out) if out.status.success() => {
-                scan_raw_z_for_gitlinks(&out.stdout, &mut dirty);
-                true
-            }
-            _ => false,
-        };
-        if !ran_head {
-            if let Ok(out) = clean_git_cmd(repo_top)
-                .args([
-                    "-c",
-                    "core.quotepath=false",
-                    "diff",
-                    "--raw",
-                    "-z",
-                    "--abbrev=40",
-                    "--ignore-submodules=none",
-                ])
-                .output()
-            {
-                if out.status.success() {
-                    scan_raw_z_for_gitlinks(&out.stdout, &mut dirty);
-                }
-            }
-        }
-        if let Ok(out) = clean_git_cmd(repo_top)
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--raw",
-                "-z",
-                "--abbrev=40",
-                "--ignore-submodules=none",
-                "--cached",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                scan_raw_z_for_gitlinks(&out.stdout, &mut dirty);
-            }
-        }
-        if let Ok(out) = clean_git_cmd(repo_top)
-            .args(["-c", "core.quotepath=false", "ls-files", "--stage", "-z"])
-            .output()
-        {
-            if out.status.success() {
-                for rec in out.stdout.split(|&b| b == 0) {
-                    let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
-                        continue;
-                    };
-                    let meta = &rec[..tab_pos];
-                    if !meta.starts_with(b"160000 ") {
-                        continue;
-                    }
-                    let sub_rel = normalize_slash(&String::from_utf8_lossy(&rec[tab_pos + 1..]));
-                    if sub_rel.is_empty() {
-                        continue;
-                    }
-                    let sub_abs = repo_top.join(&sub_rel);
-                    if !sub_abs.is_dir() || !sub_abs.join(".git").exists() {
-                        continue;
-                    }
-                    if let Ok(sub_st) = clean_git_cmd(&sub_abs)
-                        .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
-                        .output()
-                    {
-                        if sub_st.status.success()
-                            && !sub_st.stdout.iter().all(|b| b.is_ascii_whitespace())
-                        {
-                            dirty.insert(sub_rel);
-                        }
-                    }
-                }
-            }
+        if let Some(path) = line[1..].split_whitespace().nth(1) {
+            dirty.insert(normalize_slash(path));
         }
     }
-    dirty.into_iter().collect()
+}
+
+fn run_diff_raw_gitlinks(repo_top: &Path, extra_args: &[&str], dirty: &mut BTreeSet<String>) -> bool {
+    let mut cmd = clean_git_cmd(repo_top);
+    cmd.args(["-c", "core.quotepath=false"]).args(extra_args);
+    let Ok(out) = cmd.output() else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    scan_raw_z_for_gitlinks(&out.stdout, dirty);
+    true
+}
+
+fn collect_dirty_staged_gitlinks(repo_top: &Path, dirty: &mut BTreeSet<String>) {
+    let Ok(out) = clean_git_cmd(repo_top)
+        .args(["-c", "core.quotepath=false", "ls-files", "--stage", "-z"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    for rec in out.stdout.split(|&b| b == 0) {
+        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else { continue };
+        if !rec[..tab_pos].starts_with(b"160000 ") {
+            continue;
+        }
+        let sub_rel = normalize_slash(&String::from_utf8_lossy(&rec[tab_pos + 1..]));
+        let sub_abs = repo_top.join(&sub_rel);
+        if sub_rel.is_empty() || !sub_abs.is_dir() || !sub_abs.join(".git").exists() {
+            continue;
+        }
+        let sub_ok = clean_git_cmd(&sub_abs)
+            .args(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()));
+        if sub_ok {
+            dirty.insert(sub_rel);
+        }
+    }
 }
 
 fn scan_raw_z_for_gitlinks(raw: &[u8], out: &mut BTreeSet<String>) {
@@ -1446,8 +1467,7 @@ fn scan_raw_z_for_gitlinks(raw: &[u8], out: &mut BTreeSet<String>) {
         let mut fields = header_s.split_whitespace();
         let Some(old_mode) = fields.next() else { continue };
         let Some(new_mode) = fields.next() else { continue };
-        let _old_sha = fields.next();
-        let _new_sha = fields.next();
+        let (_old_sha, _new_sha) = (fields.next(), fields.next());
         let status = fields.next().unwrap_or("");
         let Some(p1) = parts.next() else { break };
         let path_bytes = if status.starts_with('R') || status.starts_with('C') {
@@ -1479,40 +1499,17 @@ fn list_changed_files(
     all_files: bool,
 ) -> Result<ChangedFilesInfo, String> {
     if all_files {
-        let out = clean_git_cmd(repo_top)
-            .args(["-c", "core.quotepath=false", "ls-files", "-z"])
-            .output()
-            .map_err(|e| format!("git ls-files failed: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        let mut set = BTreeSet::new();
-        for p in out.stdout.split(|&b| b == 0) {
-            if !p.is_empty() {
-                set.insert(normalize_slash(&String::from_utf8_lossy(p)));
-            }
-        }
-        return Ok(ChangedFilesInfo {
-            changed: set.into_iter().collect(),
-            new_files: BTreeSet::new(),
-            renamed_from: BTreeMap::new(),
-        });
+        return list_all_tracked_files(repo_top);
     }
-
-    let mut changed = BTreeSet::new();
-    let mut new_files = BTreeSet::new();
-    let mut renamed_from = BTreeMap::new();
-
+    let mut info = ChangedFilesInfo {
+        changed: Vec::new(),
+        new_files: BTreeSet::new(),
+        renamed_from: BTreeMap::new(),
+    };
+    let mut changed_set = BTreeSet::new();
     if let Some(b) = base {
         let out = clean_git_cmd(repo_top)
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--name-status",
-                "-z",
-                b,
-            ])
+            .args(["-c", "core.quotepath=false", "diff", "--name-status", "-z", b])
             .output()
             .map_err(|e| format!("git diff failed: {e}"))?;
         if !out.status.success() {
@@ -1521,57 +1518,72 @@ fn list_changed_files(
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        parse_name_status_z(&out.stdout, &mut changed, &mut new_files, &mut renamed_from);
+        parse_name_status_z(&out.stdout, &mut changed_set, &mut info.new_files, &mut info.renamed_from);
     } else {
         let out = clean_git_cmd(repo_top)
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "-uall",
-            ])
+            .args(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"])
             .output()
             .map_err(|e| format!("git status failed: {e}"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        let mut parts = out.stdout.split(|&b| b == 0).peekable();
-        while let Some(entry) = parts.next() {
-            if entry.len() < 4 {
-                continue;
-            }
-            let x = entry[0];
-            let y = entry[1];
-            let rel = normalize_slash(&String::from_utf8_lossy(&entry[3..]));
-            if rel.is_empty() {
-                continue;
-            }
-            let is_rename = x == b'R' || y == b'R';
-            let is_copy = x == b'C' || y == b'C';
-            if is_rename || is_copy {
-                if let Some(orig_bytes) = parts.next() {
-                    if is_rename {
-                        let orig = normalize_slash(&String::from_utf8_lossy(orig_bytes));
-                        if !orig.is_empty() {
-                            renamed_from.insert(rel.clone(), orig);
-                        }
-                    }
+        parse_porcelain_changes(&out.stdout, &mut changed_set, &mut info.new_files, &mut info.renamed_from);
+    }
+    info.changed = changed_set.into_iter().collect();
+    Ok(info)
+}
+
+fn list_all_tracked_files(repo_top: &Path) -> Result<ChangedFilesInfo, String> {
+    let out = clean_git_cmd(repo_top)
+        .args(["-c", "core.quotepath=false", "ls-files", "-z"])
+        .output()
+        .map_err(|e| format!("git ls-files failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let set: BTreeSet<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| normalize_slash(&String::from_utf8_lossy(p)))
+        .collect();
+    Ok(ChangedFilesInfo {
+        changed: set.into_iter().collect(),
+        new_files: BTreeSet::new(),
+        renamed_from: BTreeMap::new(),
+    })
+}
+
+fn parse_porcelain_changes(
+    raw: &[u8],
+    changed: &mut BTreeSet<String>,
+    new_files: &mut BTreeSet<String>,
+    renamed_from: &mut BTreeMap<String, String>,
+) {
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (x, y) = (entry[0], entry[1]);
+        let rel = normalize_slash(&String::from_utf8_lossy(&entry[3..]));
+        if rel.is_empty() {
+            continue;
+        }
+        let is_rename = x == b'R' || y == b'R';
+        if is_rename || x == b'C' || y == b'C' {
+            if let Some(orig_bytes) = parts.next().filter(|_| is_rename) {
+                let orig = normalize_slash(&String::from_utf8_lossy(orig_bytes));
+                if !orig.is_empty() {
+                    renamed_from.insert(rel.clone(), orig);
                 }
             }
-            changed.insert(rel.clone());
-            if (x == b'?' && y == b'?') || x == b'A' {
-                new_files.insert(rel);
-            }
         }
+        if (x == b'?' && y == b'?') || x == b'A' {
+            new_files.insert(rel.clone());
+        }
+        changed.insert(rel);
     }
-
-    Ok(ChangedFilesInfo {
-        changed: changed.into_iter().collect(),
-        new_files,
-        renamed_from,
-    })
 }
 
 fn parse_name_status_z(
@@ -1580,7 +1592,7 @@ fn parse_name_status_z(
     new_files: &mut BTreeSet<String>,
     renamed_from: &mut BTreeMap<String, String>,
 ) {
-    let mut parts = raw.split(|&b| b == 0).peekable();
+    let mut parts = raw.split(|&b| b == 0);
     while let Some(status_bytes) = parts.next() {
         if status_bytes.is_empty() {
             continue;
@@ -1591,20 +1603,20 @@ fn parse_name_status_z(
             let Some(p2) = parts.next() else { break };
             let old_s = normalize_slash(&String::from_utf8_lossy(p1));
             let new_s = normalize_slash(&String::from_utf8_lossy(p2));
-            let opt = (code == b'R' && !old_s.is_empty()).then_some(old_s);
-            (opt, new_s)
+            ((code == b'R' && !old_s.is_empty()).then_some(old_s), new_s)
         } else {
             (None, normalize_slash(&String::from_utf8_lossy(p1)))
         };
-        if !path.is_empty() {
-            if let Some(old_path) = old_opt {
-                renamed_from.insert(path.clone(), old_path);
-            }
-            changed.insert(path.clone());
-            if code == b'A' {
-                new_files.insert(path);
-            }
+        if path.is_empty() {
+            continue;
         }
+        if let Some(old_path) = old_opt {
+            renamed_from.insert(path.clone(), old_path);
+        }
+        if code == b'A' {
+            new_files.insert(path.clone());
+        }
+        changed.insert(path);
     }
 }
 
@@ -1620,15 +1632,7 @@ fn compute_added_lines(
     }
     let rev = base.unwrap_or("HEAD");
     let Ok(out) = clean_git_cmd(repo_top)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "-U0",
-            rev,
-            "--",
-            rel,
-        ])
+        .args(["-c", "core.quotepath=false", "diff", "-U0", rev, "--", rel])
         .output()
     else {
         return (1..=total_lines).collect();
@@ -1636,22 +1640,21 @@ fn compute_added_lines(
     if !out.status.success() {
         return (1..=total_lines).collect();
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    parse_diff_added_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_diff_added_lines(diff: &str) -> BTreeSet<usize> {
     let mut added = BTreeSet::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("@@ ") {
-            if let Some(plus_part) = rest.split_whitespace().find(|t| t.starts_with('+')) {
-                let spec = &plus_part[1..];
-                let (start, count) = match spec.split_once(',') {
-                    Some((s, c)) => (s.parse::<usize>().unwrap_or(0), c.parse::<usize>().unwrap_or(0)),
-                    None => (spec.parse::<usize>().unwrap_or(0), 1),
-                };
-                if start > 0 && count > 0 {
-                    for ln in start..start.saturating_add(count) {
-                        added.insert(ln);
-                    }
-                }
-            }
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("@@ ") else { continue };
+        let Some(plus_part) = rest.split_whitespace().find(|t| t.starts_with('+')) else { continue };
+        let spec = &plus_part[1..];
+        let (start, count) = match spec.split_once(',') {
+            Some((s, c)) => (s.parse::<usize>().unwrap_or(0), c.parse::<usize>().unwrap_or(0)),
+            None => (spec.parse::<usize>().unwrap_or(0), 1),
+        };
+        if start > 0 && count > 0 {
+            added.extend(start..start.saturating_add(count));
         }
     }
     added
@@ -1660,60 +1663,39 @@ fn compute_added_lines(
 fn git_show_file(repo_top: &Path, rev: &str, rel: &str) -> Option<String> {
     let spec = format!("{rev}:{rel}");
     let out = clean_git_cmd(repo_top).args(["show", &spec]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn collect_neighbor_files(
     repo_top: &Path,
     changed_set: &BTreeSet<String>,
     cap: usize,
-    compiler_macros: &[String],
-    queries: Option<&cst::QueryPack>,
+    triage_cfg: &TriageConfig,
+    queries: &cst::QueryPack,
 ) -> Vec<ParsedFile> {
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    for rel in changed_set {
-        let p = Path::new(rel);
-        if let Some(parent) = p.parent() {
-            dirs.insert(parent.to_path_buf());
-        }
-    }
+    let dirs: BTreeSet<PathBuf> = changed_set
+        .iter()
+        .filter_map(|rel| Path::new(rel).parent().map(Path::to_path_buf))
+        .collect();
     let mut neighbors = Vec::new();
     for dir in dirs {
-        let abs = repo_top.join(&dir);
-        let Ok(entries) = fs::read_dir(&abs) else {
-            continue;
-        };
+        let Ok(entries) = fs::read_dir(repo_top.join(&dir)) else { continue };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
             if neighbors.len() >= cap {
                 return neighbors;
             }
-            let Some(lang) = Lang::from_path(&p) else {
-                continue;
-            };
             if !p.is_file() {
                 continue;
             }
-            let rel = normalize_slash(
-                &p.strip_prefix(repo_top)
-                    .unwrap_or(&p)
-                    .to_string_lossy(),
-            );
+            let Some(lang) = Lang::from_path(&p) else { continue };
+            let rel = normalize_slash(&p.strip_prefix(repo_top).unwrap_or(&p).to_string_lossy());
             if changed_set.contains(&rel) {
                 continue;
             }
             if let Ok(src) = fs::read_to_string(&p) {
-                neighbors.push(cst::parse_source_with_config(
-                    &rel,
-                    lang,
-                    &src,
-                    compiler_macros,
-                    queries,
-                ));
+                neighbors.push(cst::parse_source_with_config(&rel, lang, &src, Some(triage_cfg), Some(queries)));
             }
         }
     }
@@ -1728,14 +1710,683 @@ fn appeasement_gate(kind: AppeasementKind) -> &'static str {
     }
 }
 
-fn build_checklist_slices(
+fn enclosing_symbol_at_line(parsed: &ParsedFile, line: usize) -> Option<&str> {
+    parsed
+        .callables
+        .iter()
+        .filter(|c| c.start_line <= line && line <= c.end_line)
+        .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+        .map(|c| c.name.as_str())
+}
+
+fn fmt_evidence(parsed: &ParsedFile, rel: &str, line: usize) -> String {
+    match enclosing_symbol_at_line(parsed, line) {
+        Some(sym) => format!("{rel}:{line}:{sym}"),
+        None => format!("{rel}:{line}"),
+    }
+}
+
+struct AnalysisCtx<'a> {
+    opts: &'a TriageArgs,
+    triage_cfg: &'a TriageConfig,
+    query_pack: &'a cst::QueryPack,
+    repo_top: &'a Path,
+    base_rev: &'a str,
+    hot_globset: &'a GlobSet,
+    disable_rules: &'a BTreeSet<String>,
+    rule_map: BTreeMap<&'a str, &'a DeclarativeRuleSpec>,
+    tier: ModelTier,
+}
+
+#[derive(Default)]
+struct FileScanAcc {
+    raw_findings: Vec<GateFinding>,
+    pending_swallows: Vec<(String, usize, String)>,
+    pending_swallow_seen: BTreeSet<(String, usize)>,
+    emitted_lint_gags: BTreeSet<(String, usize)>,
+    formal_appeasements: Vec<AppeasementDelta>,
+    deleted_test_appeasements: Vec<AppeasementDelta>,
+    cognitive_reports: Vec<CognitiveReport>,
+    changed_pairs: Vec<graph_rope::ChangedFilePair>,
+    all_parsed: Vec<ParsedFile>,
+    focal_slices: Vec<FocalSlice>,
+    focal_seen: BTreeSet<(String, String, usize)>,
+    high_arity_seen: BTreeSet<(String, usize, String)>,
+    saw_formal: bool,
+    saw_manifest: bool,
+}
+
+pub fn analyze_repo(
+    opts: &TriageArgs,
+    cfg_dir: &Path,
     triage_cfg: &TriageConfig,
-    findings: &[GateFinding],
-) -> BTreeMap<String, String> {
-    let triggered: BTreeSet<String> = findings.iter().map(|f| f.gate.clone()).collect();
+) -> Result<TriageReport, (i32, String)> {
+    let coarse_cfg = load_coarse_routes_checked(cfg_dir).map_err(|e| (2, format!("ERROR: {e}")))?;
+    let query_pack = cst::QueryPack::load_and_validate(&cfg_dir.join("queries"), &triage_cfg.rules)
+        .map_err(|e| (2, format!("ERROR: {e}")))?;
+    let tier = resolve_model_tier(opts.tier.as_deref());
+    if let Some(ref q) = opts.query {
+        return Ok(build_query_report(opts, &coarse_cfg, triage_cfg, tier, q));
+    }
+    let Some(repo_top) = git_toplevel(&opts.repo) else {
+        return Err((1, umbrella_repo_error(&opts.repo)));
+    };
+    let dirty_submodules = detect_dirty_submodules(&repo_top, opts.base.as_deref());
+    let changed_info = list_changed_files(&repo_top, opts.base.as_deref(), opts.all_files)
+        .map_err(|e| (1, format!("ERROR: {e}")))?;
+    let policy = discover_policy_overrides_full(
+        &repo_top,
+        &changed_info.changed,
+        triage_cfg.thresholds.rope_decay_gamma,
+    );
+    let hot_globset = compile_glob_set(&policy.hot_paths);
+    let rule_map: BTreeMap<&str, &DeclarativeRuleSpec> = triage_cfg
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let disable_rules = policy.disable_rules.clone();
+    let ctx = AnalysisCtx {
+        opts,
+        triage_cfg,
+        query_pack: &query_pack,
+        repo_top: &repo_top,
+        base_rev: opts.base.as_deref().unwrap_or("HEAD"),
+        hot_globset: &hot_globset,
+        disable_rules: &disable_rules,
+        rule_map,
+        tier,
+    };
+    let mut acc = FileScanAcc::default();
+    for rel in &changed_info.changed {
+        process_changed_file(&ctx, rel, &changed_info.new_files, &changed_info.renamed_from, &mut acc);
+    }
+    finalize_report(&ctx, &coarse_cfg, policy, dirty_submodules, changed_info, acc)
+}
+
+fn build_query_report(
+    opts: &TriageArgs,
+    coarse_cfg: &CoarseRoutesConfig,
+    triage_cfg: &TriageConfig,
+    tier: ModelTier,
+    q: &str,
+) -> TriageReport {
+    let policy = if opts.repo.is_dir() {
+        discover_policy_overrides_full(&opts.repo, &[], triage_cfg.thresholds.rope_decay_gamma)
+    } else {
+        PolicyOverrides::default()
+    };
+    let coarse = match_coarse_routes(coarse_cfg, &[], Some(q));
+    let (routed_skills, wave_split_hint) =
+        route_skills(&[], &coarse, &[], Some(q), triage_cfg.thresholds.max_skills);
+    TriageReport {
+        repo: opts.repo.to_string_lossy().to_string(),
+        model_tier: tier,
+        changed_files: Vec::new(),
+        policy_overrides: policy.policy_files,
+        exempt_gates: policy.exempt_gates,
+        push_on_commit: policy.push_on_commit,
+        dirty_submodules: Vec::new(),
+        routed_skills,
+        wave_split_hint,
+        local_docs: Vec::new(),
+        compile_dbs: Vec::new(),
+        co_mutated_contracts: Vec::new(),
+        unresolved_appeasements: 0,
+        findings: Vec::new(),
+        rope: RopeContext {
+            appeasements: Vec::new(),
+            field_peers: Vec::new(),
+            hop2_callers: Vec::new(),
+            lifecycle_pairs: Vec::new(),
+            weighted_routes: Vec::new(),
+            distant_layer_notes: Vec::new(),
+        },
+        cognitive: Vec::new(),
+        checklist_slices: BTreeMap::new(),
+        focal_slices: Vec::new(),
+        audit_shards: Vec::new(),
+    }
+}
+
+fn umbrella_repo_error(repo: &Path) -> String {
+    let mut child_set: BTreeSet<String> = find_child_git_repos(repo, 2)
+        .into_iter()
+        .map(|p| normalize_slash(&p.strip_prefix(repo).unwrap_or(&p).to_string_lossy()))
+        .collect();
+    child_set.extend(load_declared_subrepos(repo));
+    let list = if child_set.is_empty() {
+        "none".to_string()
+    } else {
+        child_set.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "ERROR: '{}' is not a Git repository; found child Git repositories: {} — run per child repo",
+        repo.display(),
+        list
+    )
+}
+
+fn process_changed_file(
+    ctx: &AnalysisCtx<'_>,
+    rel: &str,
+    new_files_set: &BTreeSet<String>,
+    renamed_from: &BTreeMap<String, String>,
+    acc: &mut FileScanAcc,
+) {
+    for (gate, reason) in classify_manifest_gates(rel) {
+        acc.raw_findings.push(GateFinding {
+            gate: gate.to_string(),
+            rule: "manifest_gate".to_string(),
+            reason: reason.to_string(),
+            evidence: rel.to_string(),
+            is_appeasement: false,
+        });
+        acc.saw_manifest = true;
+    }
+    if is_formal_file(rel) {
+        acc.saw_formal = true;
+    }
+    let before_rel = renamed_from.get(rel).map(String::as_str).unwrap_or(rel);
+    let full = ctx.repo_top.join(rel);
+    if !full.is_file() {
+        handle_deleted_file(ctx, rel, before_rel, acc);
+        return;
+    }
+    let Ok(after_raw) = fs::read_to_string(&full) else { return };
+    let before_raw = (!ctx.opts.all_files)
+        .then(|| git_show_file(ctx.repo_top, ctx.base_rev, before_rel))
+        .flatten();
+    if !ctx.opts.all_files && is_formal_contract_ext(rel) {
+        acc.formal_appeasements.extend(graph_rope::detect_formal_contract_weakening(
+            rel,
+            before_raw.as_deref(),
+            Some(&after_raw),
+        ));
+    }
+    let Some(lang) = Lang::from_path(Path::new(rel)) else { return };
+    let parsed = cst::parse_source_with_config(rel, lang, &after_raw, Some(ctx.triage_cfg), Some(ctx.query_pack));
+    let is_new_or_all = ctx.opts.all_files || new_files_set.contains(rel);
+    let added_lines = compute_added_lines(ctx.repo_top, rel, ctx.opts.base.as_deref(), is_new_or_all, parsed.lines_total);
+    let before_parsed = before_raw.as_deref().map(|src| {
+        cst::parse_source_with_config(before_rel, lang, src, Some(ctx.triage_cfg), Some(ctx.query_pack))
+    });
+    let test_bench = cst::is_test_path(rel);
+    let is_hot_path = ctx.hot_globset.is_match(rel);
+    let mut finding_lines = Vec::new();
+    collect_hil_finding(&parsed, rel, test_bench, &mut finding_lines, &mut acc.raw_findings);
+    collect_rule_hits(
+        ctx,
+        &parsed,
+        rel,
+        &FileHitFlags { is_new_or_all, added_lines: &added_lines, test_bench, is_hot_path },
+        &mut finding_lines,
+        acc,
+    );
+    collect_guard_hits(&parsed, rel, is_new_or_all, &added_lines, &mut finding_lines, &mut acc.raw_findings);
+    if !test_bench {
+        collect_cognitive_findings(ctx.triage_cfg, &parsed, rel, &mut finding_lines, acc);
+    }
+    collect_lint_and_swallow_hits(&parsed, rel, is_new_or_all, &added_lines, test_bench, &mut finding_lines, acc);
+    maybe_capture_focal_slice(ctx, rel, &parsed, &finding_lines, &added_lines, &after_raw, acc);
+    acc.all_parsed.push(parsed.clone());
+    acc.changed_pairs.push((before_parsed, parsed, before_raw, after_raw, added_lines));
+}
+
+fn handle_deleted_file(ctx: &AnalysisCtx<'_>, rel: &str, before_rel: &str, acc: &mut FileScanAcc) {
+    if ctx.opts.all_files {
+        return;
+    }
+    let before_raw = git_show_file(ctx.repo_top, ctx.base_rev, before_rel);
+    if is_formal_contract_ext(rel) || is_formal_contract_ext(before_rel) {
+        acc.formal_appeasements.extend(graph_rope::detect_formal_contract_weakening(
+            rel,
+            before_raw.as_deref(),
+            None,
+        ));
+    }
+    if !(cst::is_test_path(rel) || cst::is_test_path(before_rel)) {
+        return;
+    }
+    let (Some(lang), Some(bsrc)) = (Lang::from_path(Path::new(before_rel)), before_raw.as_deref()) else {
+        return;
+    };
+    let before_parsed = cst::parse_source_with_config(before_rel, lang, bsrc, Some(ctx.triage_cfg), Some(ctx.query_pack));
+    let empty_after = cst::parse_source_with_config(rel, lang, "", Some(ctx.triage_cfg), Some(ctx.query_pack));
+    acc.deleted_test_appeasements
+        .extend(graph_rope::detect_appeasements(Some(&before_parsed), &empty_after, Some(bsrc), ""));
+}
+
+fn collect_hil_finding(
+    parsed: &ParsedFile,
+    rel: &str,
+    test_bench: bool,
+    finding_lines: &mut Vec<usize>,
+    out: &mut Vec<GateFinding>,
+) {
+    let needs_check = test_bench
+        && matches!(parsed.lang, Lang::Python | Lang::Rust | Lang::Bash | Lang::C | Lang::Cpp)
+        && !parsed.hil_open_hits.is_empty()
+        && parsed.hil_lock_hits.is_empty();
+    if !needs_check {
+        return;
+    }
+    let (open_line, open_snip) = &parsed.hil_open_hits[0];
+    finding_lines.push(*open_line);
+    out.push(GateFinding {
+        gate: "CG-18".to_string(),
+        rule: "hil_open_no_lock".to_string(),
+        reason: truncate_utf8_chars(open_snip.trim(), 64),
+        evidence: fmt_evidence(parsed, rel, *open_line),
+        is_appeasement: false,
+    });
+}
+
+struct FileHitFlags<'a> {
+    is_new_or_all: bool,
+    added_lines: &'a BTreeSet<usize>,
+    test_bench: bool,
+    is_hot_path: bool,
+}
+
+fn collect_rule_hits(
+    ctx: &AnalysisCtx<'_>,
+    parsed: &ParsedFile,
+    rel: &str,
+    flags: &FileHitFlags<'_>,
+    finding_lines: &mut Vec<usize>,
+    acc: &mut FileScanAcc,
+) {
+    let FileHitFlags { is_new_or_all, added_lines, test_bench, is_hot_path } = *flags;
+    for hit in &parsed.rule_hits {
+        if matches!(hit.rule_id.as_str(), "cg18.hil_open" | "cg18.hil_lock") {
+            continue;
+        }
+        if !is_new_or_all && !added_lines.contains(&hit.line) {
+            continue;
+        }
+        if ctx.disable_rules.contains(&hit.rule_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let scope = ctx
+            .rule_map
+            .get(hit.rule_id.as_str())
+            .map(|r| r.scope)
+            .unwrap_or(RuleScope::NonTest);
+        let in_scope = match scope {
+            RuleScope::LoopOrHot => !test_bench && (hit.in_loop_or_hot || is_hot_path),
+            RuleScope::NonTest => !test_bench,
+            RuleScope::TestOnly => test_bench,
+            RuleScope::Any => true,
+        };
+        if !in_scope {
+            continue;
+        }
+        if hit.gate == "CG-09" && hit.rule_id.to_ascii_lowercase().contains("swallow") {
+            let key = (rel.to_string(), hit.line);
+            if acc.pending_swallow_seen.insert(key.clone()) {
+                finding_lines.push(hit.line);
+                acc.pending_swallows.push((key.0, key.1, fmt_evidence(parsed, rel, hit.line)));
+            }
+            continue;
+        }
+        if hit.gate == "CG-09" && hit.rule_id.to_ascii_lowercase().contains("lint_gag") {
+            acc.emitted_lint_gags.insert((rel.to_string(), hit.line));
+        }
+        finding_lines.push(hit.line);
+        acc.raw_findings.push(GateFinding {
+            gate: hit.gate.clone(),
+            rule: hit.rule_id.clone(),
+            reason: if hit.title.is_empty() {
+                truncate_utf8_chars(hit.snippet.trim(), 64)
+            } else {
+                hit.title.clone()
+            },
+            evidence: fmt_evidence(parsed, rel, hit.line),
+            is_appeasement: false,
+        });
+    }
+}
+
+fn collect_guard_hits(
+    parsed: &ParsedFile,
+    rel: &str,
+    is_new_or_all: bool,
+    added_lines: &BTreeSet<usize>,
+    finding_lines: &mut Vec<usize>,
+    out: &mut Vec<GateFinding>,
+) {
+    for g in &parsed.guards {
+        if g.is_header_include_guard || g.is_compiler_capability_only {
+            continue;
+        }
+        if !is_new_or_all && !added_lines.contains(&g.line) {
+            continue;
+        }
+        finding_lines.push(g.line);
+        out.push(GateFinding {
+            gate: "CG-03".to_string(),
+            rule: "conditional_guard".to_string(),
+            reason: truncate_utf8_chars(g.raw_text.trim(), 72),
+            evidence: fmt_evidence(parsed, rel, g.line),
+            is_appeasement: false,
+        });
+    }
+}
+
+fn collect_cognitive_findings(
+    cfg: &TriageConfig,
+    parsed: &ParsedFile,
+    rel: &str,
+    finding_lines: &mut Vec<usize>,
+    acc: &mut FileScanAcc,
+) {
+    let cog = cst::analyze_cognitive(parsed, &cfg.thresholds);
+    for (name, line, depth) in &cog.overloaded_callables {
+        finding_lines.push(*line);
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-01".to_string(),
+            rule: "overloaded_nesting".to_string(),
+            reason: format!("depth={depth}>={}", cfg.thresholds.max_callable_nesting),
+            evidence: format!("{rel}:{line}:{name}"),
+            is_appeasement: false,
+        });
+    }
+    if cog.state_islands.len() >= 2 {
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-01".to_string(),
+            rule: "state_islands".to_string(),
+            reason: format!("islands={}", cog.state_islands.len()),
+            evidence: format!("{rel}:1:islands={}", cog.state_islands.len()),
+            is_appeasement: false,
+        });
+    }
+    for (name, line, pub_super) in &cog.scattered_types {
+        finding_lines.push(*line);
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-01".to_string(),
+            rule: "scattered_pub_super".to_string(),
+            reason: format!("pub_super={pub_super}>={}", cfg.thresholds.max_pub_super_fields),
+            evidence: format!("{rel}:{line}:{name}"),
+            is_appeasement: false,
+        });
+    }
+    for (name, line, arity) in &cog.high_arity_callables {
+        if acc.high_arity_seen.insert((rel.to_string(), *line, name.clone())) {
+            finding_lines.push(*line);
+            acc.raw_findings.push(GateFinding {
+                gate: "CG-01".to_string(),
+                rule: "high_arity".to_string(),
+                reason: format!("params={arity}>={}", cfg.thresholds.max_callable_arity),
+                evidence: format!("{rel}:{line}:{name}"),
+                is_appeasement: false,
+            });
+        }
+    }
+    if !cog.overloaded_callables.is_empty()
+        || cog.state_islands.len() >= 2
+        || !cog.scattered_types.is_empty()
+        || !cog.high_arity_callables.is_empty()
+    {
+        acc.cognitive_reports.push(cog);
+    }
+}
+
+fn collect_lint_and_swallow_hits(
+    parsed: &ParsedFile,
+    rel: &str,
+    is_new_or_all: bool,
+    added_lines: &BTreeSet<usize>,
+    test_bench: bool,
+    finding_lines: &mut Vec<usize>,
+    acc: &mut FileScanAcc,
+) {
+    for (line, text) in &parsed.lint_gags {
+        if (!is_new_or_all && !added_lines.contains(line))
+            || !acc.emitted_lint_gags.insert((rel.to_string(), *line))
+        {
+            continue;
+        }
+        finding_lines.push(*line);
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-09".to_string(),
+            rule: "lint_gag".to_string(),
+            reason: truncate_utf8_chars(text.trim(), 64),
+            evidence: fmt_evidence(parsed, rel, *line),
+            is_appeasement: false,
+        });
+    }
+    if test_bench {
+        return;
+    }
+    for (line, _text) in &parsed.error_swallows {
+        if !is_new_or_all && !added_lines.contains(line) {
+            continue;
+        }
+        let key = (rel.to_string(), *line);
+        if acc.pending_swallow_seen.insert(key.clone()) {
+            finding_lines.push(*line);
+            acc.pending_swallows.push((key.0, key.1, fmt_evidence(parsed, rel, *line)));
+        }
+    }
+}
+
+fn maybe_capture_focal_slice(
+    ctx: &AnalysisCtx<'_>,
+    rel: &str,
+    parsed: &ParsedFile,
+    finding_lines: &[usize],
+    added_lines: &BTreeSet<usize>,
+    after_raw: &str,
+    acc: &mut FileScanAcc,
+) {
+    if !(ctx.tier == ModelTier::Lite || ctx.opts.audit_pack) || acc.focal_slices.len() >= 6 {
+        return;
+    }
+    let Some(anchor_ln) = choose_focal_anchor_line(parsed, finding_lines, added_lines, after_raw) else {
+        return;
+    };
+    let Some(slice) = cst::build_focal_slice_with_config(ctx.repo_top, rel, &anchor_ln.to_string(), ctx.tier, parsed, after_raw, Some(ctx.triage_cfg)) else {
+        return;
+    };
+    let skey = (slice.file.clone(), slice.symbol.clone(), slice.start_line);
+    if acc.focal_seen.insert(skey) {
+        acc.focal_slices.push(slice);
+    }
+}
+
+fn finalize_report(
+    ctx: &AnalysisCtx<'_>,
+    coarse_cfg: &CoarseRoutesConfig,
+    policy: PolicyOverrides,
+    dirty_submodules: Vec<String>,
+    changed_info: ChangedFilesInfo,
+    mut acc: FileScanAcc,
+) -> Result<TriageReport, (i32, String)> {
+    maybe_add_doc_sync(ctx.repo_top, &mut acc);
+    for (sym, loc_a, loc_b) in cst::detect_cg02_duplicates_with_config(&acc.all_parsed, ctx.triage_cfg) {
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-02".to_string(),
+            rule: "duplicate_symbol".to_string(),
+            reason: sym.clone(),
+            evidence: format!("{loc_a}<->{loc_b}:{sym}"),
+            is_appeasement: false,
+        });
+    }
+    let changed_files = changed_info.changed;
+    let changed_set: BTreeSet<String> = changed_files.iter().cloned().collect();
+    let new_files: Vec<String> = changed_info.new_files.into_iter().collect();
+    let neighbors = collect_neighbor_files(ctx.repo_top, &changed_set, 24, ctx.triage_cfg, ctx.query_pack);
+    let peer_pool = merge_peer_pool(&acc.all_parsed, &neighbors);
+    let mut rope = graph_rope::build_rope_context_with_config(
+        ctx.repo_top,
+        &acc.changed_pairs,
+        &new_files,
+        &peer_pool,
+        ctx.triage_cfg,
+    );
+    rope.field_peers = filter_and_dedup_field_peers(rope.field_peers, &acc.changed_pairs, &peer_pool);
+    if ctx.opts.all_files {
+        rope.appeasements.clear();
+    } else {
+        rope.appeasements.append(&mut acc.formal_appeasements);
+        rope.appeasements.append(&mut acc.deleted_test_appeasements);
+    }
+    append_appeasement_and_swallow_findings(&rope, &mut acc);
+    let findings: Vec<GateFinding> = acc
+        .raw_findings
+        .into_iter()
+        .filter(|f| !policy.exempt_gates.contains_key(&f.gate.to_ascii_uppercase()))
+        .collect();
+    let co_mutated_contracts = if ctx.opts.all_files {
+        Vec::new()
+    } else {
+        detect_co_mutated_contracts(&changed_files)
+    };
+    let unresolved_appeasements = rope
+        .appeasements
+        .iter()
+        .filter(|a| !is_appeasement_waived(a, &policy.allow_appeasements))
+        .count();
+    let weighted_routes = graph_rope::match_weighted_routes(
+        ctx.repo_top,
+        &changed_files,
+        ctx.triage_cfg.thresholds.rope_decay_gamma,
+    );
+    let coarse_routes = match_coarse_routes(coarse_cfg, &changed_files, ctx.opts.query.as_deref());
+    let (routed_skills, wave_split_hint) = route_skills(
+        &weighted_routes,
+        &coarse_routes,
+        &changed_files,
+        ctx.opts.query.as_deref(),
+        ctx.triage_cfg.thresholds.max_skills,
+    );
+    let (local_docs, compile_dbs) = collect_route_metadata(&weighted_routes);
+    let checklist_slices = build_checklist_slices(ctx.triage_cfg, &findings);
+    let audit_shards = build_audit_shards(&findings, &acc.focal_slices, ctx.triage_cfg.thresholds.audit_shard_max_gates);
+    let triggered_gates: Vec<String> = findings.iter().map(|f| f.gate.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    if ctx.opts.base.is_none()
+        && !ctx.opts.all_files
+        && ctx.opts.query.is_none()
+        && !ctx.opts.no_stamp
+        && !changed_files.is_empty()
+    {
+        let receipt = StampReceipt {
+            routed_skills: routed_skills.clone(),
+            unresolved_appeasements,
+            triggered_gates,
+            co_mutated_contracts: co_mutated_contracts.clone(),
+            findings_total: findings.len(),
+            ttl_hint: ctx.triage_cfg.thresholds.stamp_ttl_seconds,
+        };
+        if let Err(e) = write_triage_stamp_receipt_to_dir(ctx.repo_top, &receipt, &stamp_dir()) {
+            eprintln!("WARN: failed to write triage stamp: {e}");
+        }
+    }
+    Ok(TriageReport {
+        repo: ctx.repo_top.to_string_lossy().to_string(),
+        model_tier: ctx.tier,
+        changed_files,
+        policy_overrides: policy.policy_files,
+        exempt_gates: policy.exempt_gates,
+        push_on_commit: policy.push_on_commit,
+        dirty_submodules,
+        routed_skills,
+        wave_split_hint,
+        local_docs,
+        compile_dbs,
+        co_mutated_contracts,
+        unresolved_appeasements,
+        findings,
+        rope,
+        cognitive: acc.cognitive_reports,
+        checklist_slices,
+        focal_slices: acc.focal_slices,
+        audit_shards,
+    })
+}
+
+fn maybe_add_doc_sync(repo_top: &Path, acc: &mut FileScanAcc) {
+    if !(acc.saw_formal && acc.saw_manifest) {
+        return;
+    }
+    let doc = if repo_top.join("ARCHITECTURE.md").is_file() {
+        Some("ARCHITECTURE.md")
+    } else if repo_top.join("README.md").is_file() {
+        Some("README.md")
+    } else {
+        None
+    };
+    if let Some(d) = doc {
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-18".to_string(),
+            rule: "formal_doc_sync".to_string(),
+            reason: d.to_string(),
+            evidence: format!("{d}:1:sync"),
+            is_appeasement: false,
+        });
+    }
+}
+
+fn merge_peer_pool(all_parsed: &[ParsedFile], neighbors: &[ParsedFile]) -> Vec<ParsedFile> {
+    let mut pool = Vec::with_capacity(all_parsed.len() + neighbors.len());
+    let mut seen = BTreeSet::new();
+    for pf in all_parsed.iter().chain(neighbors.iter()) {
+        if seen.insert(pf.path.clone()) {
+            pool.push(pf.clone());
+        }
+    }
+    pool
+}
+
+fn append_appeasement_and_swallow_findings(rope: &RopeContext, acc: &mut FileScanAcc) {
+    let mut swallow_locs = BTreeSet::new();
+    for a in &rope.appeasements {
+        let (pascal, snake) = appeasement_kind_names(a.kind);
+        if a.kind == AppeasementKind::ErrorSwallow {
+            swallow_locs.insert((a.file.clone(), a.line));
+        }
+        acc.raw_findings.push(GateFinding {
+            gate: appeasement_gate(a.kind).to_string(),
+            rule: snake.to_string(),
+            reason: truncate_utf8_chars(a.detail.trim(), 72),
+            evidence: format!("{}:{}:{pascal}", a.file, a.line),
+            is_appeasement: true,
+        });
+    }
+    for (rel, line, evidence) in acc.pending_swallows.drain(..) {
+        if swallow_locs.contains(&(rel, line)) {
+            continue;
+        }
+        acc.raw_findings.push(GateFinding {
+            gate: "CG-09".to_string(),
+            rule: "error_swallow".to_string(),
+            reason: "error_swallow".to_string(),
+            evidence,
+            is_appeasement: false,
+        });
+    }
+}
+
+fn collect_route_metadata(weighted_routes: &[WeightedRoute]) -> (Vec<String>, Vec<String>) {
+    let mut docs = BTreeSet::new();
+    let mut dbs = BTreeSet::new();
+    for wr in weighted_routes {
+        docs.extend(wr.local_docs.iter().cloned());
+        if let Some(ref db) = wr.compile_db {
+            if !db.trim().is_empty() {
+                dbs.insert(db.clone());
+            }
+        }
+    }
+    (docs.into_iter().collect(), dbs.into_iter().collect())
+}
+
+fn build_checklist_slices(triage_cfg: &TriageConfig, findings: &[GateFinding]) -> BTreeMap<String, String> {
+    let triggered: BTreeSet<&str> = findings.iter().map(|f| f.gate.as_str()).collect();
     let mut slices = BTreeMap::new();
     for spec in &triage_cfg.gates {
-        if triggered.contains(&spec.id) {
+        if triggered.contains(spec.id.as_str()) {
             slices.insert(spec.id.clone(), spec.checklist.clone());
         }
     }
@@ -1757,670 +2408,41 @@ fn build_audit_shards(
     if gates.is_empty() {
         return Vec::new();
     }
-    let mut shards = Vec::new();
-    for (idx, chunk) in gates.chunks(chunk_size).enumerate() {
-        let gate_set: BTreeSet<&str> = chunk.iter().map(|s| s.as_str()).collect();
-        let shard_findings: Vec<GateFinding> = findings
-            .iter()
-            .filter(|f| gate_set.contains(f.gate.as_str()))
-            .cloned()
-            .collect();
-        let touched_files: BTreeSet<&str> = shard_findings
-            .iter()
-            .map(|f| f.evidence.split(':').next().unwrap_or(f.evidence.as_str()))
-            .collect();
-        let shard_slices: Vec<FocalSlice> = focal_slices
-            .iter()
-            .filter(|s| touched_files.contains(s.file.as_str()))
-            .cloned()
-            .collect();
-        shards.push(AuditShard {
-            shard_id: idx + 1,
-            gates: chunk.to_vec(),
-            findings: shard_findings,
-            focal_slices: shard_slices,
-        });
-    }
-    shards
+    gates
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let gate_set: BTreeSet<&str> = chunk.iter().map(String::as_str).collect();
+            let shard_findings: Vec<GateFinding> = findings
+                .iter()
+                .filter(|f| gate_set.contains(f.gate.as_str()))
+                .cloned()
+                .collect();
+            let touched: BTreeSet<&str> = shard_findings
+                .iter()
+                .map(|f| evidence_file(&f.evidence))
+                .collect();
+            let shard_slices: Vec<FocalSlice> = focal_slices
+                .iter()
+                .filter(|s| touched.contains(s.file.as_str()))
+                .cloned()
+                .collect();
+            AuditShard {
+                shard_id: idx + 1,
+                gates: chunk.to_vec(),
+                findings: shard_findings,
+                focal_slices: shard_slices,
+            }
+        })
+        .collect()
 }
 
-pub fn analyze_repo(
-    opts: &TriageArgs,
-    cfg_dir: &Path,
-    triage_cfg: &TriageConfig,
-) -> Result<TriageReport, (i32, String)> {
-    let coarse_cfg = load_coarse_routes_checked(cfg_dir).map_err(|e| (2, format!("ERROR: {e}")))?;
-    let query_pack = cst::QueryPack::load_from_dir(&cfg_dir.join("queries"))
-        .map_err(|e| (2, format!("ERROR: {e}")))?;
-    let tier = resolve_model_tier(opts.tier.as_deref());
+fn evidence_file(evidence: &str) -> &str {
+    evidence.split(':').next().unwrap_or(evidence)
+}
 
-    if let Some(ref q) = opts.query {
-        let policy = if opts.repo.is_dir() {
-            discover_policy_overrides_full(&opts.repo, &[], triage_cfg.thresholds.rope_decay_gamma)
-        } else {
-            PolicyOverrides::default()
-        };
-        let coarse = match_coarse_routes(&coarse_cfg, &[], Some(q));
-        let (routed_skills, wave_split_hint) =
-            route_skills(&[], &coarse, &[], Some(q), triage_cfg.thresholds.max_skills);
-        return Ok(TriageReport {
-            repo: opts.repo.to_string_lossy().to_string(),
-            model_tier: tier,
-            changed_files: Vec::new(),
-            policy_overrides: policy.policy_files,
-            exempt_gates: policy.exempt_gates,
-            push_on_commit: policy.push_on_commit,
-            dirty_submodules: Vec::new(),
-            routed_skills,
-            wave_split_hint,
-            local_docs: Vec::new(),
-            compile_dbs: Vec::new(),
-            findings: Vec::new(),
-            rope: RopeContext {
-                appeasements: Vec::new(),
-                field_peers: Vec::new(),
-                lifecycle_pairs: Vec::new(),
-                weighted_routes: Vec::new(),
-                distant_layer_notes: Vec::new(),
-            },
-            cognitive: Vec::new(),
-            checklist_slices: BTreeMap::new(),
-            focal_slices: Vec::new(),
-            audit_shards: Vec::new(),
-        });
-    }
-
-    let Some(repo_top) = git_toplevel(&opts.repo) else {
-        let mut child_set: BTreeSet<String> = find_child_git_repos(&opts.repo, 2)
-            .into_iter()
-            .map(|p| {
-                normalize_slash(
-                    &p.strip_prefix(&opts.repo)
-                        .unwrap_or(&p)
-                        .to_string_lossy(),
-                )
-            })
-            .collect();
-        for declared in load_declared_subrepos(&opts.repo) {
-            child_set.insert(declared);
-        }
-        let list = if child_set.is_empty() {
-            "none".to_string()
-        } else {
-            child_set.into_iter().collect::<Vec<_>>().join(", ")
-        };
-        return Err((
-            1,
-            format!(
-                "ERROR: '{}' is not a Git repository; found child Git repositories: {} — run per child repo",
-                opts.repo.display(),
-                list
-            ),
-        ));
-    };
-
-    let dirty_submodules = detect_dirty_submodules(&repo_top, opts.base.as_deref());
-    let changed_info = list_changed_files(&repo_top, opts.base.as_deref(), opts.all_files)
-        .map_err(|e| (1, format!("ERROR: {e}")))?;
-    let changed_files = changed_info.changed;
-    let new_files_set = changed_info.new_files;
-    let renamed_from = changed_info.renamed_from;
-    let policy = discover_policy_overrides_full(
-        &repo_top,
-        &changed_files,
-        triage_cfg.thresholds.rope_decay_gamma,
-    );
-    let policy_overrides = policy.policy_files;
-    let exempt_gates = policy.exempt_gates;
-    let push_on_commit = policy.push_on_commit;
-    let changed_set: BTreeSet<String> = changed_files.iter().cloned().collect();
-    let new_files: Vec<String> = new_files_set.iter().cloned().collect();
-
-    let mut raw_findings: Vec<GateFinding> = Vec::new();
-    let mut pending_error_swallows: Vec<(String, usize, String)> = Vec::new();
-    let mut formal_appeasements: Vec<crate::types::AppeasementDelta> = Vec::new();
-    let mut deleted_test_appeasements: Vec<crate::types::AppeasementDelta> = Vec::new();
-    let mut cognitive_reports: Vec<CognitiveReport> = Vec::new();
-    let mut changed_pairs: Vec<graph_rope::ChangedFilePair> = Vec::new();
-    let mut all_parsed: Vec<ParsedFile> = Vec::new();
-    let mut focal_slices: Vec<FocalSlice> = Vec::new();
-    let mut focal_seen: BTreeSet<(String, String, usize)> = BTreeSet::new();
-    let mut saw_formal = false;
-    let mut saw_manifest = false;
-    let mut high_arity_seen: BTreeSet<(String, usize, String)> = BTreeSet::new();
-    let base_rev = opts.base.as_deref().unwrap_or("HEAD");
-
-    for rel in &changed_files {
-        for (gate, reason) in classify_manifest_gates(rel) {
-            raw_findings.push(GateFinding {
-                gate: gate.to_string(),
-                rule: "Build/manifest gate".to_string(),
-                reason: reason.to_string(),
-                evidence: rel.clone(),
-                is_appeasement: false,
-            });
-            saw_manifest = true;
-        }
-        if is_formal_file(rel) {
-            saw_formal = true;
-        }
-
-        let before_rel = renamed_from.get(rel).map(String::as_str).unwrap_or(rel.as_str());
-        let full = repo_top.join(rel);
-        if !full.is_file() {
-            if !opts.all_files {
-                let before_raw = git_show_file(&repo_top, base_rev, before_rel);
-                if is_formal_contract_ext(rel) || is_formal_contract_ext(before_rel) {
-                    formal_appeasements.extend(graph_rope::detect_formal_contract_weakening(
-                        rel,
-                        before_raw.as_deref(),
-                        None,
-                    ));
-                }
-                if is_test_or_bench_path(rel) || is_test_or_bench_path(before_rel) {
-                    if let (Some(lang), Some(bsrc)) =
-                        (Lang::from_path(Path::new(before_rel)), before_raw.as_deref())
-                    {
-                        let before_parsed = cst::parse_source_with_config(
-                            before_rel,
-                            lang,
-                            bsrc,
-                            &triage_cfg.compiler_capability_macros,
-                            Some(&query_pack),
-                        );
-                        let empty_after = cst::parse_source_with_config(
-                            rel,
-                            lang,
-                            "",
-                            &triage_cfg.compiler_capability_macros,
-                            Some(&query_pack),
-                        );
-                        deleted_test_appeasements.extend(graph_rope::detect_appeasements(
-                            Some(&before_parsed),
-                            &empty_after,
-                            Some(bsrc),
-                            "",
-                        ));
-                    }
-                }
-            }
-            continue;
-        }
-
-        let Ok(after_raw) = fs::read_to_string(&full) else {
-            continue;
-        };
-        let before_raw = if opts.all_files {
-            None
-        } else {
-            git_show_file(&repo_top, base_rev, before_rel)
-        };
-        if !opts.all_files && is_formal_contract_ext(rel) {
-            formal_appeasements.extend(graph_rope::detect_formal_contract_weakening(
-                rel,
-                before_raw.as_deref(),
-                Some(&after_raw),
-            ));
-        }
-
-        let test_bench = is_test_or_bench_path(rel);
-        let Some(lang) = Lang::from_path(Path::new(rel)) else {
-            continue;
-        };
-        let parsed = cst::parse_source_with_config(
-            rel,
-            lang,
-            &after_raw,
-            &triage_cfg.compiler_capability_macros,
-            Some(&query_pack),
-        );
-        let is_new_or_all = opts.all_files || new_files_set.contains(rel);
-        let added_lines = compute_added_lines(
-            &repo_top,
-            rel,
-            opts.base.as_deref(),
-            is_new_or_all,
-            parsed.lines_total,
-        );
-        let before_parsed = before_raw.as_deref().map(|src| {
-            cst::parse_source_with_config(
-                before_rel,
-                lang,
-                src,
-                &triage_cfg.compiler_capability_macros,
-                Some(&query_pack),
-            )
-        });
-        let mut file_finding_lines: Vec<usize> = Vec::new();
-
-        // CST-driven HIL hardware access check across Python, Rust, and Bash test/bench/HIL files.
-        if test_bench
-            && matches!(lang, Lang::Python | Lang::Rust | Lang::Bash)
-            && !parsed.hil_open_hits.is_empty()
-            && parsed.hil_lock_hits.is_empty()
-        {
-            let (open_line, open_snip) = &parsed.hil_open_hits[0];
-            file_finding_lines.push(*open_line);
-            let snip = truncate_utf8_chars(open_snip.trim(), 64);
-            let evidence = if snip.is_empty() {
-                format!("{rel}:{open_line}")
-            } else {
-                format!("{rel}:{open_line} ({snip})")
-            };
-            raw_findings.push(GateFinding {
-                gate: "CG-18".to_string(),
-                rule: "HIL hardware open without lock".to_string(),
-                reason: "HIL/bench script opens hardware without a host OS/target lock".to_string(),
-                evidence,
-                is_appeasement: false,
-            });
-        }
-
-        // Runtime declarative .scm query hits.
-        for (gate, title, line, snippet) in &parsed.scm_gate_hits {
-            if !is_new_or_all && !added_lines.contains(line) {
-                continue;
-            }
-            file_finding_lines.push(*line);
-            let snip = truncate_utf8_chars(snippet.trim(), 64);
-            let evidence = if snip.is_empty() {
-                format!("{rel}:{line}")
-            } else {
-                format!("{rel}:{line} ({snip})")
-            };
-            raw_findings.push(GateFinding {
-                gate: gate.clone(),
-                rule: title.clone(),
-                reason: title.clone(),
-                evidence,
-                is_appeasement: false,
-            });
-        }
-
-        // CG-03 / CG-17 conditional guards (exact unmasked CST text).
-        for g in &parsed.guards {
-            if g.is_header_include_guard || g.is_compiler_capability_only {
-                continue;
-            }
-            if !added_lines.contains(&g.line) && !is_new_or_all {
-                continue;
-            }
-            file_finding_lines.push(g.line);
-            let snippet = truncate_utf8_chars(g.raw_text.trim(), 72);
-            for gid in ["CG-03", "CG-17"] {
-                raw_findings.push(GateFinding {
-                    gate: gid.to_string(),
-                    rule: "Conditional compilation guard".to_string(),
-                    reason: format!("Conditional compilation guard ({snippet})"),
-                    evidence: format!("{rel}:{} ({snippet})", g.line),
-                    is_appeasement: false,
-                });
-            }
-        }
-
-        // CG-01 cognitive locality (no mechanical 800L/1200L hard fail; skip test/bench files).
-        if !test_bench {
-            let cog = cst::analyze_cognitive(&parsed, &triage_cfg.thresholds);
-            for (name, line, depth) in &cog.overloaded_callables {
-                file_finding_lines.push(*line);
-                raw_findings.push(GateFinding {
-                    gate: "CG-01".to_string(),
-                    rule: "Overloaded callable nesting".to_string(),
-                    reason: format!(
-                        "Overloaded callable nesting depth={depth} (>= {}); extract intra-module helper",
-                        triage_cfg.thresholds.max_callable_nesting
-                    ),
-                    evidence: format!("{rel}:{line} ({name}, depth={depth})"),
-                    is_appeasement: false,
-                });
-            }
-            if cog.state_islands.len() >= 2 {
-                raw_findings.push(GateFinding {
-                    gate: "CG-01".to_string(),
-                    rule: "Disconnected state islands".to_string(),
-                    reason: format!(
-                        "Disconnected state islands ({} >= 2); consider capability split",
-                        cog.state_islands.len()
-                    ),
-                    evidence: format!("{rel} (islands={})", cog.state_islands.len()),
-                    is_appeasement: false,
-                });
-            }
-            for (name, line, pub_super) in &cog.scattered_types {
-                file_finding_lines.push(*line);
-                raw_findings.push(GateFinding {
-                    gate: "CG-01".to_string(),
-                    rule: "Scattered pub(super) fields".to_string(),
-                    reason: format!(
-                        "Scattered state type (pub(super) fields={pub_super} >= {})",
-                        triage_cfg.thresholds.max_pub_super_fields
-                    ),
-                    evidence: format!("{rel}:{line} ({name}, pub_super={pub_super})"),
-                    is_appeasement: false,
-                });
-            }
-            for (name, line, arity) in &cog.high_arity_callables {
-                if high_arity_seen.insert((rel.clone(), *line, name.clone())) {
-                    file_finding_lines.push(*line);
-                    raw_findings.push(GateFinding {
-                        gate: "CG-01".to_string(),
-                        rule: "High-arity callable".to_string(),
-                        reason: format!(
-                            "High-arity callable (params={arity} >= {} or allow(too_many_arguments))",
-                            triage_cfg.thresholds.max_callable_arity
-                        ),
-                        evidence: format!("{rel}:{line} ({name}, params={arity})"),
-                        is_appeasement: false,
-                    });
-                }
-            }
-            if !cog.overloaded_callables.is_empty()
-                || cog.state_islands.len() >= 2
-                || !cog.scattered_types.is_empty()
-                || !cog.high_arity_callables.is_empty()
-            {
-                cognitive_reports.push(cog);
-            }
-        }
-
-        // Line-based findings from CST ParsedFile.
-        {
-            let mut hit_ctx = LineHitCtx {
-                out: &mut raw_findings,
-                finding_lines: &mut file_finding_lines,
-                rel,
-                added_lines: &added_lines,
-                is_new_or_all,
-            };
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-06",
-                "External abort or unsafe teardown",
-                "External abort or unsafe teardown hit",
-                &parsed.cg06_abort_hits,
-            );
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-07",
-                "Dirty/busy flag without compare-clear or epoch fence",
-                "Dirty/busy state flag without compare-clear or epoch fence",
-                &parsed.cg07_dirty_hits,
-            );
-            if !test_bench {
-                push_line_hits(
-                    &mut hit_ctx,
-                    "CG-09",
-                    "Panic/unwrap path in non-test code",
-                    "Panic/unwrap path in non-test code",
-                    &parsed.cg09_panic_hits,
-                );
-                push_line_hits(
-                    &mut hit_ctx,
-                    "CG-10",
-                    "Spawn on production path",
-                    "Spawn on production path",
-                    &parsed.cg10_spawn_hits,
-                );
-                push_line_hits(
-                    &mut hit_ctx,
-                    "CG-10",
-                    "Heap allocation on production path",
-                    "Heap allocation on production path",
-                    &parsed.cg10_alloc_hits,
-                );
-            }
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-09",
-                "Lint suppression attribute/pragma",
-                "Lint suppression attribute/pragma",
-                &parsed.lint_gags,
-            );
-            if !test_bench {
-                for (line, text) in &parsed.error_swallows {
-                    if !is_new_or_all && !added_lines.contains(line) {
-                        continue;
-                    }
-                    hit_ctx.finding_lines.push(*line);
-                    pending_error_swallows.push((
-                        rel.clone(),
-                        *line,
-                        truncate_utf8_chars(text.trim(), 64),
-                    ));
-                }
-            }
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-11",
-                "Wall-clock API used",
-                "Wall-clock API used; verify monotonic clock for timeouts/intervals",
-                &parsed.cg11_wall_clock_hits,
-            );
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-13",
-                "Short timeout-polling wait",
-                "Short timeout-polling wait hit",
-                &parsed.cg13_short_timeout_hits,
-            );
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-18",
-                "Sleep synchronization hit",
-                "Sleep synchronization hit",
-                &parsed.cg18_sleep_hits,
-            );
-            push_line_hits(
-                &mut hit_ctx,
-                "CG-18",
-                "Bare error assertion",
-                "Bare error assertion without exact fault check",
-                &parsed.cg18_bare_err_asserts,
-            );
-        }
-
-        // Focal slices for Lite tier (and audit-pack), anchored on findings/callables rather than line 1 imports.
-        if (tier == ModelTier::Lite || opts.audit_pack) && focal_slices.len() < 6 {
-            if let Some(anchor_ln) =
-                choose_focal_anchor_line(&parsed, &file_finding_lines, &added_lines, &after_raw)
-            {
-                if let Some(slice) = cst::build_focal_slice(
-                    &repo_top,
-                    rel,
-                    &anchor_ln.to_string(),
-                    tier,
-                    &parsed,
-                    &after_raw,
-                ) {
-                    let skey = (slice.file.clone(), slice.symbol.clone(), slice.start_line);
-                    if focal_seen.insert(skey) {
-                        focal_slices.push(slice);
-                    }
-                }
-            }
-        }
-
-        all_parsed.push(parsed.clone());
-        changed_pairs.push((before_parsed, parsed, before_raw, after_raw, added_lines));
-    }
-
-    // CG-18 doc-sync hint when formal files + manifests changed and ARCHITECTURE.md/README.md exists.
-    if saw_formal && saw_manifest {
-        let doc_target = if repo_top.join("ARCHITECTURE.md").is_file() {
-            Some("ARCHITECTURE.md")
-        } else if repo_top.join("README.md").is_file() {
-            Some("README.md")
-        } else {
-            None
-        };
-        if let Some(doc) = doc_target {
-            raw_findings.push(GateFinding {
-                gate: "CG-18".to_string(),
-                rule: "Formal spec doc sync".to_string(),
-                reason: format!("Formal spec + manifest changed; verify doc sync with {doc}"),
-                evidence: doc.to_string(),
-                is_appeasement: false,
-            });
-        }
-    }
-
-    // CG-02 duplicates across changed files.
-    for (sym, loc_a, loc_b) in
-        cst::detect_cg02_duplicates(&all_parsed, &triage_cfg.boilerplate_symbols)
-    {
-        raw_findings.push(GateFinding {
-            gate: "CG-02".to_string(),
-            rule: "Duplicate symbol".to_string(),
-            reason: format!("Duplicate symbol '{sym}' across files"),
-            evidence: format!("{loc_a} <-> {loc_b} ({sym})"),
-            is_appeasement: false,
-        });
-    }
-
-    let neighbors = collect_neighbor_files(
-        &repo_top,
-        &changed_set,
-        24,
-        &triage_cfg.compiler_capability_macros,
-        Some(&query_pack),
-    );
-    // Merge intra-file & co-modified parsed files into peer pool (deduped by path).
-    let mut peer_pool: Vec<ParsedFile> = Vec::with_capacity(neighbors.len() + all_parsed.len());
-    let mut peer_paths: BTreeSet<String> = BTreeSet::new();
-    for pf in all_parsed.iter().chain(neighbors.iter()) {
-        if peer_paths.insert(pf.path.clone()) {
-            peer_pool.push(pf.clone());
-        }
-    }
-    let mut rope = graph_rope::build_rope_context(
-        &repo_top,
-        &changed_pairs,
-        &new_files,
-        &peer_pool,
-        triage_cfg.thresholds.rope_decay_gamma,
-    );
-    rope.field_peers = filter_and_dedup_field_peers(rope.field_peers, &changed_pairs, &peer_pool);
-    if opts.all_files {
-        rope.appeasements.clear();
-    } else {
-        rope.appeasements.extend(formal_appeasements);
-        rope.appeasements.extend(deleted_test_appeasements);
-    }
-
-    let mut swallow_appeasement_locs: BTreeSet<(String, usize)> = BTreeSet::new();
-    for a in &rope.appeasements {
-        if a.kind == AppeasementKind::ErrorSwallow {
-            swallow_appeasement_locs.insert((a.file.clone(), a.line));
-        }
-        let detail_snip = truncate_utf8_chars(a.detail.trim(), 72);
-        raw_findings.push(GateFinding {
-            gate: appeasement_gate(a.kind).to_string(),
-            rule: "Appeasement delta".to_string(),
-            reason: format!("[APPEASEMENT_SMELL] {:?}: {}", a.kind, a.detail),
-            evidence: format!("{}:{} ({:?}: {detail_snip})", a.file, a.line, a.kind),
-            is_appeasement: true,
-        });
-    }
-
-    // Deduplicate CG-09 error_swallows on (file, line) pairs already emitted as AppeasementKind::ErrorSwallow.
-    for (rel, line, snip) in pending_error_swallows {
-        if swallow_appeasement_locs.contains(&(rel.clone(), line)) {
-            continue;
-        }
-        let evidence = if snip.is_empty() {
-            format!("{rel}:{line}")
-        } else {
-            format!("{rel}:{line} ({snip})")
-        };
-        raw_findings.push(GateFinding {
-            gate: "CG-09".to_string(),
-            rule: "Discarded/swallowed error".to_string(),
-            reason: if snip.is_empty() {
-                "Silent error swallow".to_string()
-            } else {
-                format!("Silent error swallow: {snip}")
-            },
-            evidence,
-            is_appeasement: false,
-        });
-    }
-
-    // Apply workspace/local/subdir exempt_gates policy overrides.
-    let findings: Vec<GateFinding> = raw_findings
-        .into_iter()
-        .filter(|f| !exempt_gates.contains_key(&f.gate.to_ascii_uppercase()))
-        .collect();
-
-    let weighted_routes = graph_rope::match_weighted_routes(
-        &repo_top,
-        &changed_files,
-        triage_cfg.thresholds.rope_decay_gamma,
-    );
-    let coarse_routes = match_coarse_routes(&coarse_cfg, &changed_files, opts.query.as_deref());
-    let (routed_skills, wave_split_hint) = route_skills(
-        &weighted_routes,
-        &coarse_routes,
-        &changed_files,
-        opts.query.as_deref(),
-        triage_cfg.thresholds.max_skills,
-    );
-
-    let mut local_docs_set = BTreeSet::new();
-    let mut compile_dbs_set = BTreeSet::new();
-    for wr in &weighted_routes {
-        for d in &wr.local_docs {
-            local_docs_set.insert(d.clone());
-        }
-        if let Some(ref db) = wr.compile_db {
-            if !db.trim().is_empty() {
-                compile_dbs_set.insert(db.clone());
-            }
-        }
-    }
-    let local_docs: Vec<String> = local_docs_set.into_iter().collect();
-    let compile_dbs: Vec<String> = compile_dbs_set.into_iter().collect();
-
-    let checklist_slices = build_checklist_slices(triage_cfg, &findings);
-    let audit_shards = build_audit_shards(
-        &findings,
-        &focal_slices,
-        triage_cfg.thresholds.audit_shard_max_gates,
-    );
-
-    if opts.base.is_none()
-        && !opts.all_files
-        && opts.query.is_none()
-        && !opts.no_stamp
-        && !changed_files.is_empty()
-    {
-        if let Err(e) = write_triage_stamp(
-            &repo_top,
-            &routed_skills,
-            triage_cfg.thresholds.stamp_ttl_seconds,
-        ) {
-            eprintln!("WARN: failed to write triage stamp: {e}");
-        }
-    }
-
-    Ok(TriageReport {
-        repo: repo_top.to_string_lossy().to_string(),
-        model_tier: tier,
-        changed_files,
-        policy_overrides,
-        exempt_gates,
-        push_on_commit,
-        dirty_submodules,
-        routed_skills,
-        wave_split_hint,
-        local_docs,
-        compile_dbs,
-        findings,
-        rope,
-        cognitive: cognitive_reports,
-        checklist_slices,
-        focal_slices,
-        audit_shards,
-    })
+fn evidence_line(evidence: &str) -> Option<usize> {
+    evidence.split(':').nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 fn choose_focal_anchor_line(
@@ -2429,59 +2451,46 @@ fn choose_focal_anchor_line(
     added_lines: &BTreeSet<usize>,
     source: &str,
 ) -> Option<usize> {
-    // 1. Smallest callable containing any triggered finding line.
-    let mut best_finding_callable: Option<(usize, usize)> = None;
+    let mut best_finding: Option<(usize, usize)> = None;
     for &ln in finding_lines {
-        if let Some(c) = parsed
+        let Some(c) = parsed
             .callables
             .iter()
             .filter(|c| c.start_line <= ln && ln <= c.end_line)
             .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
-        {
-            let span = c.end_line.saturating_sub(c.start_line);
-            if best_finding_callable.map(|(s, _)| span < s).unwrap_or(true) {
-                best_finding_callable = Some((span, ln));
-            }
+        else {
+            continue;
+        };
+        let span = c.end_line.saturating_sub(c.start_line);
+        if best_finding.is_none_or(|(s, _)| span < s) {
+            best_finding = Some((span, ln));
         }
     }
-    if let Some((_, ln)) = best_finding_callable {
+    if let Some((_, ln)) = best_finding {
         return Some(ln);
     }
-
-    // 2. Smallest callable overlapping added lines.
-    let mut best_added_callable: Option<(usize, usize)> = None;
-    for c in &parsed.callables {
-        if added_lines.range(c.start_line..=c.end_line).next().is_some() {
-            let span = c.end_line.saturating_sub(c.start_line);
-            if best_added_callable.map(|(s, _)| span < s).unwrap_or(true) {
-                best_added_callable = Some((span, c.start_line));
-            }
-        }
+    let best_added = parsed
+        .callables
+        .iter()
+        .filter(|c| added_lines.range(c.start_line..=c.end_line).next().is_some())
+        .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+        .map(|c| c.start_line);
+    if best_added.is_some() {
+        return best_added;
     }
-    if let Some((_, ln)) = best_added_callable {
-        return Some(ln);
-    }
-
-    // 3. First triggered finding line.
     if let Some(&ln) = finding_lines.first() {
         return Some(ln);
     }
-
-    // 4. First non-import, non-blank, non-comment added line.
     let lines: Vec<&str> = source.lines().collect();
     for &ln in added_lines {
-        if let Some(txt) = ln.checked_sub(1).and_then(|idx| lines.get(idx)) {
-            let t = txt.trim();
-            if !t.is_empty()
-                && !t.starts_with("use ")
-                && !t.starts_with("#include")
-                && !t.starts_with("import ")
-                && !t.starts_with("from ")
-                && !t.starts_with("//")
-                && !t.starts_with('#')
-            {
-                return Some(ln);
-            }
+        let Some(txt) = ln.checked_sub(1).and_then(|idx| lines.get(idx)) else { continue };
+        let t = txt.trim();
+        let skip = t.is_empty()
+            || ["use ", "#include", "import ", "from ", "//", "#"]
+                .iter()
+                .any(|p| t.starts_with(p));
+        if !skip {
+            return Some(ln);
         }
     }
     added_lines.iter().next().copied()
@@ -2500,53 +2509,29 @@ fn filter_and_dedup_field_peers(
     changed_pairs: &[graph_rope::ChangedFilePair],
     peer_pool: &[ParsedFile],
 ) -> Vec<crate::types::CoupledPeer> {
-    let mut by_path: BTreeMap<&str, &ParsedFile> = BTreeMap::new();
-    for pf in peer_pool {
-        by_path.insert(pf.path.as_str(), pf);
-    }
-
+    let by_path: BTreeMap<&str, &ParsedFile> = peer_pool.iter().map(|pf| (pf.path.as_str(), pf)).collect();
     let mut touched_owners: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
     let mut self_added: BTreeSet<(&str, usize)> = BTreeSet::new();
     for (_bef, after, _braw, _araw, added) in changed_pairs {
         for acc in &after.field_accesses {
-            if added.contains(&acc.line) {
-                self_added.insert((after.path.as_str(), acc.line));
-                let owner = enclosing_owner_at_line(after, acc.line);
-                touched_owners
-                    .entry(acc.field.as_str())
-                    .or_default()
-                    .insert(owner);
+            if !added.contains(&acc.line) {
+                continue;
             }
+            self_added.insert((after.path.as_str(), acc.line));
+            let owner = acc.receiver_type.as_deref().or_else(|| enclosing_owner_at_line(after, acc.line));
+            touched_owners.entry(acc.field.as_str()).or_default().insert(owner);
         }
     }
-
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for peer in peers {
         if self_added.contains(&(peer.file.as_str(), peer.line)) {
             continue;
         }
-        if let Some(pf) = by_path.get(peer.file.as_str()) {
-            if let Some(peer_owner) = enclosing_owner_at_line(pf, peer.line) {
-                if let Some(owners) = touched_owners.get(peer.field.as_str()) {
-                    let known_owners: Vec<&str> = owners.iter().filter_map(|o| *o).collect();
-                    let has_unknown = owners.iter().any(|o| o.is_none());
-                    if !has_unknown
-                        && !known_owners.is_empty()
-                        && !known_owners.contains(&peer_owner)
-                    {
-                        continue;
-                    }
-                }
-            }
+        if peer_owner_mismatches(&peer, &by_path, &touched_owners) {
+            continue;
         }
-        let key = (
-            peer.file.clone(),
-            peer.callable.clone(),
-            peer.field.clone(),
-            peer.line,
-            peer.is_write,
-        );
+        let key = (peer.file.clone(), peer.callable.clone(), peer.field.clone(), peer.line, peer.is_write);
         if seen.insert(key) {
             out.push(peer);
         }
@@ -2554,45 +2539,22 @@ fn filter_and_dedup_field_peers(
     out
 }
 
-struct LineHitCtx<'a> {
-    out: &'a mut Vec<GateFinding>,
-    finding_lines: &'a mut Vec<usize>,
-    rel: &'a str,
-    added_lines: &'a BTreeSet<usize>,
-    is_new_or_all: bool,
-}
-
-fn push_line_hits(
-    ctx: &mut LineHitCtx<'_>,
-    gate: &str,
-    rule: &str,
-    reason: &str,
-    hits: &[(usize, String)],
-) {
-    for (line, text) in hits {
-        if !ctx.is_new_or_all && !ctx.added_lines.contains(line) {
-            continue;
-        }
-        ctx.finding_lines.push(*line);
-        let snippet = truncate_utf8_chars(text.trim(), 64);
-        let full_reason = if snippet.is_empty() {
-            reason.to_string()
-        } else {
-            format!("{reason}: {snippet}")
-        };
-        let evidence = if snippet.is_empty() {
-            format!("{}:{line}", ctx.rel)
-        } else {
-            format!("{}:{line} ({snippet})", ctx.rel)
-        };
-        ctx.out.push(GateFinding {
-            gate: gate.to_string(),
-            rule: rule.to_string(),
-            reason: full_reason,
-            evidence,
-            is_appeasement: false,
-        });
-    }
+fn peer_owner_mismatches(
+    peer: &crate::types::CoupledPeer,
+    by_path: &BTreeMap<&str, &ParsedFile>,
+    touched_owners: &BTreeMap<&str, BTreeSet<Option<&str>>>,
+) -> bool {
+    let peer_owner = if !peer.owner_type.is_empty() {
+        Some(peer.owner_type.as_str())
+    } else {
+        by_path.get(peer.file.as_str()).and_then(|pf| enclosing_owner_at_line(pf, peer.line))
+    };
+    let (Some(po), Some(owners)) = (peer_owner, touched_owners.get(peer.field.as_str())) else {
+        return false;
+    };
+    let has_unknown = owners.iter().any(Option::is_none);
+    let known: Vec<&str> = owners.iter().filter_map(|o| *o).collect();
+    !has_unknown && !known.is_empty() && !known.contains(&po)
 }
 
 fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
@@ -2616,8 +2578,7 @@ pub fn cap_utf8_bytes(text: &str, max_bytes: usize) -> String {
         }
         return text[..end].to_string();
     }
-    let limit = max_bytes - suffix.len();
-    let mut end = limit;
+    let mut end = max_bytes - suffix.len();
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -2626,456 +2587,470 @@ pub fn cap_utf8_bytes(text: &str, max_bytes: usize) -> String {
             end = nl;
         }
     }
-    let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
-    out.push_str(&suffix);
-    out
+    format!("{}{suffix}", &text[..end])
+}
+
+fn push_line_if_fits(out: &mut String, line: &str, budget: usize) -> bool {
+    if out.len() + line.len() <= budget {
+        out.push_str(line);
+        true
+    } else {
+        false
+    }
+}
+
+fn append_line_if_fits(out: &mut String, line: &str, budget: usize) {
+    if out.len() + line.len() <= budget {
+        out.push_str(line);
+    }
+}
+
+fn format_list_line(prefix: &str, items: &[String], max_bytes: usize) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut body = String::new();
+    let mut shown = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let rem = items.len().saturating_sub(idx + 1);
+        let tail = if rem > 0 { format!(" (+{rem})") } else { String::new() };
+        let sep = if shown == 0 { "" } else { ", " };
+        let cand_len = prefix.len() + 2 + body.len() + sep.len() + item.len() + tail.len() + 2;
+        if cand_len > max_bytes {
+            break;
+        }
+        body.push_str(sep);
+        body.push_str(item);
+        shown += 1;
+    }
+    let rem = items.len().saturating_sub(shown);
+    let line = if shown == 0 {
+        format!("{prefix} [+{rem}]\n")
+    } else if rem > 0 {
+        format!("{prefix} [{body} (+{rem})]\n")
+    } else {
+        format!("{prefix} [{body}]\n")
+    };
+    (line.len() <= max_bytes).then_some(line)
 }
 
 pub fn format_human_report(report: &TriageReport, thresholds: &TriageThresholds) -> String {
+    format_human_report_full(report, &[], &[], thresholds, false)
+}
+
+pub fn format_human_report_full(
+    report: &TriageReport,
+    gate_specs: &[GateRuleSpec],
+    allow_appeasements: &[String],
+    thresholds: &TriageThresholds,
+    stamp_ok: bool,
+) -> String {
     let budget = thresholds.max_stdout_bytes;
-    let mut header = String::new();
-    header.push_str(&format!(
-        "=== agy-gate triage: {} (tier={:?}, files={}) ===\n",
+    let stamp = if stamp_ok { "ok" } else { "skip" };
+    let mut out = format!(
+        "TRIAGE repo={} tier={:?} files={} findings={} appeasements={} stamp={stamp}\n",
         report.repo,
         report.model_tier,
-        report.changed_files.len()
-    ));
+        report.changed_files.len(),
+        report.findings.len(),
+        report.rope.appeasements.len()
+    );
+    append_header_lines(report, allow_appeasements, &mut out, budget);
+    let grouped = group_findings(&report.findings);
+    let check_lines = build_check_lines(report, gate_specs);
+    let check_reserve: usize = check_lines.iter().map(|l| l.len().min(64)).sum();
+    let gate_budget = budget.saturating_sub(out.len() + check_reserve);
+    append_gate_lines(&grouped, thresholds.max_samples_per_group.max(1), gate_budget, &mut out, budget);
+    for line in &check_lines {
+        if !push_line_if_fits(&mut out, line, budget) {
+            let gid = line.split_whitespace().nth(1).unwrap_or("");
+            let short_line = format!("CHECK {gid}\n");
+            append_line_if_fits(&mut out, &short_line, budget);
+        }
+    }
+    append_nav_lines(report, &mut out, budget);
+    if out.len() <= budget {
+        out
+    } else {
+        trim_to_newline_budget(&out, budget)
+    }
+}
 
-    if !report.policy_overrides.is_empty() {
-        header.push_str(&format!(
-            "Policy overrides: {}\n",
-            report.policy_overrides.join(", ")
-        ));
-    }
-    if let Some(poc) = report.push_on_commit {
-        header.push_str(&format!("Policy push_on_commit: {poc}\n"));
-    }
-    if !report.exempt_gates.is_empty() {
-        let items: Vec<String> = report
-            .exempt_gates
-            .iter()
-            .map(|(k, v)| format!("{k} ({v})"))
-            .collect();
-        header.push_str(&format!("Exempt gates: {}\n", items.join(", ")));
-    }
+fn append_header_lines(
+    report: &TriageReport,
+    allow_appeasements: &[String],
+    out: &mut String,
+    budget: usize,
+) {
     if !report.dirty_submodules.is_empty() {
-        header.push_str(&format!(
-            "WARNING: dirty submodules: {}\n",
-            report.dirty_submodules.join(", ")
-        ));
+        let line = format!("WARN dirty_submodules=[{}]\n", report.dirty_submodules.join(", "));
+        append_line_if_fits(out, &line, budget);
     }
-
-    if !report.routed_skills.is_empty() {
-        header.push_str("Required Domain Skills:\n");
-        for sk in &report.routed_skills {
-            if let Some(ref mcp) = sk.mcp_hint {
-                header.push_str(&format!(
-                    "  - {} (score={:.2}, {}) [mcp: {mcp}]\n",
-                    sk.skill, sk.score, sk.evidence
-                ));
-            } else {
-                header.push_str(&format!(
-                    "  - {} (score={:.2}, {})\n",
-                    sk.skill, sk.score, sk.evidence
-                ));
+    let policy_line = build_policy_line(report, allow_appeasements);
+    if !policy_line.is_empty() {
+        append_line_if_fits(out, &policy_line, budget);
+    }
+    let skill_items: Vec<String> = report
+        .routed_skills
+        .iter()
+        .map(|s| match s.mcp_hint {
+            Some(ref h) => format!("{}:{:.2}:{}:mcp={h}", s.skill, s.score, s.evidence),
+            None => format!("{}:{:.2}:{}", s.skill, s.score, s.evidence),
+        })
+        .collect();
+    if let Some(line) = format_list_line("SKILLS", &skill_items, budget.saturating_sub(out.len())) {
+        out.push_str(&line);
+    }
+    if let Some(ref hint) = report.wave_split_hint {
+        append_line_if_fits(out, &format!("{hint}\n"), budget);
+    }
+    let co_cap = budget.saturating_sub(out.len()).min(320);
+    if let Some(line) = format_list_line("CO_MUTATED_CONTRACTS", &report.co_mutated_contracts, co_cap) {
+        out.push_str(&line);
+    }
+    let app_items: Vec<String> = report
+        .rope
+        .appeasements
+        .iter()
+        .map(|a| format!("{}:{}:{}({})", a.file, a.line, appeasement_kind_names(a.kind).0, a.detail.replace('\n', " ")))
+        .collect();
+    let avail = budget.saturating_sub(out.len()).min(420);
+    if let Some(line) = format_list_line("APPEASEMENTS", &app_items, avail) {
+        if !line.contains("[+") || report.rope.appeasements.is_empty() {
+            out.push_str(&line);
+        } else {
+            let short_items: Vec<String> = report
+                .rope
+                .appeasements
+                .iter()
+                .map(|a| format!("{}:{}:{}", a.file, a.line, appeasement_kind_names(a.kind).0))
+                .collect();
+            if let Some(short_line) = format_list_line("APPEASEMENTS", &short_items, avail) {
+                out.push_str(&short_line);
             }
         }
     }
-    if let Some(ref hint) = report.wave_split_hint {
-        header.push_str(&format!("{hint}\n"));
-    }
-    if !report.local_docs.is_empty() {
-        header.push_str(&format!("Local docs: {}\n", report.local_docs.join(", ")));
-    }
-    if !report.compile_dbs.is_empty() {
-        header.push_str(&format!("Compile DBs: {}\n", report.compile_dbs.join(", ")));
-    }
-    if report.model_tier == ModelTier::Lite && !report.audit_shards.is_empty() {
-        let summary: Vec<String> = report
-            .audit_shards
-            .iter()
-            .map(|s| format!("#{}:{}", s.shard_id, s.gates.join("+")))
-            .collect();
-        header.push_str(&format!(
-            "Audit shards ({}): {} (use --audit-pack)\n",
-            report.audit_shards.len(),
-            summary.join(", ")
-        ));
-    }
+}
 
-    if report.changed_files.is_empty() {
-        header.push_str("No uncommitted changes. Use --base <rev> or --all-files to scan committed files.\n");
-        return cap_utf8_bytes(&header, budget);
+fn build_policy_line(report: &TriageReport, allow_appeasements: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !report.policy_overrides.is_empty() {
+        parts.push(report.policy_overrides.join(","));
     }
+    if !report.exempt_gates.is_empty() {
+        let ex: Vec<String> = report.exempt_gates.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        parts.push(format!("exempt:{}", ex.join(",")));
+    }
+    if !allow_appeasements.is_empty() {
+        parts.push(format!("allow_appeasements:{}", allow_appeasements.join(",")));
+    }
+    if let Some(poc) = report.push_on_commit {
+        parts.push(format!("push_on_commit={poc}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("POLICY {}\n", parts.join(" "))
+    }
+}
 
-    // Group findings by canonical (gate, group_key()).
-    let mut grouped: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
-    for f in &report.findings {
+fn group_findings<'a>(findings: &'a [GateFinding]) -> BTreeMap<(&'a str, &'a str), Vec<&'a str>> {
+    let mut grouped: BTreeMap<(&'a str, &'a str), Vec<&'a str>> = BTreeMap::new();
+    for f in findings {
         grouped
             .entry((f.gate.as_str(), f.group_key()))
             .or_default()
             .push(f.evidence.as_str());
     }
-
-    // Reserve exact UTF-8 byte budget for header + footer before rendering Findings lines.
-    let show_nav = report.model_tier != ModelTier::Deep;
-    let footer_candidates = [
-        (4usize, usize::MAX, 420usize),
-        (4, 140, 320),
-        (2, 96, 240),
-        (1, 64, 180),
-        (0, 48, 120),
-        (0, 0, 0),
-    ];
-    let mut footer = String::new();
-    let mut focal_preview = String::new();
-    let min_findings_reserve = if grouped.is_empty() { 12 } else { 700.min(budget / 2) };
-    for &(max_nav, max_chk_chars, max_focal) in &footer_candidates {
-        let cand_footer = build_human_footer(report, show_nav, max_nav, max_chk_chars);
-        let cand_focal = if report.model_tier == ModelTier::Lite && max_focal > 0 {
-            build_lite_focal_preview(report, max_focal)
-        } else {
-            String::new()
-        };
-        if header.len() + cand_footer.len() + cand_focal.len() + min_findings_reserve <= budget {
-            footer = cand_footer;
-            focal_preview = cand_focal;
-            break;
-        }
-        footer = cand_footer;
-        focal_preview = cand_focal;
-    }
-    if header.len() + footer.len() + focal_preview.len() > budget {
-        focal_preview.clear();
-    }
-    if header.len() + footer.len() > budget {
-        let avail = budget.saturating_sub(header.len());
-        footer = build_human_footer(report, false, 0, 0);
-        if footer.len() > avail {
-            footer = cap_utf8_bytes(&footer, avail);
-        }
-    }
-
-    let findings_budget = budget.saturating_sub(header.len() + footer.len() + focal_preview.len());
-    let findings_sec = render_findings_section(
-        &grouped,
-        thresholds.max_samples_per_group.max(1),
-        findings_budget,
-    );
-
-    let mut out = String::with_capacity(
-        (header.len() + findings_sec.len() + focal_preview.len() + footer.len()).min(budget + 64),
-    );
-    out.push_str(&header);
-    out.push_str(&findings_sec);
-    out.push_str(&focal_preview);
-    out.push_str(&footer);
-    cap_utf8_bytes(&out, budget)
+    grouped
 }
 
-fn build_human_footer(
-    report: &TriageReport,
-    show_nav: bool,
-    max_nav: usize,
-    max_chk_chars: usize,
-) -> String {
-    let mut s = String::new();
-    if show_nav && max_nav > 0 {
-        if !report.rope.lifecycle_pairs.is_empty() {
-            s.push_str("Paired Lifecycle Counterparts:\n");
-            for pair in report.rope.lifecycle_pairs.iter().take(max_nav) {
-                s.push_str(&format!(
-                    "  - {}: {} (L{}) <-> {} (L{})\n",
-                    pair.file,
-                    pair.acquire_name,
-                    pair.acquire_line,
-                    pair.release_name,
-                    pair.release_line
-                ));
-            }
-        }
-        if !report.rope.field_peers.is_empty() {
-            s.push_str("Delta=1 Coupled Peers:\n");
-            for peer in report.rope.field_peers.iter().take(max_nav) {
-                s.push_str(&format!(
-                    "  - {}:{} {} ({})\n",
-                    peer.file, peer.line, peer.callable, peer.field
-                ));
-            }
-        }
-    }
-    if !report.checklist_slices.is_empty() {
-        s.push_str("Canonical Checklist Slice:\n");
-        if max_chk_chars == 0 {
-            let ids: Vec<&str> = report.checklist_slices.keys().map(String::as_str).collect();
-            s.push_str(&format!("  - {}\n", ids.join(", ")));
-        } else {
-            for (gid, txt) in &report.checklist_slices {
-                let compact = if max_chk_chars == usize::MAX {
-                    txt.clone()
-                } else {
-                    truncate_utf8_chars(txt.trim(), max_chk_chars)
-                };
-                s.push_str(&format!("  - {gid}: {compact}\n"));
-            }
-        }
-    }
-    s
-}
-
-fn build_lite_focal_preview(report: &TriageReport, max_bytes: usize) -> String {
-    if report.focal_slices.is_empty() || max_bytes < 48 {
-        return String::new();
-    }
-    let slice = &report.focal_slices[0];
-    let mut s = format!(
-        "Focal Slice: {}:{} ({}-{})\n",
-        slice.file, slice.symbol, slice.start_line, slice.end_line
-    );
-    for line in slice.content.lines().take(5) {
-        let clipped = truncate_utf8_chars(line, 72);
-        let row = format!("  {clipped}\n");
-        if s.len() + row.len() > max_bytes {
-            break;
-        }
-        s.push_str(&row);
-    }
-    if s.len() > max_bytes {
-        return String::new();
-    }
-    s
-}
-
-fn render_findings_section(
+fn append_gate_lines(
     grouped: &BTreeMap<(&str, &str), Vec<&str>>,
     max_samples: usize,
-    max_bytes: usize,
-) -> String {
-    if grouped.is_empty() {
-        let line = "Findings: 0\n";
-        return if line.len() <= max_bytes {
-            line.to_string()
+    gate_budget: usize,
+    out: &mut String,
+    hard_budget: usize,
+) {
+    let start_len = out.len();
+    let per_line_cap = if grouped.is_empty() {
+        0
+    } else {
+        (gate_budget / grouped.len()).max(48)
+    };
+    for ((gate, rule), samples) in grouped {
+        let prefix = format!("GATE {gate} rule={rule} n={}", samples.len());
+        let item_strings: Vec<String> = samples
+            .iter()
+            .take(max_samples)
+            .map(|s| (*s).to_string())
+            .collect();
+        let line = format_gate_group_line(&prefix, &item_strings, samples.len(), per_line_cap);
+        if out.len().saturating_sub(start_len) + line.len() > gate_budget {
+            let compact = format!("{prefix}\n");
+            append_line_if_fits(out, &compact, hard_budget);
         } else {
-            String::new()
-        };
+            append_line_if_fits(out, &line, hard_budget);
+        }
     }
-    let attempts = [(max_samples, 56usize), (1usize, 36usize), (1usize, 0usize)];
-    for (samples_cap, snip_cap) in attempts {
-        let mut s = format!("Findings ({} groups):\n", grouped.len());
-        let mut fits = true;
-        for ((gate, rule), samples) in grouped {
-            let line = if snip_cap == 0 {
-                format!("  [{gate}] {rule} ({})\n", samples.len())
+}
+
+fn format_gate_group_line(prefix: &str, shown_cands: &[String], total: usize, cap: usize) -> String {
+    let mut body = String::new();
+    let mut shown = 0usize;
+    for (idx, item) in shown_cands.iter().enumerate() {
+        let rem = total.saturating_sub(idx + 1);
+        let tail = if rem > 0 { format!(" (+{rem})") } else { String::new() };
+        let sep = if shown == 0 { "" } else { ", " };
+        if prefix.len() + 3 + body.len() + sep.len() + item.len() + tail.len() + 2 > cap {
+            break;
+        }
+        body.push_str(sep);
+        body.push_str(item);
+        shown += 1;
+    }
+    let rem = total.saturating_sub(shown);
+    if shown == 0 {
+        format!("{prefix} [+{rem}]\n")
+    } else if rem > 0 {
+        format!("{prefix} [{body} (+{rem})]\n")
+    } else {
+        format!("{prefix} [{body}]\n")
+    }
+}
+
+fn build_check_lines(report: &TriageReport, gate_specs: &[GateRuleSpec]) -> Vec<String> {
+    let short_map: BTreeMap<&str, &str> = gate_specs
+        .iter()
+        .filter(|g| !g.check_short.trim().is_empty())
+        .map(|g| (g.id.as_str(), g.check_short.trim()))
+        .collect();
+    let triggered: BTreeSet<&str> = report.findings.iter().map(|f| f.gate.as_str()).collect();
+    triggered
+        .into_iter()
+        .map(|gid| {
+            let txt = short_map
+                .get(gid)
+                .copied()
+                .or_else(|| report.checklist_slices.get(gid).map(|s| s.split('.').next().unwrap_or(s.as_str()).trim()))
+                .unwrap_or("");
+            if txt.is_empty() {
+                format!("CHECK {gid}\n")
             } else {
-                let shown: Vec<String> = samples
-                    .iter()
-                    .take(samples_cap)
-                    .map(|e| truncate_utf8_chars(e, snip_cap))
-                    .collect();
-                let extra = samples.len().saturating_sub(shown.len());
-                if extra > 0 {
-                    format!(
-                        "  [{gate}] {rule}: {} (+{extra} more)\n",
-                        shown.join(", ")
-                    )
-                } else {
-                    format!("  [{gate}] {rule}: {}\n", shown.join(", "))
-                }
-            };
-            if s.len() + line.len() > max_bytes {
-                fits = false;
-                break;
+                format!("CHECK {gid} {txt}\n")
             }
-            s.push_str(&line);
-        }
-        if fits {
-            return s;
-        }
+        })
+        .collect()
+}
+
+fn append_nav_lines(report: &TriageReport, out: &mut String, budget: usize) {
+    let d1: Vec<String> = report
+        .rope
+        .field_peers
+        .iter()
+        .map(|p| {
+            let owner = if p.owner_type.is_empty() { "_" } else { p.owner_type.as_str() };
+            format!("{}:{}:{}({owner}.{}@{:.2})", p.file, p.line, p.callable, p.field, p.weight)
+        })
+        .collect();
+    if let Some(line) = format_list_line("PEERS_D1", &d1, budget.saturating_sub(out.len())) {
+        out.push_str(&line);
     }
-    // Last-resort compact packing preserving as many groups as fit + gate summary tail.
-    let mut s = format!("Findings ({} groups):\n", grouped.len());
-    let mut shown_groups = 0usize;
-    let mut rem_gates: BTreeSet<&str> = BTreeSet::new();
-    let entries: Vec<_> = grouped.iter().collect();
-    for (idx, ((gate, rule), samples)) in entries.iter().enumerate() {
-        let line = format!("  [{gate}] {} ({})\n", truncate_utf8_chars(rule, 40), samples.len());
-        let reserve_tail = if idx + 1 < entries.len() { 48 } else { 0 };
-        if s.len() + line.len() + reserve_tail <= max_bytes {
-            s.push_str(&line);
-            shown_groups += 1;
-        } else {
-            rem_gates.insert(gate);
-        }
+    if let Some(line) = format_list_line("PEERS_D2", &report.rope.hop2_callers, budget.saturating_sub(out.len())) {
+        out.push_str(&line);
     }
-    let rem = entries.len().saturating_sub(shown_groups);
-    if rem > 0 {
-        let gates_str = rem_gates.into_iter().collect::<Vec<_>>().join(", ");
-        let tail = format!("  ... (+{rem} more groups: {gates_str})\n");
-        if s.len() + tail.len() <= max_bytes {
-            s.push_str(&tail);
-        }
+    let lc: Vec<String> = report
+        .rope
+        .lifecycle_pairs
+        .iter()
+        .map(|l| format!("{}:{}@L{}<->{}@L{}", l.file, l.acquire_name, l.acquire_line, l.release_name, l.release_line))
+        .collect();
+    if let Some(line) = format_list_line("LIFECYCLE", &lc, budget.saturating_sub(out.len())) {
+        out.push_str(&line);
     }
-    s
+    if let Some(s) = report.focal_slices.first() {
+        append_line_if_fits(out, &format!("FOCUS {}:{}@{}..{}\n", s.file, s.symbol, s.start_line, s.end_line), budget);
+    }
+}
+
+fn trim_to_newline_budget(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(nl) = text[..end].rfind('\n') {
+        text[..=nl].to_string()
+    } else {
+        text[..end].to_string()
+    }
 }
 
 pub fn format_audit_pack(report: &TriageReport, thresholds: &TriageThresholds) -> String {
-    let mut out = String::new();
-    out.push_str("# Audit Pack\n\n");
-    out.push_str(&format!("- repo: `{}`\n", report.repo));
-    out.push_str(&format!("- tier: `{:?}`\n\n", report.model_tier));
-
-    out.push_str("## Policy Overrides\n");
-    if report.policy_overrides.is_empty() && report.push_on_commit.is_none() {
-        out.push_str("- none\n\n");
-    } else {
-        for p in &report.policy_overrides {
-            out.push_str(&format!("- `{p}`\n"));
-        }
-        if let Some(poc) = report.push_on_commit {
-            out.push_str(&format!("- `push_on_commit`: `{poc}`\n"));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("## Exempt Gates\n");
-    if report.exempt_gates.is_empty() {
-        out.push_str("- none\n\n");
-    } else {
-        for (g, r) in &report.exempt_gates {
-            out.push_str(&format!("- `{g}`: {r}\n"));
-        }
-        out.push('\n');
-    }
-
+    let shards = resolve_shards(report, thresholds);
+    let gates: Vec<String> = report
+        .findings
+        .iter()
+        .map(|f| f.gate.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut out = format!(
+        "AUDIT_PACK index shards={} gates=[{}] co_mutated=[{}] files={} findings={} appeasements={}\n",
+        shards.len(),
+        gates.join(","),
+        report.co_mutated_contracts.join(","),
+        report.changed_files.len(),
+        report.findings.len(),
+        report.rope.appeasements.len()
+    );
+    append_header_lines(report, &[], &mut out, AUDIT_INDEX_MAX_BYTES);
     if !report.local_docs.is_empty() {
-        out.push_str("## Local Docs\n");
-        for d in &report.local_docs {
-            out.push_str(&format!("- `{d}`\n"));
-        }
-        out.push('\n');
+        append_line_if_fits(&mut out, &format!("LOCAL_DOCS [{}]\n", report.local_docs.join(", ")), AUDIT_INDEX_MAX_BYTES);
     }
-
     if !report.compile_dbs.is_empty() {
-        out.push_str("## Compile DBs\n");
-        for db in &report.compile_dbs {
-            out.push_str(&format!("- `{db}`\n"));
-        }
-        out.push('\n');
+        append_line_if_fits(&mut out, &format!("COMPILE_DBS [{}]\n", report.compile_dbs.join(", ")), AUDIT_INDEX_MAX_BYTES);
     }
-
-    if !report.dirty_submodules.is_empty() {
-        out.push_str("## Dirty Submodules\n");
-        for s in &report.dirty_submodules {
-            out.push_str(&format!("- `{s}`\n"));
+    for sh in &shards {
+        let header = format!(
+            "SHARD {}/{} gates=[{}] findings={} cmd=\"agy-gate triage --audit-pack --shard {}\"\n",
+            sh.shard_id,
+            shards.len(),
+            sh.gates.join(","),
+            sh.findings.len(),
+            sh.shard_id
+        );
+        if !push_line_if_fits(&mut out, &header, AUDIT_INDEX_MAX_BYTES) {
+            break;
         }
-        out.push('\n');
-    }
-
-    out.push_str("## Diff Stat\n");
-    out.push_str(&format!("- files_changed: {}\n", report.changed_files.len()));
-    for f in &report.changed_files {
-        out.push_str(&format!("- `{f}`\n"));
-    }
-    out.push('\n');
-
-    out.push_str("## Appeasement Deltas\n");
-    if report.rope.appeasements.is_empty() {
-        out.push_str("- none\n\n");
-    } else {
-        for a in &report.rope.appeasements {
-            out.push_str(&format!("- `{:?}` `{}:{}` {}\n", a.kind, a.file, a.line, a.detail));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("## Delta=1 Coupled Peers & Lifecycle Pairs\n");
-    if report.rope.field_peers.is_empty()
-        && report.rope.lifecycle_pairs.is_empty()
-        && report.rope.distant_layer_notes.is_empty()
-    {
-        out.push_str("- none\n\n");
-    } else {
-        for p in &report.rope.field_peers {
-            out.push_str(&format!(
-                "- peer `{}:{}` `{}` field=`{}` write={}\n",
-                p.file, p.line, p.callable, p.field, p.is_write
-            ));
-        }
-        for l in &report.rope.lifecycle_pairs {
-            out.push_str(&format!(
-                "- lifecycle `{}` `{}:{}` <-> `{}:{}`\n",
-                l.file, l.acquire_name, l.acquire_line, l.release_name, l.release_line
-            ));
-        }
-        for note in &report.rope.distant_layer_notes {
-            out.push_str(&format!("- distant_layer: {note}\n"));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("## Cognitive Locality\n");
-    if report.cognitive.is_empty() {
-        out.push_str("- none\n\n");
-    } else {
-        for c in &report.cognitive {
-            out.push_str(&format!(
-                "- `{}` overloaded={} islands={} scattered={} high_arity={}\n",
-                c.file,
-                c.overloaded_callables.len(),
-                c.state_islands.len(),
-                c.scattered_types.len(),
-                c.high_arity_callables.len()
-            ));
-        }
-        out.push('\n');
-    }
-
-    if report.model_tier == ModelTier::Lite || !report.focal_slices.is_empty() {
-        out.push_str("## Focal Slices\n");
-        if report.focal_slices.is_empty() {
-            out.push_str("- none\n\n");
-        } else {
-            for s in &report.focal_slices {
-                out.push_str(&format!(
-                    "### `{}:{}` ({}-{})\n```\n{}\n```\n",
-                    s.file, s.symbol, s.start_line, s.end_line, s.content
-                ));
-                if !s.related_locations.is_empty() {
-                    out.push_str("Related locations:\n");
-                    for loc in &s.related_locations {
-                        out.push_str(&format!("- `{loc}`\n"));
-                    }
-                }
-                out.push('\n');
+        for f in sh.findings.iter().take(12) {
+            let row = format!("  [{}] rule={} {}\n", f.gate, f.rule, f.evidence);
+            if !push_line_if_fits(&mut out, &row, AUDIT_INDEX_MAX_BYTES) {
+                break;
             }
         }
     }
+    append_nav_lines(report, &mut out, AUDIT_INDEX_MAX_BYTES);
+    trim_to_newline_budget(&out, AUDIT_INDEX_MAX_BYTES)
+}
 
-    out.push_str("## Audit Shards\n");
-    let shards = if report.audit_shards.is_empty() && !report.findings.is_empty() {
-        build_audit_shards(
-            &report.findings,
-            &report.focal_slices,
-            thresholds.audit_shard_max_gates,
-        )
+pub fn format_audit_pack_shard(
+    report: &TriageReport,
+    thresholds: &TriageThresholds,
+    shard_id: usize,
+    base: Option<&str>,
+) -> Result<String, String> {
+    let shards = resolve_shards(report, thresholds);
+    if shards.is_empty() {
+        if shard_id == 1 {
+            let out = format!(
+                "AUDIT_PACK shard=1/1 gates=[] co_mutated=[{}] findings=0 appeasements={}\n",
+                report.co_mutated_contracts.join(","),
+                report.rope.appeasements.len()
+            );
+            return Ok(trim_to_newline_budget(&out, AUDIT_SHARD_MAX_BYTES));
+        }
+        return Err(format!("shard {shard_id} out of range (1..=1)"));
+    }
+    if shard_id == 0 || shard_id > shards.len() {
+        return Err(format!("shard {shard_id} out of range (1..={})", shards.len()));
+    }
+    let sh = &shards[shard_id - 1];
+    let mut out = format!(
+        "AUDIT_PACK shard={}/{} gates=[{}] co_mutated=[{}] findings={} appeasements={}\n",
+        sh.shard_id,
+        shards.len(),
+        sh.gates.join(","),
+        report.co_mutated_contracts.join(","),
+        sh.findings.len(),
+        report.rope.appeasements.len()
+    );
+    let touched: BTreeSet<&str> = sh.findings.iter().map(|f| evidence_file(&f.evidence)).collect();
+    append_shard_context(report, &touched, &mut out);
+    for f in &sh.findings {
+        let row = format!("FINDING [{}] rule={} {}\n", f.gate, f.rule, f.evidence);
+        if !push_line_if_fits(&mut out, &row, AUDIT_SHARD_MAX_BYTES) {
+            break;
+        }
+    }
+    append_shard_windows(Path::new(&report.repo), &sh.findings, &mut out);
+    append_shard_diff(Path::new(&report.repo), &touched, base, &mut out);
+    Ok(trim_to_newline_budget(&out, AUDIT_SHARD_MAX_BYTES))
+}
+
+fn resolve_shards(report: &TriageReport, thresholds: &TriageThresholds) -> Vec<AuditShard> {
+    if report.audit_shards.is_empty() && !report.findings.is_empty() {
+        build_audit_shards(&report.findings, &report.focal_slices, thresholds.audit_shard_max_gates)
     } else {
         report.audit_shards.clone()
-    };
-    if shards.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for sh in &shards {
-            out.push_str(&format!(
-                "### Shard {} (`{}`)\n",
-                sh.shard_id,
-                sh.gates.join(", ")
-            ));
-            for f in &sh.findings {
-                out.push_str(&format!("- `[{}]` `{}` {}\n", f.gate, f.evidence, f.reason));
-            }
-            out.push('\n');
+    }
+}
+
+fn append_shard_context(report: &TriageReport, touched: &BTreeSet<&str>, out: &mut String) {
+    let apps: Vec<String> = report
+        .rope
+        .appeasements
+        .iter()
+        .map(|a| format!("{}:{}:{}", a.file, a.line, appeasement_kind_names(a.kind).0))
+        .collect();
+    if let Some(line) = format_list_line("APPEASEMENTS", &apps, AUDIT_SHARD_MAX_BYTES.saturating_sub(out.len())) {
+        out.push_str(&line);
+    }
+    let peers: Vec<String> = report
+        .rope
+        .field_peers
+        .iter()
+        .filter(|p| touched.contains(p.file.as_str()) || touched.is_empty())
+        .map(|p| {
+            let owner = if p.owner_type.is_empty() { "_" } else { p.owner_type.as_str() };
+            format!("{}:{}:{}({owner}.{}@{:.2})", p.file, p.line, p.callable, p.field, p.weight)
+        })
+        .collect();
+    if let Some(line) = format_list_line("PEERS_D1", &peers, AUDIT_SHARD_MAX_BYTES.saturating_sub(out.len())) {
+        out.push_str(&line);
+    }
+}
+
+fn append_shard_windows(repo_top: &Path, findings: &[GateFinding], out: &mut String) {
+    let mut seen = BTreeSet::new();
+    let window_cap = AUDIT_SHARD_MAX_BYTES.saturating_sub(1536);
+    for f in findings {
+        let rel = evidence_file(&f.evidence);
+        let Some(line) = evidence_line(&f.evidence) else { continue };
+        if !seen.insert((rel.to_string(), line / 12)) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(repo_top.join(rel)) else { continue };
+        let (start, end, content) = cst::build_centered_window(&src, line, 12);
+        let block = format!("WINDOW {rel}@{start}..{end}\n{content}\n");
+        if out.len() + block.len() > window_cap {
+            break;
+        }
+        out.push_str(&block);
+    }
+}
+
+fn append_shard_diff(repo_top: &Path, touched: &BTreeSet<&str>, base: Option<&str>, out: &mut String) {
+    if touched.is_empty() || out.len() + 64 >= AUDIT_SHARD_MAX_BYTES {
+        return;
+    }
+    let mut cmd = clean_git_cmd(repo_top);
+    cmd.args(["-c", "core.quotepath=false", "diff", "-U2", base.unwrap_or("HEAD"), "--"]);
+    for rel in touched {
+        cmd.arg(rel);
+    }
+    let Ok(res) = cmd.output() else { return };
+    if !res.status.success() || res.stdout.is_empty() {
+        return;
+    }
+    append_line_if_fits(out, "DIFF\n", AUDIT_SHARD_MAX_BYTES);
+    let diff = String::from_utf8_lossy(&res.stdout);
+    for line in diff.lines() {
+        let row = format!("{line}\n");
+        if !push_line_if_fits(out, &row, AUDIT_SHARD_MAX_BYTES) {
+            break;
         }
     }
-    out
 }

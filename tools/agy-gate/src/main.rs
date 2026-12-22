@@ -3,7 +3,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("agy-gate {} — usage: agy-gate <hook|triage|focus|dag|z3|tlc|collect-tlc|audit-report|log|self-sync|plugin-verify|plugin-sync|plugin-audit> [args...]", agy_gate::SRC_HASH);
+        eprintln!("agy-gate {} — usage: agy-gate <hook|triage|focus|dag|z3|tlc|log|self-sync|plugin-verify|plugin-sync|plugin-audit> [args...]", agy_gate::SRC_HASH);
         return ExitCode::from(2);
     }
     let sub = args[0].as_str();
@@ -15,8 +15,6 @@ fn main() -> ExitCode {
         "dag" => agy_gate::dag_z3::run_dag_cli(rest),
         "z3" => agy_gate::dag_z3::run_z3_cli(rest),
         "tlc" => agy_gate::formal::run_tlc_cli(rest),
-        "collect-tlc" => agy_gate::formal::run_collect_tlc_cli(rest),
-        "audit-report" => agy_gate::formal::run_audit_report_cli(rest),
         "log" => agy_gate::plugin_maint::run_log_cli(rest),
         "self-sync" => agy_gate::plugin_maint::run_self_sync_cli(rest),
         "plugin-verify" => agy_gate::plugin_maint::run_plugin_verify_cli(rest),

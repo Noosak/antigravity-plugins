@@ -4,20 +4,18 @@ use agy_gate::dag_z3::{
 use agy_gate::formal::{
     find_flag_echo_toggles, find_noop_buggy_cfgs, find_orphan_buggy_cfgs,
     find_umbrella_tla_toggles, find_unmutated_tla_toggles, find_unreferenced_tla_actions,
-    normalize_bundle, parse_tlc_raw_trace, redact_string, run_collect_tlc_cli, win_to_wsl_path,
+    parse_tlc_raw_trace, run_tlc_cli, win_to_wsl_path,
 };
 use agy_gate::plugin_maint::{
-    append_log_row, audit_submodules, clean_tsv_cell, compute_crate_src_hash,
-    find_anti_telegraph_lines, find_long_prose_lines, parse_gitmodules,
+    append_log_row, audit_submodules, check_bullet_anti_telegraph, clean_tsv_cell,
+    compute_crate_src_hash, find_anti_telegraph_lines, find_long_prose_lines, parse_gitmodules,
     plugin_sync_with_options, self_sync_crate,
 };
 use agy_gate::types::{ArchGatesConfig, ArchLayerSpec};
-use std::process::Command;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-mod common;
-
 use std::fs;
+use std::process::Command;
+mod common;
 
 #[test]
 fn dag_cycle_dfs_detects_unique_cycles_and_accepts_dag() {
@@ -37,6 +35,38 @@ fn dag_cycle_dfs_detects_unique_cycles_and_accepts_dag() {
 }
 
 #[test]
+fn dag_forbid_idents_uses_cst_identifiers_ignoring_comments_and_strings() {
+    let tmp = common::make_temp_dir("s12c-test", "dag-forbid-idents");
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::write(
+        tmp.join("src/clean.rs"),
+        "// forbidden_api mentioned in line comment\n/* forbidden_api in block */\npub fn ok() -> &'static str { \"forbidden_api\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("src/bad.rs"),
+        "pub fn call_bad() { forbidden_api(); }\n",
+    )
+    .unwrap();
+    let cfg = ArchGatesConfig {
+        layers: vec![ArchLayerSpec {
+            name: "core".into(),
+            rank: 0,
+            globs: vec!["src/**".into()],
+            forbid_includes: vec![],
+            forbid_idents: vec!["forbidden_api".into()],
+            peer_isolation: false,
+        }],
+        forbid_cycles: false,
+    };
+    let report = check_dag_with_options(&tmp, &tmp.join("arch_gates.toml"), &cfg, false).unwrap();
+    let ident_viols: Vec<_> = report.violations.iter().filter(|v| v.rule == "forbid_ident").collect();
+    assert_eq!(ident_viols.len(), 1, "viols={ident_viols:?}");
+    assert!(ident_viols[0].file.starts_with("src/bad.rs:"), "hit={:?}", ident_viols[0]);
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn win_to_wsl_path_handles_drive_case_and_extended_prefix() {
     assert_eq!(win_to_wsl_path(r"R:\workSpace\A2DP"), "/mnt/r/workSpace/A2DP");
     assert_eq!(win_to_wsl_path("c:/Users/dev/spec.tla"), "/mnt/c/Users/dev/spec.tla");
@@ -45,106 +75,12 @@ fn win_to_wsl_path_handles_drive_case_and_extended_prefix() {
 }
 
 #[test]
-fn audit_report_redacts_windows_case_insensitive_and_file_urls() {
-    let prefixes = vec![r"R:\SecretRoot\Proj".to_string()];
-    let sample = r"See R:\SecretRoot\Proj\src\a.rs, r:/secretroot/proj/src/b.rs, file:///r:/SecretRoot/Proj/src/c.rs, file:///R:/secretroot/proj/src/d.rs";
-    let got = redact_string(sample, &prefixes);
-    assert_eq!(got, "See src\\a.rs, src/b.rs, src/c.rs, src/d.rs");
-}
-
-#[test]
-fn audit_report_prefers_node_repo_and_handles_c_multiline_anchors() {
-    let tmp = common::make_temp_dir("w1c-test", "multirepo");
-    let repo_a = tmp.join("repoA");
-    let repo_b = tmp.join("repoB");
-    fs::create_dir_all(repo_a.join("src")).unwrap();
-    fs::create_dir_all(repo_b.join("src")).unwrap();
-
-    // Same relative path in both repos; repoB has the C multiline macro with comment.
-    fs::write(
-        repo_a.join("src/cfg.h"),
-        "/* repoA */\nint wrong_symbol = 1;\n",
-    )
-    .unwrap();
-    fs::write(
-        repo_b.join("src/cfg.h"),
-        "#define LIMIT_VAL(x) \\\n    /* guard */ ((x) + 1)\n",
-    )
-    .unwrap();
-
-    let mut bundle = json!({
-        "project": "MultiRepoTest",
-        "layers": [{"id": "core", "name": "Core", "order": 1}],
-        "nodes": [{
-            "id": "n_b",
-            "repo": "repoB",
-            "layer": "core",
-            "status": "verified",
-            "smt_ids": ["S1"],
-            "anchors": [
-                {"file": "src/cfg.h:1..2#LIMIT_VAL(x) ((x) + 1)", "symbol": "LIMIT_VAL(x) ((x) + 1)"},
-                {"file": "src/cfg.h:1#", "symbol": ""}
-            ]
-        }],
-        "edges": [],
-        "dag_violations": [],
-        "assumptions": [{
-            "id": "A1",
-            "node_id": "n_b",
-            "status": "backed",
-            "evidence": "src/cfg.h:1,"
-        }],
-        "smt_proofs": [{
-            "id": "S1",
-            "name": "Bound",
-            "status": "PROVED",
-            "vacuity_checked": true,
-            "sat_witness": "x=0",
-            "nodes": ["n_b"],
-            "anchors": ["src/cfg.h:1..2#LIMIT_VAL(x) ((x) + 1)"]
-        }],
-        "tla_models": []
-    });
-
-    let roots = vec![
-        format!("repoA={}", repo_a.display()),
-        format!("repoB={}", repo_b.display()),
-    ];
-    normalize_bundle(&mut bundle, &roots, true, &[]);
-
-    let n_anchors = bundle["nodes"][0]["anchors"].as_array().unwrap();
-    // First anchor matches repoB C multiline macro despite comment + continuation.
-    assert!(n_anchors[0].get("status").is_none());
-    // Second anchor has bare `#` empty fragment -> MUST be flagged as drift (fail-closed).
-    assert_eq!(n_anchors[1]["status"], "drift");
-    // Trailing comma in assumption evidence stripped cleanly and matched repoB.
-    assert_eq!(bundle["assumptions"][0]["status"], "backed");
-    // Exactly 1 drift issue (the bare `#` empty snippet).
-    assert_eq!(bundle["computed"]["drift_count"], 1);
-    assert_eq!(bundle["computed"]["abs_path_leaks"], 0);
-    let _ = fs::remove_dir_all(tmp);
-}
-
-#[test]
-fn collect_tlc_fails_closed_when_spec_missing() {
-    let tmp = common::make_temp_dir("w1c-test", "collect-missing");
-    let pos_log = tmp.join("pos.log");
-    fs::write(
-        &pos_log,
-        "Model checking completed. No error has been found.\n10 states generated, 5 distinct states found\n",
-    )
-    .unwrap();
-
-    let rc = run_collect_tlc_cli(&[
-        "--model-id".to_string(),
-        "Ghost".to_string(),
-        "--spec".to_string(),
-        tmp.join("does_not_exist.tla").to_string_lossy().into_owned(),
-        "--positive-log".to_string(),
-        pos_log.to_string_lossy().into_owned(),
-    ]);
-    assert_eq!(rc, 2);
-    let _ = fs::remove_dir_all(tmp);
+fn tlc_cli_supports_help_and_rejects_removed_bundle_out() {
+    assert_eq!(run_tlc_cli(&["--help".to_string()]), 0);
+    assert_eq!(
+        run_tlc_cli(&["--bundle-out".to_string(), "audit.json".to_string()]),
+        2
+    );
 }
 
 #[test]
@@ -184,7 +120,6 @@ Spec == Init /\ [][Next]_<<flag, x>>
     );
     assert_eq!(find_unreferenced_tla_actions(spec, pos_cfg), vec!["DeadOp"]);
 
-    // Trace parser recognizes both invariant violation and temporal violation.
     let (v1, s1) = parse_tlc_raw_trace(
         "Error: Invariant NoLeak is violated.\nState 1: <Initial predicate>\n/\\ x = 0\nState 2: <ActA>\n/\\ x = 1\n",
     );
@@ -270,6 +205,30 @@ fn plugin_audit_scans_coupling_spi_and_anti_telegraph_read_only() {
     assert!(alpha_items.iter().any(|f| f.kind == "upward_parent_import"));
     let beta_items = &report.findings_by_submodule["beta"];
     assert!(beta_items.iter().any(|f| f.kind == "multi_domain_mcp"));
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn plugin_audit_attributes_kb_providers_mcp_server_refs_to_owner_plugin() {
+    let tmp = common::make_temp_dir("s12c-test", "audit-kb-attr");
+    let gm = "[submodule \"global-skill-router\"]\n\tpath = global-skill-router\n\turl = ../global-skill-router.git\n[submodule \"zephyr-linux-dev\"]\n\tpath = zephyr-linux-dev\n\turl = ../zephyr-linux-dev.git\n";
+    fs::write(tmp.join(".gitmodules"), gm).unwrap();
+    fs::create_dir_all(tmp.join("global-skill-router")).unwrap();
+    fs::create_dir_all(tmp.join("zephyr-linux-dev")).unwrap();
+    fs::write(
+        tmp.join("global-skill-router/kb_providers.json"),
+        "{\"providers\":[{\"id\":\"arch\",\"sources\":[{\"kind\":\"mcp_repo\",\"plugin\":\"zephyr-linux-dev\",\"server\":\"zephyr-linux-dev_deepwiki\"}]}]}\n",
+    )
+    .unwrap();
+
+    let report = audit_submodules(&tmp).unwrap();
+    let zephyr_items = &report.findings_by_submodule["zephyr-linux-dev"];
+    assert!(
+        zephyr_items
+            .iter()
+            .any(|f| f.kind == "multi_domain_mcp" && f.target == "zephyr-linux-dev_deepwiki"),
+        "zephyr_items={zephyr_items:?}"
+    );
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -474,8 +433,6 @@ fn plugin_sync_defaults_read_only_and_supports_install_hooks() {
     assert_eq!(plugin_sync_with_options(&tmp, false, true), 0);
     assert_eq!(run_git(&tmp, &["config", "core.hooksPath"]), ".githooks");
     assert_eq!(run_git(&sub, &["config", "core.hooksPath"]), ".githooks");
-
-    // Default read-only check fails because superproject has no gitlink matching submod HEAD yet.
     assert_eq!(plugin_sync_with_options(&tmp, true, false), 2);
     let _ = fs::remove_dir_all(tmp);
 }
@@ -491,39 +448,17 @@ fn plugin_audit_uses_depth_aware_escapes_sibling_skills_and_tracked_mcp() {
     fs::create_dir_all(tmp.join("beta/skills/beta-only-skill")).unwrap();
     fs::write(tmp.join("beta/skills/beta-only-skill/SKILL.md"), "---\nname: beta-only-skill\ndescription: x\n---\n").unwrap();
 
-    // Escaping references must trigger; intra-plugin parent.parent and depth-2 ../ must not.
-    fs::write(
-        tmp.join("alpha/scripts/bad1.py"),
-        "SHARED = REPO_ROOT.parent / \"scripts\"\n",
-    )
-    .unwrap();
-    fs::write(
-        tmp.join("alpha/scripts/bad2.py"),
-        "REF = \"../scripts/_plugin_verifier.py\"\n",
-    )
-    .unwrap();
-    fs::write(
-        tmp.join("alpha/scripts/good.py"),
-        "ROOT = Path(__file__).resolve().parent.parent\n",
-    )
-    .unwrap();
-    fs::write(
-        tmp.join("alpha/skills/my-skill/SKILL.md"),
-        "See ../systems-architecture and beta-only-skill\n",
-    )
-    .unwrap();
+    fs::write(tmp.join("alpha/scripts/bad1.py"), "SHARED = REPO_ROOT.parent / \"scripts\"\n").unwrap();
+    fs::write(tmp.join("alpha/scripts/bad2.py"), "REF = \"../scripts/_plugin_verifier.py\"\n").unwrap();
+    fs::write(tmp.join("alpha/scripts/good.py"), "ROOT = Path(__file__).resolve().parent.parent\n").unwrap();
+    fs::write(tmp.join("alpha/skills/my-skill/SKILL.md"), "See ../systems-architecture and beta-only-skill\n").unwrap();
     fs::write(tmp.join("alpha/.githooks/pre-commit"), "#!/bin/sh\necho beta-only-skill\n").unwrap();
     fs::write(
         tmp.join("beta/kb_providers.json"),
         "{\"providers\":[{\"id\":\"p1\",\"sources\":[{\"kind\":\"mcp_tool\",\"plugin\":\"d1\"},{\"kind\":\"mcp_repo\",\"plugin\":\"d2\"}]}]}\n",
     )
     .unwrap();
-    // Gitignored mcp_config.json alone must NOT drive multi_domain_mcp.
-    fs::write(
-        tmp.join("alpha/mcp_config.json"),
-        "{\"mcpServers\":{\"s1\":{},\"s2\":{}}}\n",
-    )
-    .unwrap();
+    fs::write(tmp.join("alpha/mcp_config.json"), "{\"mcpServers\":{\"s1\":{},\"s2\":{}}}\n").unwrap();
 
     let report = audit_submodules(&tmp).unwrap();
     let alpha = &report.findings_by_submodule["alpha"];
@@ -551,6 +486,15 @@ fn wrapped_multiline_bullet_anti_telegraph_and_long_prose_check() {
     assert_eq!(code_hits.len(), 1, "code_hits={code_hits:?}");
     assert_eq!(code_hits[0].0, 2);
 
+    let mut slash_hits = Vec::new();
+    check_bullet_anti_telegraph(10, "- avoid code/manifest/spec/script/test blobs", 4, &mut slash_hits);
+    assert_eq!(slash_hits.len(), 1, "slash_hits={slash_hits:?}");
+    let mut benign_hits = Vec::new();
+    check_bullet_anti_telegraph(11, "- see a/b/c/d.rs and `git add`/`commit`/`stash`/`checkout`", 4, &mut benign_hits);
+    assert!(benign_hits.is_empty(), "benign_hits={benign_hits:?}");
+    check_bullet_anti_telegraph(12, "- link https://example.com/one/two/three/four ok", 4, &mut benign_hits);
+    assert!(benign_hits.is_empty(), "url_hits={benign_hits:?}");
+
     let long_prose = format!("---\nname: x\ndescription: {}\n---\n{}\n", "d".repeat(400), "w".repeat(380));
     let long_hits = find_long_prose_lines(&long_prose, 360);
     assert_eq!(long_hits.len(), 1);
@@ -558,40 +502,4 @@ fn wrapped_multiline_bullet_anti_telegraph_and_long_prose_check() {
 
     let url_md = format!("See https://example.com/{} ok\n", "a".repeat(400));
     assert!(find_long_prose_lines(&url_md, 360).is_empty());
-}
-
-#[test]
-fn redact_string_handles_url_encoded_drive_colons() {
-    let prefixes = vec![r"R:\SecretRoot\Proj".to_string()];
-    let sample = "file:///r%3A/SecretRoot/Proj/src/a.rs and R%3a%5CSecretRoot%5CProj%5Csrc%5Cb.rs";
-    let got = redact_string(sample, &prefixes);
-    assert_eq!(got, "src/a.rs and src%5Cb.rs");
-}
-
-#[test]
-fn normalize_bundle_flags_noop_buggy_and_unused_actions() {
-    let mut bundle = json!({
-        "project": "LintFidelityTest",
-        "layers": [{"id": "core", "name": "Core", "order": 1}],
-        "nodes": [],
-        "edges": [],
-        "dag_violations": [],
-        "assumptions": [],
-        "smt_proofs": [],
-        "tla_models": [{
-            "id": "M1",
-            "status": "PASS",
-            "distinct_states": 5,
-            "coverage_checked": true,
-            "invariants": ["TypeOK", "Safety"],
-            "noop_buggy_cfgs": ["M1_BuggyNoop.cfg"],
-            "unused_actions": ["DeadAct"],
-            "mutations": []
-        }]
-    });
-    normalize_bundle(&mut bundle, &[], true, &[]);
-    let gaps = bundle["computed"]["fidelity_gap_details"].as_array().unwrap();
-    assert!(gaps.iter().any(|g| g.as_str().unwrap_or("").contains("no-op _Buggy")));
-    assert!(gaps.iter().any(|g| g.as_str().unwrap_or("").contains("DeadAct")));
-    assert_eq!(bundle["computed"]["gate_passed"], false);
 }

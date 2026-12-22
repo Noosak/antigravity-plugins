@@ -1,117 +1,38 @@
 use crate::types::{
-    CallableNode, CognitiveReport, ConditionalGuard, FieldAccess, FocalSlice, ImportEdge, Lang,
-    ModelTier, ParsedFile, StateIsland, StateTypeNode, SymbolScope, TriageThresholds,
+    CallableNode, CognitiveReport, ConditionalGuard, DeclarativeRuleSpec, FieldAccess, FocalSlice,
+    ImportEdge, Lang, ModelTier, ParsedFile, RuleScope, ScmRuleHit, StateIsland, StateTypeNode,
+    SymbolScope, TriageConfig, TriageThresholds,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 const COMPILER_INTRINSIC_MACROS: &[&str] = &[
-    "__GNUC__",
-    "__GNUC_MINOR__",
-    "__GNUC_PATCHLEVEL__",
-    "__GNUC_STDC_INLINE__",
-    "__clang__",
-    "__clang_major__",
-    "__clang_minor__",
-    "__clang_patchlevel__",
-    "_MSC_VER",
-    "_MSC_FULL_VER",
-    "__cplusplus",
-    "__STDC__",
-    "__STDC_VERSION__",
-    "__STRICT_ANSI__",
-    "__has_attribute",
-    "__has_builtin",
-    "__has_feature",
-    "__has_extension",
-    "__has_include",
-    "__has_c_attribute",
-    "__has_cpp_attribute",
+    "__GNUC__", "__GNUC_MINOR__", "__GNUC_PATCHLEVEL__", "__GNUC_STDC_INLINE__",
+    "__clang__", "__clang_major__", "__clang_minor__", "__clang_patchlevel__",
+    "_MSC_VER", "_MSC_FULL_VER", "__cplusplus", "__STDC__", "__STDC_VERSION__",
+    "__STRICT_ANSI__", "__has_attribute", "__has_builtin", "__has_feature",
+    "__has_extension", "__has_include", "__has_c_attribute", "__has_cpp_attribute",
 ];
-
-const C_WAIT_APIS: &[&str] = &[
-    "xQueueReceive",
-    "xSemaphoreTake",
-    "ulTaskNotifyTake",
-    "xEventGroupWaitBits",
-    "k_sem_take",
-    "k_msgq_get",
+const DEFAULT_BACKEND_TOKENS: &[&str] = &[
+    "win", "win32", "windows", "linux", "unix", "posix", "macos", "darwin",
+    "sil", "sim", "mock", "stub", "host", "target",
 ];
-
-const C_SHORT_TIMEOUT_MACROS: &[&str] = &["pdMS_TO_TICKS", "K_MSEC"];
-
-const BACKEND_TOKENS: &[&str] = &[
-    "win",
-    "win32",
-    "windows",
-    "linux",
-    "unix",
-    "posix",
-    "macos",
-    "darwin",
-    "apple",
-    "bsd",
-    "freebsd",
-    "openbsd",
-    "netbsd",
-    "freertos",
-    "zephyr",
-    "esp",
-    "esp32",
-    "stm32",
-    "nrf",
-    "rp2040",
-    "baremetal",
-    "sil",
-    "sim",
-    "mock",
-    "stub",
-    "host",
-    "target",
-    "dummy",
-    "null",
+const DEFAULT_BACKEND_PARENT_DIRS: &[&str] = &[
+    "backend", "backends", "port", "ports", "os", "arch", "board", "boards",
+    "platform", "pal", "hal", "osal",
 ];
-
-const BACKEND_PARENT_DIRS: &[&str] = &[
-    "backend",
-    "backends",
-    "port",
-    "ports",
-    "os",
-    "arch",
-    "board",
-    "boards",
-    "platform",
-    "platforms",
-    "pal",
-    "hal",
-    "osal",
-    "target",
-    "targets",
-    "driver",
-    "drivers",
+const DEFAULT_LIFECYCLE_PAIRS: &[(&str, &str)] = &[
+    ("acquire", "release"), ("connect", "disconnect"), ("connect", "isolate"),
+    ("open", "close"), ("init", "deinit"), ("start", "stop"), ("enable", "disable"),
+    ("lock", "unlock"), ("enter", "exit"), ("enter", "leave"), ("alloc", "free"),
+    ("register", "unregister"), ("mount", "unmount"), ("attach", "detach"),
+    ("bind", "unbind"), ("subscribe", "unsubscribe"), ("create", "destroy"), ("setup", "teardown"),
 ];
-
-const LIFECYCLE_PAIRS: &[(&str, &str)] = &[
-    ("acquire", "release"),
-    ("connect", "disconnect"),
-    ("connect", "isolate"),
-    ("open", "close"),
-    ("init", "deinit"),
-    ("start", "stop"),
-    ("enable", "disable"),
-    ("lock", "unlock"),
-    ("enter", "exit"),
-    ("enter", "leave"),
-    ("alloc", "free"),
-    ("register", "unregister"),
-    ("mount", "unmount"),
-    ("attach", "detach"),
-    ("bind", "unbind"),
-    ("subscribe", "unsubscribe"),
-    ("create", "destroy"),
-    ("setup", "teardown"),
+const C_PRIMITIVE_TYPES: &[&str] = &[
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool",
+    "_Bool", "size_t", "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
+    "uint16_t", "uint32_t", "uint64_t",
 ];
 
 pub fn ts_language(lang: Lang) -> Language {
@@ -128,10 +49,7 @@ pub fn compile_scm_query(lang: Lang, scm_src: &str) -> Result<Query, String> {
     Query::new(&ts_language(lang), scm_src).map_err(|e| {
         format!(
             "tree-sitter query error at offset {} (row {}, col {}): {:?}",
-            e.offset,
-            e.row + 1,
-            e.column + 1,
-            e.kind
+            e.offset, e.row + 1, e.column + 1, e.kind
         )
     })
 }
@@ -140,20 +58,23 @@ pub struct QueryPack {
     queries: BTreeMap<Lang, Query>,
 }
 
+pub(crate) fn is_valid_gate_id(gate: &str) -> bool {
+    let Some(rest) = gate.strip_prefix("CG-") else {
+        return false;
+    };
+    rest.len() == 2
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && rest.parse::<u8>().map(|n| (1..=18).contains(&n)).unwrap_or(false)
+}
+
 impl QueryPack {
     pub fn empty() -> Self {
-        Self {
-            queries: BTreeMap::new(),
-        }
+        Self { queries: BTreeMap::new() }
     }
-
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
         let specs = [
-            (Lang::Rust, "rust.scm"),
-            (Lang::C, "c.scm"),
-            (Lang::Cpp, "cpp.scm"),
-            (Lang::Python, "python.scm"),
-            (Lang::Bash, "bash.scm"),
+            (Lang::Rust, "rust.scm"), (Lang::C, "c.scm"), (Lang::Cpp, "cpp.scm"),
+            (Lang::Python, "python.scm"), (Lang::Bash, "bash.scm"),
         ];
         let mut queries = BTreeMap::new();
         for (lang, fname) in specs {
@@ -161,19 +82,131 @@ impl QueryPack {
             let scm_src = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(format!("failed to read {}: {e}", path.display()));
-                }
+                Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
             };
-            let q = compile_scm_query(lang, &scm_src)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            queries.insert(lang, q);
+            queries.insert(lang, compile_scm_query(lang, &scm_src).map_err(|e| format!("{}: {e}", path.display()))?);
         }
         Ok(Self { queries })
     }
-
+    pub fn load_and_validate(dir: &Path, rules: &[DeclarativeRuleSpec]) -> Result<Self, String> {
+        let pack = Self::load_from_dir(dir)?;
+        let known: BTreeSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        for (lang, q) in &pack.queries {
+            for cap in q.capture_names() {
+                if cap.starts_with('_') {
+                    continue;
+                }
+                let ok_rule = cap.strip_prefix("rule.").is_some_and(|id| known.contains(id));
+                let ok_gate = cap.strip_prefix("gate.").is_some_and(|r| {
+                    r.split_once('.').is_some_and(|(cg, slug)| is_valid_gate_id(&normalize_gate_id(cg)) && !slug.is_empty())
+                });
+                if !ok_rule && !ok_gate {
+                    return Err(format!("{lang:?} query declares unknown or dead capture '@{cap}'"));
+                }
+            }
+        }
+        Ok(pack)
+    }
     pub fn get(&self, lang: Lang) -> Option<&Query> {
         self.queries.get(&lang)
+    }
+}
+
+pub fn parse_source(path: &str, lang: Lang, source: &str) -> ParsedFile {
+    parse_source_with_config(path, lang, source, None, None)
+}
+
+pub fn parse_source_with_config(
+    path: &str,
+    lang: Lang,
+    source: &str,
+    cfg: Option<&TriageConfig>,
+    queries: Option<&QueryPack>,
+) -> ParsedFile {
+    let mut parsed = ParsedFile {
+        path: normalize_slashes(path),
+        lang,
+        lines_total: source.lines().count(),
+        has_parse_error: false,
+        callables: Vec::new(),
+        types: Vec::new(),
+        field_accesses: Vec::new(),
+        imports: Vec::new(),
+        guards: Vec::new(),
+        lint_gags: Vec::new(),
+        error_swallows: Vec::new(),
+        assertion_count: 0,
+        eq_assertion_count: 0,
+        test_fn_count: 0,
+        loop_ranges: Vec::new(),
+        identifiers: Vec::new(),
+        rule_hits: Vec::new(),
+        hil_open_hits: Vec::new(),
+        hil_lock_hits: Vec::new(),
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_language(lang)).is_err() {
+        parsed.has_parse_error = true;
+        return parsed;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        parsed.has_parse_error = true;
+        return parsed;
+    };
+    let root = tree.root_node();
+    parsed.has_parse_error = root.has_error();
+    let macros = cfg.map(|c| c.compiler_capability_macros.as_slice()).unwrap_or(&[]);
+    match lang {
+        Lang::C | Lang::Cpp => parse_c_cpp(root, source, macros, &mut parsed),
+        Lang::Rust => parse_rust(root, source, &mut parsed),
+        Lang::Python => parse_python(root, source, &mut parsed),
+        Lang::Bash => walk_bash_node(root, source, &mut parsed, None, 0),
+    }
+    collect_identifiers(root, source, &mut parsed.identifiers);
+    if let Some(query) = queries.and_then(|p| p.get(lang)) {
+        apply_query_pack(root, source, lang, query, cfg.map(|c| c.rules.as_slice()).unwrap_or(&[]), &mut parsed);
+    }
+    parsed
+}
+
+pub fn parse_file(repo_root: &Path, rel_path: &str) -> Option<ParsedFile> {
+    let lang = Lang::from_path(Path::new(rel_path))?;
+    let source = std::fs::read_to_string(repo_root.join(rel_path)).ok()?;
+    Some(parse_source(rel_path, lang, &source))
+}
+
+pub fn build_centered_window(source: &str, target_line: usize, radius: usize) -> (usize, usize, String) {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return (0, 0, String::new());
+    }
+    let target = target_line.max(1).min(lines.len());
+    let (start, end) = (target.saturating_sub(radius).max(1), target.saturating_add(radius).min(lines.len()));
+    let body = (start..=end).map(|ln| format!("{ln}: {}", lines[ln - 1])).collect::<Vec<_>>().join("\n");
+    (start, end, body)
+}
+
+// --- Shared CST helpers ---
+
+pub(crate) fn normalize_slashes(p: &str) -> String { p.replace('\\', "/") }
+fn node_text<'a>(node: Node, src: &'a str) -> &'a str { node.utf8_text(src.as_bytes()).unwrap_or("") }
+fn node_line(node: Node) -> usize { node.start_position().row + 1 }
+fn node_end_line(node: Node) -> usize { node.end_position().row + 1 }
+
+fn line_snippet(src: &str, line_1idx: usize) -> String {
+    let Some(t) = src.lines().nth(line_1idx.saturating_sub(1)).map(str::trim) else {
+        return String::new();
+    };
+    let mut end = t.len().min(240);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    t[..end].to_string()
+}
+
+fn dedup_push(vec: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !vec.contains(&val) {
+        vec.push(val);
     }
 }
 
@@ -196,8 +229,50 @@ fn is_comment_kind(kind: &str) -> bool {
     matches!(kind, "comment" | "line_comment" | "block_comment")
 }
 
-fn is_inside_comment(node: Node) -> bool {
-    let mut cur = Some(node);
+fn is_skipped_ident_subtree(kind: &str) -> bool {
+    is_comment_kind(kind)
+        || matches!(
+            kind,
+            "string_literal" | "raw_string_literal" | "string" | "raw_string"
+                | "char_literal" | "system_lib_string" | "preproc_include"
+        )
+}
+
+fn collect_identifiers(root: Node, src: &str, out: &mut Vec<(usize, String)>) {
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    let (mut cursor, mut descending) = (root.walk(), true);
+    loop {
+        let kind = cursor.node().kind();
+        if descending && is_skipped_ident_subtree(kind) {
+            descending = false;
+            continue;
+        }
+        if descending
+            && matches!(
+                kind,
+                "identifier" | "type_identifier" | "field_identifier" | "command_name" | "variable_name"
+            )
+        {
+            let text = node_text(cursor.node(), src).trim();
+            if !text.is_empty() && seen.insert((node_line(cursor.node()), text.to_string())) {
+                out.push((node_line(cursor.node()), text.to_string()));
+            }
+        }
+        if descending && cursor.goto_first_child() {
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            descending = true;
+            continue;
+        }
+        if !cursor.goto_parent() {
+            break;
+        }
+        descending = false;
+    }
+}
+
+fn is_inside_comment(mut cur: Option<Node>) -> bool {
     while let Some(n) = cur {
         if is_comment_kind(n.kind()) {
             return true;
@@ -207,100 +282,219 @@ fn is_inside_comment(node: Node) -> bool {
     false
 }
 
-fn node_preceding_rust_attrs_are_test(node: Node, src: &str) -> bool {
-    let mut sib = node.prev_named_sibling();
-    while let Some(s) = sib {
-        match s.kind() {
-            "attribute_item" => {
-                let raw = node_text(s, src);
-                if rust_attr_is_cfg_test(raw) || rust_attr_is_test(raw) {
-                    return true;
-                }
-            }
-            "line_comment" | "block_comment" => {}
-            _ => break,
+fn is_hot_attr_text(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|tok| {
+        let low = tok.to_ascii_lowercase();
+        matches!(low.as_str(), "iram_attr" | "iram" | "isr" | "interrupt" | "hot_path" | "hot")
+            || low.contains("iram") || low.starts_with("isr_") || low.ends_with("_isr")
+    })
+}
+
+fn is_call_callee(mut cur: Node) -> bool {
+    while let Some(parent) = cur.parent() {
+        if matches!(parent.kind(), "generic_function" | "scoped_identifier" | "parenthesized_expression") {
+            cur = parent;
+            continue;
         }
-        sib = s.prev_named_sibling();
+        return matches!(parent.kind(), "call_expression" | "call")
+            && parent.child_by_field_name("function").is_some_and(|f| f.id() == cur.id());
     }
     false
 }
 
-fn node_in_test_scope(node: Node, lang: Lang, src: &str) -> bool {
-    let mut cur = Some(node);
-    while let Some(n) = cur {
-        let kind = n.kind();
-        match lang {
-            Lang::Rust => match kind {
-                "mod_item" => {
-                    if node_preceding_rust_attrs_are_test(n, src) {
-                        return true;
-                    }
-                }
-                "function_item" => {
-                    if node_preceding_rust_attrs_are_test(n, src) {
-                        return true;
-                    }
-                    if let Some(name) = n.child_by_field_name("name") {
-                        if node_text(name, src).starts_with("test_") {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Lang::C | Lang::Cpp => {
-                if kind == "function_definition" {
-                    if let Some(decl) = n.child_by_field_name("declarator") {
-                        if let Some(fn_decl) = c_find_function_declarator(decl) {
-                            let (_, maybe_name) = fn_decl
-                                .child_by_field_name("declarator")
-                                .map(|d| c_extract_declarator_ident(d, src))
-                                .unwrap_or((None, None));
-                            if let Some(name) = maybe_name {
-                                if name.starts_with("test_") || name.starts_with("TEST_") {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Lang::Python | Lang::Bash => {
-                if kind == "function_definition" {
-                    if let Some(name) = n.child_by_field_name("name") {
-                        if node_text(name, src).starts_with("test_") {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        cur = n.parent();
-    }
-    false
+fn is_else_if(node: Node, if_kind: &str) -> bool {
+    node.kind() == if_kind
+        && node.parent().is_some_and(|p| {
+            p.kind() == "else_clause"
+                || (p.kind() == if_kind && p.child_by_field_name("alternative").is_some_and(|a| a.id() == node.id()))
+        })
 }
+
+fn unwrap_receiver_ident(mut node: Node, src: &str) -> Option<String> {
+    loop {
+        match node.kind() {
+            "identifier" | "self" => return Some(node_text(node, src).trim().to_string()),
+            "parenthesized_expression" | "reference_expression" => node = node.named_child(0)?,
+            "unary_expression" | "pointer_expression" => {
+                node = node.child_by_field_name("argument").or_else(|| node.named_child(0))?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn new_callable(
+    parsed: &ParsedFile,
+    node: Node,
+    name: String,
+    scope: SymbolScope,
+    owner_type: Option<String>,
+    param_count: usize,
+) -> CallableNode {
+    CallableNode {
+        name,
+        lang: parsed.lang,
+        scope,
+        owner_type,
+        file: parsed.path.clone(),
+        start_line: node_line(node),
+        end_line: node_end_line(node),
+        param_count,
+        max_nesting: 0,
+        has_allow_many_args: false,
+        is_thin_field_delegation: false,
+        in_conditional_else: false,
+        is_static: false,
+        is_inline: false,
+        is_test: false,
+        is_pub: false,
+        has_hot_attr: false,
+        touched_fields: Vec::new(),
+        calls: Vec::new(),
+    }
+}
+
+fn record_field_access(
+    parsed: &mut ParsedFile,
+    node: Node,
+    spec: (&str, &str, &str),
+    is_write: bool,
+    enclosing: Option<usize>,
+    locals: &BTreeMap<String, String>,
+    src: &str,
+) -> Option<(String, Option<String>)> {
+    let (field_key, recv_key, want_kind) = spec;
+    if is_call_callee(node) {
+        return None;
+    }
+    let fnode = node.child_by_field_name(field_key)?;
+    if fnode.kind() != want_kind {
+        return None;
+    }
+    let field = node_text(fnode, src).to_string();
+    let recv_node = node.child_by_field_name(recv_key);
+    let receiver = recv_node.map(|r| node_text(r, src).trim().to_string());
+    let receiver_type = recv_node
+        .and_then(|r| unwrap_receiver_ident(r, src))
+        .and_then(|id| locals.get(&id).cloned());
+    let enclosing_callable = enclosing.map(|i| parsed.callables[i].name.clone());
+    if let Some(idx) = enclosing {
+        dedup_push(&mut parsed.callables[idx].touched_fields, field.clone());
+    }
+    parsed.field_accesses.push(FieldAccess {
+        field: field.clone(),
+        receiver: receiver.clone(),
+        receiver_type,
+        is_write,
+        line: node_line(node),
+        enclosing_callable,
+    });
+    Some((field, receiver))
+}
+
+fn bump_nesting(parsed: &mut ParsedFile, enclosing: Option<usize>, depth: &mut usize) {
+    *depth += 1;
+    if let Some(idx) = enclosing {
+        parsed.callables[idx].max_nesting = parsed.callables[idx].max_nesting.max(*depth);
+    }
+}
+
+fn is_header_path(path: &str) -> bool {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("h" | "hpp" | "hh" | "hxx"))
+}
+
+pub fn is_test_path(path: &str) -> bool {
+    let norm = normalize_slashes(path).to_ascii_lowercase();
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    if file_name.starts_with("test_") || file_name.starts_with("bench_")
+        || file_name.ends_with("_tests.rs") || file_name.ends_with("_tests.py")
+        || matches!(file_name, "tests.rs" | "test.rs" | "tests.py" | "test.py")
+        || file_name.rsplit_once('.').is_some_and(|(s, _)| s.ends_with("_test") || s.ends_with("_tests"))
+    {
+        return true;
+    }
+    let segs: Vec<&str> = norm.split('/').collect();
+    let is_verify_py = file_name.starts_with("verify_")
+        && file_name.ends_with(".py")
+        && segs.iter().any(|s| matches!(*s, "tools" | "scripts") || s.starts_with("bench"));
+    is_verify_py
+        || segs.iter().any(|s| {
+            matches!(*s, "tests" | "test" | "benches" | "bench" | "live-bench" | "hil" | "examples" | "fuzz" | "sim" | "cosim")
+        })
+}
+
+fn is_dirty_busy_ident(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if ["_if_dirty", "_on_dirty", "_if_busy", "_on_busy"].iter().any(|s| lower.ends_with(s)) {
+        return false;
+    }
+    if ["was_", "prev_", "had_", "old_", "saved_"]
+        .iter()
+        .any(|p| lower.starts_with(p) && (lower.ends_with("dirty") || lower.ends_with("busy")))
+    {
+        return false;
+    }
+    matches!(lower.as_str(), "dirty" | "is_dirty" | "busy" | "is_busy")
+        || lower.ends_with("_dirty") || lower.ends_with("_busy")
+}
+
+// --- Declarative .scm query application ---
 
 fn normalize_gate_id(raw: &str) -> String {
     let up = raw.to_ascii_uppercase();
-    if let Some(digits) = up.strip_prefix("CG-") {
-        if digits.len() == 1 && digits.chars().all(|c| c.is_ascii_digit()) {
-            format!("CG-0{digits}")
-        } else {
-            format!("CG-{digits}")
-        }
-    } else if let Some(digits) = up.strip_prefix("CG") {
-        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-            if digits.len() == 1 {
-                format!("CG-0{digits}")
-            } else {
-                format!("CG-{digits}")
-            }
-        } else {
-            up
-        }
-    } else {
-        up
+    let digits = up
+        .strip_prefix("CG-").or_else(|| up.strip_prefix("CG"))
+        .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+    match digits {
+        Some(d) if d.len() == 1 => format!("CG-0{d}"),
+        Some(d) => format!("CG-{d}"),
+        None => up,
     }
+}
+
+fn resolve_rule_meta(cap_name: &str, rules: &[DeclarativeRuleSpec]) -> Option<(String, String, String, RuleScope)> {
+    if let Some(rule_id) = cap_name.strip_prefix("rule.") {
+        if let Some(s) = rules.iter().find(|r| r.id == rule_id) {
+            return Some((s.id.clone(), s.gate.clone(), s.title.clone(), s.scope));
+        }
+        let gate = rule_id.split_once('.').map(|(p, _)| normalize_gate_id(p)).unwrap_or_else(|| "CG-09".into());
+        let scope = if matches!(rule_id, "cg18.hil_open" | "cg18.hil_lock") {
+            RuleScope::Any
+        } else if matches!(rule_id, "cg18.sleep_sync" | "cg18.bare_is_err") {
+            RuleScope::TestOnly
+        } else if rule_id.starts_with("cg10.") {
+            RuleScope::LoopOrHot
+        } else {
+            RuleScope::NonTest
+        };
+        return Some((rule_id.to_string(), gate, rule_id.to_string(), scope));
+    }
+    let (cg_raw, slug) = cap_name.strip_prefix("gate.")?.split_once('.')?;
+    if cg_raw.is_empty() || slug.is_empty() {
+        return None;
+    }
+    let gate = normalize_gate_id(cg_raw);
+    let scope = if gate == "CG-18" { RuleScope::Any } else { RuleScope::NonTest };
+    Some((cap_name.to_string(), gate, format!("Declarative .scm rule ({slug})"), scope))
+}
+
+fn collect_wait_callables(root: Node, src: &str, query: &Query, callables: &[CallableNode]) -> BTreeSet<usize> {
+    let cap_names = query.capture_names();
+    let (mut out, mut cursor) = (BTreeSet::new(), QueryCursor::new());
+    let mut matches = cursor.matches(query, root, src.as_bytes());
+    while let Some(m) = matches.next() {
+        for cap in m.captures {
+            if cap_names.get(cap.index as usize) != Some(&"_wait_fn") {
+                continue;
+            }
+            let ln = node_line(cap.node);
+            if let Some((idx, _)) = callables.iter().enumerate().find(|(_, c)| c.start_line <= ln && ln <= c.end_line) {
+                out.insert(idx);
+            }
+        }
+    }
+    out
 }
 
 fn apply_query_pack(
@@ -308,321 +502,175 @@ fn apply_query_pack(
     src: &str,
     lang: Lang,
     query: &Query,
+    rules: &[DeclarativeRuleSpec],
     parsed: &mut ParsedFile,
 ) {
-    let file_is_cfg_test = lang == Lang::Rust && {
-        let mut c = root.walk();
-        let found = root.named_children(&mut c).any(|ch| {
-            ch.kind() == "inner_attribute_item" && rust_attr_is_cfg_test(node_text(ch, src))
-        });
-        found
-    };
+    let file_is_cfg_test = lang == Lang::Rust && rust_file_is_cfg_test(root, src);
     let path_is_test = is_test_path(&parsed.path);
+    let wait_callables = if matches!(lang, Lang::C | Lang::Cpp) {
+        collect_wait_callables(root, src, query, &parsed.callables)
+    } else {
+        BTreeSet::new()
+    };
     let cap_names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src.as_bytes());
     while let Some(m) = matches.next() {
         for cap in m.captures {
-            let Some(&cap_name) = cap_names.get(cap.index as usize) else {
-                continue;
-            };
+            let Some(&cap_name) = cap_names.get(cap.index as usize) else { continue };
             if cap_name.starts_with('_') {
                 continue;
             }
+            let Some((rule_id, gate, title, scope)) = resolve_rule_meta(cap_name, rules) else { continue };
             let node = cap.node;
-            let allow_comment = cap_name == "gag.lint" && is_comment_kind(node.kind());
-            if !allow_comment && is_inside_comment(node) {
+            if !(rule_id == "cg09.lint_gag" && is_comment_kind(node.kind())) && is_inside_comment(Some(node)) {
                 continue;
             }
             let in_test = file_is_cfg_test || node_in_test_scope(node, lang, src);
+            let allowed = match scope {
+                RuleScope::NonTest | RuleScope::LoopOrHot => !in_test,
+                RuleScope::TestOnly => in_test || path_is_test,
+                RuleScope::Any => true,
+            };
             let line = node_line(node);
+            if !allowed || !passes_precision_filter(&rule_id, node, lang, src, parsed, &wait_callables) {
+                continue;
+            }
             let snip = compact_node_snippet(node, src, line);
             if snip.is_empty() {
                 continue;
             }
-
-            match cap_name {
-                "cg18.hil_open" => push_hit_dedup(&mut parsed.hil_open_hits, line, snip),
-                "cg18.hil_lock" => push_hit_dedup(&mut parsed.hil_lock_hits, line, snip),
-                "cg18.sleep" => push_hit_dedup(&mut parsed.cg18_sleep_hits, line, snip),
-                "cg18.bare_err" => {
-                    if in_test || path_is_test {
-                        push_hit_dedup(&mut parsed.cg18_bare_err_asserts, line, snip);
-                    }
-                }
-                "cg06.abort" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg06_abort_hits, line, snip);
-                    }
-                }
-                "cg07.dirty" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg07_dirty_hits, line, snip);
-                    }
-                }
-                "cg09.panic" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg09_panic_hits, line, snip);
-                    }
-                }
-                "cg09.swallow" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.error_swallows, line, snip);
-                    }
-                }
-                "cg10.spawn" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg10_spawn_hits, line, snip);
-                    }
-                }
-                "cg10.alloc" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg10_alloc_hits, line, snip);
-                    }
-                }
-                "cg11.wall_clock" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.cg11_wall_clock_hits, line, snip);
-                    }
-                }
-                "gag.lint" => {
-                    if !in_test {
-                        push_hit_dedup(&mut parsed.lint_gags, line, snip);
-                    }
-                }
-                other if other.starts_with("gate.") => {
-                    if let Some((cg_raw, slug)) = other["gate.".len()..].split_once('.') {
-                        if !cg_raw.is_empty() && !slug.is_empty() {
-                            let gate_id = normalize_gate_id(cg_raw);
-                            if gate_id == "CG-18" || !in_test {
-                                let rule_title = format!("Declarative .scm rule ({slug})");
-                                if !parsed.scm_gate_hits.iter().any(|(g, r, l, s)| {
-                                    g == &gate_id && r == &rule_title && *l == line && s == &snip
-                                }) {
-                                    parsed
-                                        .scm_gate_hits
-                                        .push((gate_id, rule_title, line, snip));
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            let in_loop_or_hot = parsed.loop_ranges.iter().any(|&(s, e)| s <= line && line <= e)
+                || parsed.callables.iter().any(|c| c.has_hot_attr && c.start_line <= line && line <= c.end_line);
+            record_rule_hit(parsed, rule_id, gate, title, line, snip, in_loop_or_hot);
         }
     }
 }
 
-pub fn parse_source_with_config(
-    path: &str,
+fn record_rule_hit(
+    parsed: &mut ParsedFile,
+    rule_id: String,
+    gate: String,
+    title: String,
+    line: usize,
+    snip: String,
+    in_loop_or_hot: bool,
+) {
+    if !parsed.rule_hits.iter().any(|h| h.rule_id == rule_id && h.line == line && h.snippet == snip) {
+        parsed.rule_hits.push(ScmRuleHit {
+            rule_id: rule_id.clone(), gate, title, line, snippet: snip.clone(), in_loop_or_hot,
+        });
+    }
+    match rule_id.as_str() {
+        "cg09.lint_gag" => push_hit_dedup(&mut parsed.lint_gags, line, snip),
+        "cg09.error_swallow" => push_hit_dedup(&mut parsed.error_swallows, line, snip),
+        "cg18.hil_open" => push_hit_dedup(&mut parsed.hil_open_hits, line, snip),
+        "cg18.hil_lock" => push_hit_dedup(&mut parsed.hil_lock_hits, line, snip),
+        _ => {}
+    }
+}
+
+fn passes_precision_filter(
+    rule_id: &str,
+    node: Node,
     lang: Lang,
-    source: &str,
-    compiler_macros: &[String],
-    queries: Option<&QueryPack>,
-) -> ParsedFile {
-    let mut parsed = ParsedFile {
-        path: normalize_slashes(path),
-        lang,
-        lines_total: source.lines().count(),
-        has_parse_error: false,
-        callables: Vec::new(),
-        types: Vec::new(),
-        field_accesses: Vec::new(),
-        imports: Vec::new(),
-        guards: Vec::new(),
-        lint_gags: Vec::new(),
-        error_swallows: Vec::new(),
-        assertion_count: 0,
-        eq_assertion_count: 0,
-        test_fn_count: 0,
-        cg07_dirty_hits: Vec::new(),
-        cg06_abort_hits: Vec::new(),
-        cg10_spawn_hits: Vec::new(),
-        cg10_alloc_hits: Vec::new(),
-        cg11_wall_clock_hits: Vec::new(),
-        cg13_short_timeout_hits: Vec::new(),
-        cg09_panic_hits: Vec::new(),
-        cg18_sleep_hits: Vec::new(),
-        cg18_bare_err_asserts: Vec::new(),
-        hil_open_hits: Vec::new(),
-        hil_lock_hits: Vec::new(),
-        scm_gate_hits: Vec::new(),
-    };
-
-    let mut parser = Parser::new();
-    if parser.set_language(&ts_language(lang)).is_err() {
-        parsed.has_parse_error = true;
-        return parsed;
-    }
-    let Some(tree) = parser.parse(source, None) else {
-        parsed.has_parse_error = true;
-        return parsed;
-    };
-    let root = tree.root_node();
-    parsed.has_parse_error = root.has_error();
-
-    match lang {
-        Lang::C | Lang::Cpp => parse_c_cpp(root, source, compiler_macros, &mut parsed),
-        Lang::Rust => parse_rust(root, source, &mut parsed),
-        Lang::Python => parse_python(root, source, &mut parsed),
-        Lang::Bash => parse_bash(root, source, &mut parsed),
-    }
-
-    if let Some(pack) = queries {
-        if let Some(query) = pack.get(lang) {
-            apply_query_pack(root, source, lang, query, &mut parsed);
+    src: &str,
+    parsed: &ParsedFile,
+    wait_callables: &BTreeSet<usize>,
+) -> bool {
+    let is_c = matches!(lang, Lang::C | Lang::Cpp);
+    match rule_id {
+        "cg09.error_swallow" if is_c && node.kind() == "cast_expression" => {
+            node.child_by_field_name("value").is_some_and(|v| unwrap_c_parens(v).kind() == "call_expression")
         }
-    }
-
-    parsed
-}
-
-pub fn parse_source(path: &str, lang: Lang, source: &str) -> ParsedFile {
-    parse_source_with_config(path, lang, source, &[], None)
-}
-
-pub fn parse_file(repo_root: &Path, rel_path: &str) -> Option<ParsedFile> {
-    let lang = Lang::from_path(Path::new(rel_path))?;
-    let full = repo_root.join(rel_path);
-    let source = std::fs::read_to_string(full).ok()?;
-    Some(parse_source(rel_path, lang, &source))
-}
-
-pub(crate) fn normalize_slashes(p: &str) -> String {
-    p.replace('\\', "/")
-}
-
-fn node_text<'a>(node: Node, src: &'a str) -> &'a str {
-    node.utf8_text(src.as_bytes()).unwrap_or("")
-}
-
-fn node_line(node: Node) -> usize {
-    node.start_position().row + 1
-}
-
-fn node_end_line(node: Node) -> usize {
-    node.end_position().row + 1
-}
-
-fn line_snippet(src: &str, line_1idx: usize) -> String {
-    src.lines()
-        .nth(line_1idx.saturating_sub(1))
-        .map(|s| {
-            let t = s.trim();
-            if t.len() > 240 {
-                let mut end = 240;
-                while !t.is_char_boundary(end) {
-                    end -= 1;
-                }
-                t[..end].to_string()
-            } else {
-                t.to_string()
-            }
-        })
-        .unwrap_or_default()
-}
-
-fn dedup_push(vec: &mut Vec<String>, val: String) {
-    if !val.is_empty() && !vec.contains(&val) {
-        vec.push(val);
+        "cg09.error_swallow" if lang == Lang::Rust && node.kind() == "call_expression" => {
+            rust_call_arg_count(node) == 0 && rust_call_is_discarded(node, src) && !rust_is_direct_wildcard_let(node, src)
+        }
+        "cg09.error_swallow" if lang == Lang::Python && node.kind() == "except_clause" => py_except_is_swallow(node),
+        "cg07.unversioned_dirty" if is_c && matches!(node.kind(), "declaration" | "field_declaration") => {
+            c_decl_has_dirty_ident(node, src)
+        }
+        "cg07.unversioned_dirty" if lang == Lang::Rust && node.kind() == "field_declaration" => {
+            node.child_by_field_name("name").is_some_and(|n| is_dirty_busy_ident(node_text(n, src)))
+        }
+        "cg13.short_poll_wait" => filter_short_poll_wait(node, is_c, src, parsed, wait_callables),
+        _ => true,
     }
 }
 
-pub(crate) fn is_header_path(path: &str) -> bool {
-    matches!(
-        Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("h" | "hpp" | "hh" | "hxx")
-    )
+fn filter_short_poll_wait(
+    node: Node,
+    is_c: bool,
+    src: &str,
+    parsed: &ParsedFile,
+    wait_callables: &BTreeSet<usize>,
+) -> bool {
+    let Some(first) = node.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else {
+        return false;
+    };
+    let Ok(ms) = eval_int_expr(node_text(first, src), is_c) else { return false };
+    if !(1..=250).contains(&ms) {
+        return false;
+    }
+    if !is_c {
+        return rust_call_arg_count(node) == 1;
+    }
+    let ln = node_line(node);
+    parsed.callables.iter().enumerate().any(|(i, c)| wait_callables.contains(&i) && c.start_line <= ln && ln <= c.end_line)
 }
 
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let norm = normalize_slashes(path).to_ascii_lowercase();
-    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
-    if file_name.starts_with("test_")
-        || file_name.starts_with("bench_")
-        || file_name.ends_with("_tests.rs")
-        || file_name.ends_with("_tests.py")
-        || file_name == "tests.rs"
-        || file_name == "test.rs"
-        || file_name == "tests.py"
-        || file_name == "test.py"
-    {
-        return true;
-    }
-    if let Some((stem, _)) = file_name.rsplit_once('.') {
-        if stem.ends_with("_test") || stem.ends_with("_tests") {
+fn rust_file_is_cfg_test(root: Node, src: &str) -> bool {
+    let mut cursor = root.walk();
+    let hit = root.named_children(&mut cursor).any(|ch| {
+        ch.kind() == "inner_attribute_item" && rust_attr_is_cfg_test(node_text(ch, src))
+    });
+    hit
+}
+
+fn node_preceding_rust_attrs_are_test(node: Node, src: &str) -> bool {
+    let mut sib = node.prev_named_sibling();
+    while let Some(s) = sib {
+        if s.kind() == "attribute_item" && (rust_attr_is_cfg_test(node_text(s, src)) || rust_attr_is_test(node_text(s, src))) {
             return true;
         }
-    }
-    norm.split('/').any(|seg| {
-        matches!(
-            seg,
-            "tests"
-                | "test"
-                | "benches"
-                | "bench"
-                | "live-bench"
-                | "hil"
-                | "examples"
-                | "fuzz"
-                | "sim"
-                | "cosim"
-        )
-    })
-}
-
-pub(crate) fn is_dirty_busy_ident(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with("_if_dirty")
-        || lower.ends_with("_on_dirty")
-        || lower.ends_with("_if_busy")
-        || lower.ends_with("_on_busy")
-    {
-        return false;
-    }
-    for prefix in ["was_", "prev_", "had_", "old_", "saved_"] {
-        if lower.starts_with(prefix) && (lower.ends_with("dirty") || lower.ends_with("busy")) {
-            return false;
+        if !matches!(s.kind(), "attribute_item" | "line_comment" | "block_comment") {
+            break;
         }
+        sib = s.prev_named_sibling();
     }
-    lower == "dirty"
-        || lower == "is_dirty"
-        || lower == "busy"
-        || lower == "is_busy"
-        || lower.ends_with("_dirty")
-        || lower.ends_with("_busy")
+    false
 }
 
-fn is_dirty_busy_field_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(lower.as_str(), "dirty" | "is_dirty" | "busy" | "is_busy")
-}
-
-fn is_c_assignment_lhs(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "assignment_expression" => parent
-            .child_by_field_name("left")
-            .map(|l| l.id() == node.id())
-            .unwrap_or(false),
-        "update_expression" => true,
-        _ => false,
+fn node_in_test_scope(mut cur: Node, lang: Lang, src: &str) -> bool {
+    loop {
+        let is_test = match (lang, cur.kind()) {
+            (Lang::Rust, "mod_item") => node_preceding_rust_attrs_are_test(cur, src),
+            (Lang::Rust, "function_item") => {
+                node_preceding_rust_attrs_are_test(cur, src)
+                    || cur.child_by_field_name("name").is_some_and(|n| node_text(n, src).starts_with("test_"))
+            }
+            (Lang::C | Lang::Cpp, "function_definition") => {
+                c_fn_name(cur, src).is_some_and(|n| n.starts_with("test_") || n.starts_with("TEST_"))
+            }
+            (Lang::Python | Lang::Bash, "function_definition") => {
+                cur.child_by_field_name("name").is_some_and(|n| node_text(n, src).starts_with("test_"))
+            }
+            _ => false,
+        };
+        if is_test {
+            return true;
+        }
+        let Some(p) = cur.parent() else { return false };
+        cur = p;
     }
 }
+
+// --- C / C++ structural walker ---
 
 fn unwrap_c_parens(mut node: Node) -> Node {
     while node.kind() == "parenthesized_expression" {
-        if let Some(inner) = node.named_child(0) {
-            node = inner;
-        } else {
-            break;
-        }
+        let Some(inner) = node.named_child(0) else { break };
+        node = inner;
     }
     node
 }
@@ -630,44 +678,19 @@ fn unwrap_c_parens(mut node: Node) -> Node {
 fn c_extract_declarator_ident(mut node: Node, src: &str) -> (Option<String>, Option<String>) {
     loop {
         match node.kind() {
-            "identifier" | "field_identifier" | "type_identifier" => {
+            "identifier" | "field_identifier" | "type_identifier" | "destructor_name" => {
                 return (None, Some(node_text(node, src).to_string()));
             }
             "qualified_identifier" => {
-                let scope = node
-                    .child_by_field_name("scope")
-                    .map(|s| node_text(s, src).trim_end_matches("::").to_string());
-                let name = node
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, src).to_string());
-                if name.is_some() {
-                    return (scope, name);
-                }
-                return (None, Some(node_text(node, src).to_string()));
-            }
-            "destructor_name" => return (None, Some(node_text(node, src).to_string())),
-            "pointer_declarator"
-            | "parenthesized_declarator"
-            | "array_declarator"
-            | "function_declarator"
-            | "attributed_declarator"
-            | "reference_declarator"
-            | "bitfield_clause"
-            | "init_declarator" => {
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    node = inner;
-                } else if let Some(inner) = node.named_child(0) {
-                    node = inner;
-                } else {
-                    return (None, None);
-                }
+                let scope = node.child_by_field_name("scope").map(|s| node_text(s, src).trim_end_matches("::").to_string());
+                let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string());
+                return (scope, name.or_else(|| Some(node_text(node, src).to_string())));
             }
             _ => {
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    node = inner;
-                } else {
+                let Some(next) = node.child_by_field_name("declarator").or_else(|| node.named_child(0)) else {
                     return (None, None);
-                }
+                };
+                node = next;
             }
         }
     }
@@ -677,433 +700,220 @@ fn c_find_function_declarator(mut node: Node) -> Option<Node> {
     loop {
         match node.kind() {
             "function_declarator" => return Some(node),
-            "pointer_declarator"
-            | "parenthesized_declarator"
-            | "attributed_declarator"
-            | "reference_declarator" => {
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    node = inner;
-                } else {
-                    let inner = node.named_child(0)?;
-                    node = inner;
-                }
+            "pointer_declarator" | "parenthesized_declarator" | "attributed_declarator" | "reference_declarator" => {
+                node = node.child_by_field_name("declarator").or_else(|| node.named_child(0))?;
             }
             _ => return None,
         }
     }
 }
 
-fn c_count_params(param_list: Node, src: &str) -> usize {
-    let mut count = 0usize;
-    let mut cursor = param_list.walk();
-    let mut params = Vec::new();
-    for ch in param_list.named_children(&mut cursor) {
-        if matches!(
-            ch.kind(),
-            "parameter_declaration" | "optional_parameter_declaration"
-        ) {
-            params.push(ch);
-        }
-    }
-    if params.len() == 1 {
-        let p = params[0];
-        let has_decl = p.child_by_field_name("declarator").is_some();
-        let text = node_text(p, src).trim();
-        if !has_decl && text == "void" {
-            return 0;
-        }
-    }
-    for _ in params {
-        count += 1;
-    }
-    count
+fn c_fn_name(fn_node: Node, src: &str) -> Option<String> {
+    let fn_decl = c_find_function_declarator(fn_node.child_by_field_name("declarator")?)?;
+    fn_decl.child_by_field_name("declarator").and_then(|d| c_extract_declarator_ident(d, src).1)
 }
 
-fn c_extract_func_qualifiers(fn_node: Node, decl_node: Node, src: &str) -> (bool, bool) {
-    let mut is_static = false;
-    let mut is_inline = false;
-    let mut cursor = fn_node.walk();
-    for ch in fn_node.children(&mut cursor) {
-        if ch.start_byte() >= decl_node.start_byte() {
-            break;
-        }
-        let txt = node_text(ch, src).trim();
-        match ch.kind() {
-            "storage_class_specifier" => {
-                if txt == "static" {
-                    is_static = true;
-                } else if matches!(
-                    txt,
-                    "inline" | "__inline" | "__inline__" | "__forceinline"
-                ) {
-                    is_inline = true;
-                }
-            }
-            "type_qualifier" | "inline" | "primitive_type" | "type_identifier" => {
-                if matches!(
-                    txt,
-                    "inline" | "__inline" | "__inline__" | "__forceinline"
-                ) {
-                    is_inline = true;
-                }
-                if txt == "static" {
-                    is_static = true;
-                }
-            }
-            _ => {}
+fn c_decl_has_dirty_ident(node: Node, src: &str) -> bool {
+    let mut cursor = node.walk();
+    let hit = node.children_by_field_name("declarator", &mut cursor).any(|d| {
+        c_extract_declarator_ident(d, src).1.is_some_and(|nm| is_dirty_busy_ident(&nm))
+    });
+    hit
+}
+
+fn c_count_params(param_list: Node, src: &str) -> usize {
+    let mut cursor = param_list.walk();
+    let params: Vec<Node> = param_list
+        .named_children(&mut cursor)
+        .filter(|ch| matches!(ch.kind(), "parameter_declaration" | "optional_parameter_declaration"))
+        .collect();
+    if params.len() == 1 && params[0].child_by_field_name("declarator").is_none() && node_text(params[0], src).trim() == "void" {
+        return 0;
+    }
+    params.len()
+}
+
+fn c_extract_base_type(type_node: Node, src: &str) -> Option<String> {
+    if matches!(type_node.kind(), "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier") {
+        return type_node.child_by_field_name("name").map(|n| node_text(n, src).to_string());
+    }
+    let last = node_text(type_node, src)
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .rfind(|t| {
+            !t.is_empty()
+                && !matches!(
+                    *t,
+                    "const" | "volatile" | "restrict" | "struct" | "union" | "enum" | "static"
+                )
+        })?;
+    (!C_PRIMITIVE_TYPES.contains(&last)).then(|| last.to_string())
+}
+
+fn c_record_decl_types(node: Node, src: &str, locals: &mut BTreeMap<String, String>) {
+    let Some(ty) = node.child_by_field_name("type").and_then(|t| c_extract_base_type(t, src)) else {
+        return;
+    };
+    let mut cursor = node.walk();
+    for decl in node.children_by_field_name("declarator", &mut cursor) {
+        if let (_, Some(var)) = c_extract_declarator_ident(decl, src) {
+            locals.insert(var, ty.clone());
         }
     }
-    // Also inspect prefix words before declarator for macro-wrapped qualifiers (e.g. static inline inside attributes).
+}
+
+fn c_extract_func_qualifiers(fn_node: Node, decl_node: Node, src: &str) -> (bool, bool, bool) {
+    let (mut is_static, mut is_inline, mut is_hot) = (false, false, false);
     if fn_node.start_byte() < decl_node.start_byte() {
         let prefix = strip_c_comments(&src[fn_node.start_byte()..decl_node.start_byte()]);
+        is_hot = is_hot_attr_text(&prefix);
         for tok in prefix.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            match tok {
-                "static" => is_static = true,
-                "inline" | "__inline" | "__inline__" | "__forceinline" => is_inline = true,
-                _ => {}
-            }
+            is_static |= tok == "static";
+            is_inline |= matches!(tok, "inline" | "__inline" | "__inline__" | "__forceinline");
         }
     }
-    (is_static, is_inline)
+    if !is_hot {
+        if let Some(prev) = fn_node.prev_named_sibling().filter(|p| {
+            node_end_line(*p) + 1 >= node_line(fn_node)
+                && matches!(p.kind(), "ERROR" | "attribute_specifier" | "ms_declspec_modifier" | "attributed_statement" | "expression_statement")
+        }) {
+            is_hot = is_hot_attr_text(node_text(prev, src));
+        }
+    }
+    (is_static, is_inline, is_hot)
 }
 
 fn c_collect_fields(body: Node, src: &str, out: &mut Vec<String>) {
     let mut cursor = body.walk();
     for ch in body.named_children(&mut cursor) {
-        match ch.kind() {
-            "field_declaration" => {
-                let mut fcursor = ch.walk();
-                let mut found = false;
-                for fc in ch.children_by_field_name("declarator", &mut fcursor) {
-                    if let (_, Some(name)) = c_extract_declarator_ident(fc, src) {
-                        dedup_push(out, name);
-                        found = true;
-                    }
-                }
-                if !found {
-                    if let Some(d) = ch.child_by_field_name("declarator") {
-                        if let (_, Some(name)) = c_extract_declarator_ident(d, src) {
-                            dedup_push(out, name);
-                        }
-                    }
+        if ch.kind() == "enumerator" {
+            if let Some(nm) = ch.child_by_field_name("name") {
+                dedup_push(out, node_text(nm, src).to_string());
+            }
+        } else if ch.kind() == "field_declaration" {
+            let mut fc = ch.walk();
+            for d in ch.children_by_field_name("declarator", &mut fc) {
+                if let (_, Some(nm)) = c_extract_declarator_ident(d, src) {
+                    dedup_push(out, nm);
                 }
             }
-            "enumerator" => {
-                if let Some(name_node) = ch.child_by_field_name("name") {
-                    dedup_push(out, node_text(name_node, src).to_string());
-                }
-            }
-            _ => {}
         }
     }
 }
 
-fn c_extract_directive_header(node: Node, src: &str) -> String {
-    let raw = node_text(node, src);
+fn c_directive_header(node: Node, src: &str) -> String {
     let mut header = String::new();
-    for line in raw.lines() {
-        let trimmed_end = line.trim_end();
+    for line in node_text(node, src).lines() {
+        let t = line.trim_end();
         if !header.is_empty() {
             header.push('\n');
         }
-        header.push_str(trimmed_end);
-        if !trimmed_end.ends_with('\\') {
+        header.push_str(t);
+        if !t.ends_with('\\') {
             break;
         }
     }
     header.trim().to_string()
 }
 
-fn c_is_compiler_cap_condition(cond_text: &str, extra_macros: &[String]) -> bool {
-    let is_intrinsic = |ident: &str| {
-        COMPILER_INTRINSIC_MACROS.contains(&ident) || extra_macros.iter().any(|m| m == ident)
-    };
-    let bytes = cond_text.as_bytes();
-    let mut i = 0usize;
-    let mut saw_intrinsic = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        // Skip C comments inside condition
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
-                i += 1;
-            }
-            let ident = &cond_text[start..i];
-            if ident == "defined" {
-                continue;
-            }
-            if ident.starts_with("__has_") && is_intrinsic(ident) {
-                saw_intrinsic = true;
-                // Skip optional whitespace and balanced (...) argument to __has_*(...)
-                while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'(' {
-                    let mut depth = 0usize;
-                    while i < bytes.len() {
-                        if bytes[i] == b'(' {
-                            depth += 1;
-                        } else if bytes[i] == b')' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                i += 1;
-                                break;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            if is_intrinsic(ident) {
-                saw_intrinsic = true;
-                continue;
-            }
-            return false;
-        }
-        i += 1;
-    }
-    saw_intrinsic
+fn c_is_intrinsic_macro(ident: &str, extra: &[String]) -> bool {
+    COMPILER_INTRINSIC_MACROS.contains(&ident) || extra.iter().any(|m| m == ident)
 }
 
-fn c_preproc_body_only_defines(node: Node, src: &str, extra_macros: &[String]) -> bool {
+fn skip_balanced_parens(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') {
+        return i;
+    }
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        depth = if bytes[i] == b'(' { depth + 1 } else if bytes[i] == b')' { depth.saturating_sub(1) } else { depth };
+        i += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    i
+}
+
+fn c_is_compiler_cap_condition(cond_text: &str, extra: &[String]) -> bool {
+    let cleaned = strip_c_comments(cond_text);
+    let (bytes, mut i, mut saw) = (cleaned.as_bytes(), 0usize, false);
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if !(ch.is_ascii_alphabetic() || ch == '_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let ident = &cleaned[start..i];
+        if ident == "defined" {
+            continue;
+        }
+        if !c_is_intrinsic_macro(ident, extra) {
+            return false;
+        }
+        saw = true;
+        if ident.starts_with("__has_") {
+            i = skip_balanced_parens(bytes, i);
+        }
+    }
+    saw
+}
+
+fn c_preproc_body_only_defines(node: Node, src: &str, extra: &[String]) -> bool {
     for i in 0..node.child_count() {
-        let Some(ch) = node.child(i) else {
+        let Some(ch) = node.child(i) else { continue };
+        if !ch.is_named() || matches!(node.field_name_for_child(i as u32), Some("condition" | "name")) {
             continue;
+        }
+        let ok = match ch.kind() {
+            "preproc_def" | "preproc_function_def" | "preproc_undef" | "comment" => true,
+            "preproc_else" => c_preproc_body_only_defines(ch, src, extra),
+            "preproc_elif" => c_is_compiler_cap_guard(ch, src, extra),
+            "preproc_if" | "preproc_ifdef" => c_is_compiler_cap_guard(ch, src, extra),
+            _ => false,
         };
-        let field = node.field_name_for_child(i as u32);
-        // Skip directive header keywords and condition/name handled separately.
-        if matches!(field, Some("condition" | "name")) {
-            continue;
-        }
-        if !ch.is_named() {
-            continue;
-        }
-        match ch.kind() {
-            "preproc_def" | "preproc_function_def" | "preproc_undef" | "comment" => {}
-            "preproc_else" => {
-                if !c_preproc_body_only_defines(ch, src, extra_macros) {
-                    return false;
-                }
-            }
-            "preproc_elif" => {
-                let cond = ch
-                    .child_by_field_name("condition")
-                    .map(|c| node_text(c, src))
-                    .unwrap_or("");
-                if !c_is_compiler_cap_condition(cond, extra_macros)
-                    || !c_preproc_body_only_defines(ch, src, extra_macros)
-                {
-                    return false;
-                }
-            }
-            "preproc_if" | "preproc_ifdef" => {
-                if !c_is_compiler_cap_guard(ch, src, extra_macros) {
-                    return false;
-                }
-            }
-            _ => return false,
+        if !ok {
+            return false;
         }
     }
     true
 }
 
-fn c_is_compiler_cap_guard(node: Node, src: &str, extra_macros: &[String]) -> bool {
-    let cond_text = match node.kind() {
-        "preproc_ifdef" => node
-            .child_by_field_name("name")
-            .map(|c| node_text(c, src))
-            .unwrap_or(""),
-        "preproc_if" | "preproc_elif" => node
-            .child_by_field_name("condition")
-            .map(|c| node_text(c, src))
-            .unwrap_or(""),
-        _ => return false,
-    };
-    c_is_compiler_cap_condition(cond_text, extra_macros)
-        && c_preproc_body_only_defines(node, src, extra_macros)
+fn c_is_compiler_cap_guard(node: Node, src: &str, extra: &[String]) -> bool {
+    let field = if node.kind() == "preproc_ifdef" { "name" } else { "condition" };
+    let cond = node.child_by_field_name(field).map(|c| node_text(c, src)).unwrap_or("");
+    c_is_compiler_cap_condition(cond, extra) && c_preproc_body_only_defines(node, src, extra)
 }
 
 fn c_is_header_include_guard(root: Node, target: Node, path: &str, src: &str) -> bool {
-    if !is_header_path(path) || target.kind() != "preproc_ifdef" {
+    if !is_header_path(path) || target.kind() != "preproc_ifdef" || !c_directive_header(target, src).starts_with("#ifndef") {
         return false;
     }
-    let header = c_extract_directive_header(target, src);
-    if !header.starts_with("#ifndef") {
-        return false;
-    }
-    // Must be the first non-comment child of root.
-    let mut rcursor = root.walk();
-    for ch in root.named_children(&mut rcursor) {
-        if ch.kind() == "comment" {
-            continue;
-        }
-        if ch.id() != target.id() {
-            return false;
-        }
-        break;
-    }
-    let Some(macro_node) = target.child_by_field_name("name") else {
+    let mut rc = root.walk();
+    let first_id = root.named_children(&mut rc).find(|c| c.kind() != "comment").map(|c| c.id());
+    let Some(macro_node) = target.child_by_field_name("name").filter(|_| first_id == Some(target.id())) else {
         return false;
     };
     let guard_name = node_text(macro_node, src).trim();
-    if guard_name.is_empty() {
-        return false;
-    }
-    // Immediately followed (ignoring comments and the #ifndef name itself) by #define <guard_name>.
-    let mut cursor = target.walk();
-    for ch in target.named_children(&mut cursor) {
-        if ch.id() == macro_node.id() || ch.kind() == "comment" {
-            continue;
-        }
-        if ch.kind() == "preproc_def" {
-            if let Some(def_name) = ch.child_by_field_name("name") {
-                return node_text(def_name, src).trim() == guard_name;
-            }
-        }
-        return false;
-    }
-    false
-}
-
-fn parse_short_timeout_arg(node: Node, src: &str) -> Option<(String, i128)> {
-    if node.kind() != "call_expression" {
-        return None;
-    }
-    let callee = node
-        .child_by_field_name("function")
-        .map(|f| node_text(f, src).trim())
-        .unwrap_or("");
-    if !C_SHORT_TIMEOUT_MACROS.contains(&callee) {
-        return None;
-    }
-    let args = node.child_by_field_name("arguments")?;
-    let first = args.named_child(0)?;
-    let val = eval_int_expr(node_text(first, src), true).ok()?;
-    if (1..=250).contains(&val) {
-        Some((callee.to_string(), val))
-    } else {
-        None
-    }
-}
-
-fn c_node_contains_short_timeout(node: Node, src: &str) -> Option<String> {
-    if parse_short_timeout_arg(node, src).is_some() {
-        return Some(node_text(node, src).trim().to_string());
-    }
-    let mut cursor = node.walk();
-    for ch in node.named_children(&mut cursor) {
-        if let Some(hit) = c_node_contains_short_timeout(ch, src) {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-fn c_callee_leaf_name(func_node: Node, src: &str) -> String {
-    match func_node.kind() {
-        "identifier" => node_text(func_node, src).to_string(),
-        "field_expression" => func_node
-            .child_by_field_name("field")
-            .map(|f| node_text(f, src).to_string())
-            .unwrap_or_default(),
-        "qualified_identifier" => func_node
-            .child_by_field_name("name")
-            .map(|n| node_text(n, src).to_string())
-            .unwrap_or_default(),
-        _ => node_text(func_node, src).trim().to_string(),
-    }
-}
-
-struct CWalkCtx<'a> {
-    in_conditional_else: bool,
-    owner_type: Option<String>,
-    enclosing_callable: Option<usize>,
-    nesting_depth: usize,
-    pending_short_timeouts: Vec<(usize, String)>,
-    saw_wait_api_in_fn: bool,
-    compiler_macros: &'a [String],
-}
-
-fn parse_c_cpp(root: Node, src: &str, compiler_macros: &[String], parsed: &mut ParsedFile) {
-    let mut ctx = CWalkCtx {
-        in_conditional_else: false,
-        owner_type: None,
-        enclosing_callable: None,
-        nesting_depth: 0,
-        pending_short_timeouts: Vec::new(),
-        saw_wait_api_in_fn: false,
-        compiler_macros,
-    };
-    walk_c_node(root, root, src, parsed, &mut ctx);
-    if parsed.has_parse_error {
-        recover_c_guards_on_error(src, compiler_macros, parsed);
-    }
-    // File-level fallback: if a file has both wait API calls and pending short timeouts, flag paired hits.
-    if !ctx.pending_short_timeouts.is_empty() && ctx.saw_wait_api_in_fn {
-        for (line, snip) in ctx.pending_short_timeouts {
-            if !parsed
-                .cg13_short_timeout_hits
-                .iter()
-                .any(|(l, _)| *l == line)
-            {
-                parsed.cg13_short_timeout_hits.push((line, snip));
-            }
-        }
-    }
-}
-
-fn c_line_defines_macro(line: &str, macro_name: &str) -> bool {
-    let t = line.trim_start();
-    let Some(rest) = t.strip_prefix("#") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(after_def) = rest.strip_prefix("define") else {
-        return false;
-    };
-    if !after_def.starts_with(|c: char| c.is_whitespace()) {
-        return false;
-    }
-    let name = after_def
-        .trim_start()
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or("");
-    name == macro_name
+    let mut tc = target.walk();
+    let next = target.named_children(&mut tc).find(|c| c.id() != macro_node.id() && c.kind() != "comment");
+    !guard_name.is_empty()
+        && next.filter(|c| c.kind() == "preproc_def")
+            .and_then(|c| c.child_by_field_name("name"))
+            .is_some_and(|dn| node_text(dn, src).trim() == guard_name)
 }
 
 fn c_extract_directive_cond(line: &str) -> Option<(&'static str, &str)> {
-    let t = line.trim_start();
-    let rest = t.strip_prefix('#')?.trim_start();
-    for (kw, tag) in [
-        ("ifndef", "ifndef"),
-        ("ifdef", "ifdef"),
-        ("elif", "elif"),
-        ("if", "if"),
-    ] {
-        if let Some(after) = rest.strip_prefix(kw) {
-            if after.starts_with(|c: char| c.is_whitespace() || c == '(') {
-                return Some((tag, after.trim()));
-            }
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    for (kw, tag) in [("ifndef", "ifndef"), ("ifdef", "ifdef"), ("elif", "elif"), ("if", "if")] {
+        if let Some(after) = rest.strip_prefix(kw).filter(|a| a.starts_with(|c: char| c.is_whitespace() || c == '(')) {
+            return Some((tag, after.trim()));
         }
     }
     None
@@ -1114,113 +924,53 @@ fn c_is_comment_or_blank(line: &str) -> bool {
     t.is_empty() || t.starts_with("//") || (t.starts_with("/*") && t.ends_with("*/"))
 }
 
-fn c_error_block_only_defines(lines: &[&str], start_idx: usize, extra_macros: &[String]) -> bool {
+fn c_is_cplusplus_only(cond: &str, extra: &[String]) -> bool {
+    cond.contains("__cplusplus") && c_is_compiler_cap_condition(cond, extra)
+}
+
+fn c_error_block_only_defines(lines: &[&str], start_idx: usize, extra: &[String]) -> bool {
     let mut depth = 0usize;
-    let mut i = start_idx + 1;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if c_is_comment_or_blank(t) {
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix('#') {
-            let dir = rest.trim_start();
-            if dir.starts_with("if") {
-                depth += 1;
-                if depth == 1 {
-                    if let Some((_, cond)) = c_extract_directive_cond(t) {
-                        if !c_is_compiler_cap_condition(cond, extra_macros) {
-                            return false;
-                        }
-                    }
-                }
-            } else if dir.starts_with("endif") {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            } else if dir.starts_with("else") && depth == 0 {
-                // Continue checking the #else branch for define-only content.
-            } else if dir.starts_with("elif") && depth == 0 {
-                if let Some((_, cond)) = c_extract_directive_cond(t) {
-                    if !c_is_compiler_cap_condition(cond, extra_macros) {
-                        return false;
-                    }
-                }
-            } else if dir.starts_with("define") || dir.starts_with("undef") {
-                // allowed
-            } else {
+    for line in lines[start_idx + 1..].iter().filter(|l| !c_is_comment_or_blank(l)) {
+        let Some(dir) = line.trim().strip_prefix('#').map(str::trim_start) else { return false };
+        if dir.starts_with("if") {
+            depth += 1;
+            let cond = c_extract_directive_cond(line).map(|(_, c)| c).unwrap_or("");
+            if depth == 1 && !c_is_compiler_cap_condition(cond, extra) {
                 return false;
             }
-        } else {
+        } else if dir.starts_with("endif") {
+            if depth == 0 {
+                return true;
+            }
+            depth -= 1;
+        } else if dir.starts_with("elif") && depth == 0 {
+            if !c_is_compiler_cap_condition(c_extract_directive_cond(line).map(|(_, c)| c).unwrap_or(""), extra) {
+                return false;
+            }
+        } else if !(dir.starts_with("define") || dir.starts_with("undef") || (dir.starts_with("else") && depth == 0)) {
             return false;
         }
-        i += 1;
     }
     true
 }
 
-fn is_call_callee(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    if matches!(parent.kind(), "call_expression" | "call") {
-        return parent
-            .child_by_field_name("function")
-            .is_some_and(|f| f.id() == node.id());
-    }
-    false
-}
-
-fn is_cfg_test_only(raw_attr: &str) -> bool {
-    let compact: String = raw_attr.chars().filter(|c| !c.is_whitespace()).collect();
-    matches!(compact.as_str(), "#[cfg(test)]" | "#![cfg(test)]")
-}
-
-fn c_is_cplusplus_only(cond: &str, extra_macros: &[String]) -> bool {
-    let t = cond.trim();
-    t.contains("__cplusplus") && c_is_compiler_cap_condition(t, extra_macros)
-}
-
-fn recover_c_guards_on_error(src: &str, extra_macros: &[String], parsed: &mut ParsedFile) {
+fn recover_c_guards_on_error(src: &str, extra: &[String], parsed: &mut ParsedFile) {
     let lines: Vec<&str> = src.lines().collect();
-    let existing_lines: BTreeSet<usize> = parsed.guards.iter().map(|g| g.line).collect();
-    let first_non_comment = lines.iter().position(|l| !c_is_comment_or_blank(l));
+    let existing: BTreeSet<usize> = parsed.guards.iter().map(|g| g.line).collect();
+    let first_nc = lines.iter().position(|l| !c_is_comment_or_blank(l));
     let mut added = false;
-
-    for (idx, &raw_line) in lines.iter().enumerate() {
-        let line_no = idx + 1;
-        if existing_lines.contains(&line_no) {
-            continue;
-        }
-        let Some((tag, cond)) = c_extract_directive_cond(raw_line) else {
+    for (idx, &raw) in lines.iter().enumerate() {
+        let Some((tag, cond)) = (!existing.contains(&(idx + 1))).then(|| c_extract_directive_cond(raw)).flatten() else {
             continue;
         };
-        let mut is_guard = false;
-        if tag == "ifndef" && is_header_path(&parsed.path) && first_non_comment == Some(idx) {
-            let guard_name = cond
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or("");
-            if !guard_name.is_empty() {
-                if let Some(next_line) = lines[idx + 1..]
-                    .iter()
-                    .find(|l| !c_is_comment_or_blank(l))
-                {
-                    is_guard = c_line_defines_macro(next_line, guard_name);
-                }
-            }
-        }
-        let is_cap = !is_guard
-            && (c_is_cplusplus_only(cond, extra_macros)
-                || (c_is_compiler_cap_condition(cond, extra_macros)
-                    && c_error_block_only_defines(&lines, idx, extra_macros)));
-        parsed.guards.push(ConditionalGuard {
-            raw_text: raw_line.trim().to_string(),
-            line: line_no,
-            is_header_include_guard: is_guard,
-            is_compiler_capability_only: is_cap,
-        });
+        let gname = cond.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        let is_guard = tag == "ifndef" && is_header_path(&parsed.path) && first_nc == Some(idx) && !gname.is_empty()
+            && lines[idx + 1..].iter().find(|l| !c_is_comment_or_blank(l)).is_some_and(|nx| {
+                nx.trim_start().strip_prefix('#').map(str::trim_start).and_then(|r| r.strip_prefix("define"))
+                    .is_some_and(|a| a.starts_with(char::is_whitespace) && a.trim_start().split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next() == Some(gname))
+            });
+        let is_cap = !is_guard && (c_is_cplusplus_only(cond, extra) || (c_is_compiler_cap_condition(cond, extra) && c_error_block_only_defines(&lines, idx, extra)));
+        parsed.guards.push(ConditionalGuard { raw_text: raw.trim().to_string(), line: idx + 1, is_header_include_guard: is_guard, is_compiler_capability_only: is_cap });
         added = true;
     }
     if added {
@@ -1228,505 +978,232 @@ fn recover_c_guards_on_error(src: &str, extra_macros: &[String], parsed: &mut Pa
     }
 }
 
+struct CWalkCtx<'a> {
+    in_conditional_else: bool,
+    owner_type: Option<String>,
+    enclosing_callable: Option<usize>,
+    nesting_depth: usize,
+    local_types: BTreeMap<String, String>,
+    compiler_macros: &'a [String],
+}
+
+fn parse_c_cpp(root: Node, src: &str, compiler_macros: &[String], parsed: &mut ParsedFile) {
+    let mut ctx = CWalkCtx {
+        in_conditional_else: false, owner_type: None, enclosing_callable: None,
+        nesting_depth: 0, local_types: BTreeMap::new(), compiler_macros,
+    };
+    walk_c_node(root, root, src, parsed, &mut ctx);
+    if parsed.has_parse_error {
+        recover_c_guards_on_error(src, compiler_macros, parsed);
+    }
+}
+
+fn c_handle_preproc_branch(root: Node, node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut CWalkCtx) {
+    let is_guard = c_is_header_include_guard(root, node, &parsed.path, src);
+    let header = c_directive_header(node, src);
+    let is_cpp = c_extract_directive_cond(&header).is_some_and(|(_, c)| c_is_cplusplus_only(c, ctx.compiler_macros));
+    let is_cap = !is_guard && (is_cpp || c_is_compiler_cap_guard(node, src, ctx.compiler_macros));
+    parsed.guards.push(ConditionalGuard { raw_text: header, line: node_line(node), is_header_include_guard: is_guard, is_compiler_capability_only: is_cap });
+    let prev_else = ctx.in_conditional_else;
+    ctx.in_conditional_else |= node.kind() == "preproc_elif";
+    let alt = node.child_by_field_name("alternative");
+    let mut cursor = node.walk();
+    for ch in node.named_children(&mut cursor) {
+        if Some(ch.id()) != alt.map(|a| a.id()) {
+            walk_c_node(root, ch, src, parsed, ctx);
+        }
+    }
+    ctx.in_conditional_else = prev_else;
+    if let Some(alt_node) = alt {
+        let prev = std::mem::replace(&mut ctx.in_conditional_else, true);
+        walk_c_node(root, alt_node, src, parsed, ctx);
+        ctx.in_conditional_else = prev;
+    }
+}
+
+fn c_handle_function_def(root: Node, node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut CWalkCtx) {
+    let Some(decl) = node.child_by_field_name("declarator") else { return };
+    let Some(fn_decl) = c_find_function_declarator(decl) else { return };
+    let (qual_owner, Some(name)) = fn_decl.child_by_field_name("declarator").map(|d| c_extract_declarator_ident(d, src)).unwrap_or((None, None)) else {
+        return;
+    };
+    let params = fn_decl.child_by_field_name("parameters");
+    let (is_static, is_inline, has_hot_attr) = c_extract_func_qualifiers(node, decl, src);
+    let owner = qual_owner.or_else(|| ctx.owner_type.clone());
+    let is_test = name.starts_with("test_") || name.starts_with("TEST_");
+    let scope = if is_header_path(&parsed.path) && is_static && is_inline && ctx.in_conditional_else {
+        SymbolScope::HeaderStaticInlineFallback
+    } else if is_test {
+        SymbolScope::TestFunction
+    } else if owner.is_some() {
+        SymbolScope::ClassMethod
+    } else {
+        SymbolScope::FreeFunction
+    };
+    let idx = parsed.callables.len();
+    let mut c = new_callable(parsed, node, name, scope, owner, params.map(|p| c_count_params(p, src)).unwrap_or(0));
+    c.in_conditional_else = ctx.in_conditional_else;
+    c.is_static = is_static;
+    c.is_inline = is_inline;
+    c.is_test = is_test;
+    c.is_pub = !is_static;
+    c.has_hot_attr = has_hot_attr;
+    parsed.callables.push(c);
+    let Some(body) = node.child_by_field_name("body") else { return };
+    let (prev_fn, prev_depth, prev_locals) = (ctx.enclosing_callable.replace(idx), std::mem::take(&mut ctx.nesting_depth), std::mem::take(&mut ctx.local_types));
+    if let Some(pl) = params {
+        let mut pc = pl.walk();
+        for ch in pl.named_children(&mut pc).filter(|x| matches!(x.kind(), "parameter_declaration" | "optional_parameter_declaration")) {
+            c_record_decl_types(ch, src, &mut ctx.local_types);
+        }
+    }
+    walk_c_node(root, body, src, parsed, ctx);
+    (ctx.enclosing_callable, ctx.nesting_depth, ctx.local_types) = (prev_fn, prev_depth, prev_locals);
+}
+
+fn c_handle_type_spec(root: Node, node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut CWalkCtx) -> bool {
+    let Some(body) = node.child_by_field_name("body") else { return false };
+    let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
+    let mut fields = Vec::new();
+    c_collect_fields(body, src, &mut fields);
+    if !name.is_empty() {
+        parsed.types.push(StateTypeNode {
+            name: name.clone(), lang: parsed.lang, scope: SymbolScope::CTag, file: parsed.path.clone(),
+            start_line: node_line(node), end_line: node_end_line(node), pub_super_fields: 0, fields,
+        });
+    }
+    let prev_owner = ctx.owner_type.clone();
+    if node.kind() == "class_specifier" && !name.is_empty() {
+        ctx.owner_type = Some(name);
+    }
+    let mut cursor = body.walk();
+    for ch in body.named_children(&mut cursor) {
+        walk_c_node(root, ch, src, parsed, ctx);
+    }
+    ctx.owner_type = prev_owner;
+    true
+}
+
 fn walk_c_node(root: Node, node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut CWalkCtx) {
     let kind = node.kind();
-
     match kind {
         "preproc_include" => {
-            if let Some(pnode) = node.child_by_field_name("path") {
-                let raw = node_text(pnode, src).trim();
-                let (is_system, target) = if raw.starts_with('<') && raw.ends_with('>') {
-                    (true, raw[1..raw.len() - 1].to_string())
-                } else if raw.starts_with('"') && raw.ends_with('"') {
-                    (false, raw[1..raw.len() - 1].to_string())
-                } else {
-                    (false, raw.to_string())
-                };
-                parsed.imports.push(ImportEdge {
-                    source_file: parsed.path.clone(),
-                    target,
-                    line: node_line(node),
-                    is_system,
-                });
+            if let Some(p) = node.child_by_field_name("path") {
+                let raw = node_text(p, src).trim();
+                let is_system = raw.starts_with('<') && raw.ends_with('>');
+                let target = if is_system || (raw.starts_with('"') && raw.ends_with('"')) { &raw[1..raw.len() - 1] } else { raw };
+                parsed.imports.push(ImportEdge { source_file: parsed.path.clone(), target: target.to_string(), line: node_line(node), is_system });
             }
             return;
         }
-        "preproc_if" | "preproc_ifdef" | "preproc_elif" => {
-            let is_guard = c_is_header_include_guard(root, node, &parsed.path, src);
-            let header = c_extract_directive_header(node, src);
-            let is_cpp_wrap = c_extract_directive_cond(&header)
-                .is_some_and(|(_, cond)| c_is_cplusplus_only(cond, ctx.compiler_macros));
-            let is_cap = !is_guard
-                && (is_cpp_wrap || c_is_compiler_cap_guard(node, src, ctx.compiler_macros));
-            parsed.guards.push(ConditionalGuard {
-                raw_text: header,
-                line: node_line(node),
-                is_header_include_guard: is_guard,
-                is_compiler_capability_only: is_cap,
-            });
-            let prev_else = ctx.in_conditional_else;
-            if kind == "preproc_elif" {
-                ctx.in_conditional_else = true;
-            }
-            let alt_id = node.child_by_field_name("alternative").map(|a| a.id());
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if Some(ch.id()) == alt_id {
-                    continue;
-                }
-                walk_c_node(root, ch, src, parsed, ctx);
-            }
-            ctx.in_conditional_else = prev_else;
-            if let Some(alt) = node.child_by_field_name("alternative") {
-                let prev = ctx.in_conditional_else;
-                ctx.in_conditional_else = true;
-                walk_c_node(root, alt, src, parsed, ctx);
-                ctx.in_conditional_else = prev;
-            }
-            return;
-        }
+        "preproc_if" | "preproc_ifdef" | "preproc_elif" => return c_handle_preproc_branch(root, node, src, parsed, ctx),
         "preproc_else" => {
-            let prev = ctx.in_conditional_else;
-            ctx.in_conditional_else = true;
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                walk_c_node(root, ch, src, parsed, ctx);
-            }
+            let prev = std::mem::replace(&mut ctx.in_conditional_else, true);
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) { walk_c_node(root, ch, src, parsed, ctx); }
             ctx.in_conditional_else = prev;
             return;
         }
-        "preproc_call" => {
-            let raw = node_text(node, src);
-            if raw.contains("pragma") && raw.contains("diagnostic") && raw.contains("ignored") {
-                parsed.lint_gags.push((node_line(node), raw.trim().to_string()));
-            }
-            return;
-        }
-        "comment" => {
-            let raw = node_text(node, src);
-            if raw.contains("NOLINT") {
-                parsed
-                    .lint_gags
-                    .push((node_line(node), raw.trim().to_string()));
-            }
-            return;
-        }
-        "function_definition" => {
-            let Some(decl) = node.child_by_field_name("declarator") else {
-                return;
-            };
-            let Some(fn_decl) = c_find_function_declarator(decl) else {
-                return;
-            };
-            let (qual_owner, maybe_name) = fn_decl
-                .child_by_field_name("declarator")
-                .map(|d| c_extract_declarator_ident(d, src))
-                .unwrap_or((None, None));
-            let Some(name) = maybe_name else {
-                return;
-            };
-            let param_count = fn_decl
-                .child_by_field_name("parameters")
-                .map(|pl| c_count_params(pl, src))
-                .unwrap_or(0);
-            let (is_static, is_inline) = c_extract_func_qualifiers(node, decl, src);
-            let owner = qual_owner.or_else(|| ctx.owner_type.clone());
-            let is_test = name.starts_with("test_") || name.starts_with("TEST_");
-            let scope = if is_header_path(&parsed.path)
-                && is_static
-                && is_inline
-                && ctx.in_conditional_else
-            {
-                SymbolScope::HeaderStaticInlineFallback
-            } else if is_test {
-                SymbolScope::TestFunction
-            } else if owner.is_some() {
-                SymbolScope::ClassMethod
-            } else {
-                SymbolScope::FreeFunction
-            };
-
-            let idx = parsed.callables.len();
-            parsed.callables.push(CallableNode {
-                name,
-                lang: parsed.lang,
-                scope,
-                owner_type: owner,
-                file: parsed.path.clone(),
-                start_line: node_line(node),
-                end_line: node_end_line(node),
-                param_count,
-                max_nesting: 0,
-                has_allow_many_args: false,
-                is_thin_field_delegation: false,
-                in_conditional_else: ctx.in_conditional_else,
-                is_static,
-                is_inline,
-                is_test,
-                touched_fields: Vec::new(),
-                calls: Vec::new(),
-            });
-
-            if let Some(body) = node.child_by_field_name("body") {
-                let prev_fn = ctx.enclosing_callable;
-                let prev_depth = ctx.nesting_depth;
-                let prev_wait = ctx.saw_wait_api_in_fn;
-                let prev_pending_len = ctx.pending_short_timeouts.len();
-                ctx.enclosing_callable = Some(idx);
-                ctx.nesting_depth = 0;
-                ctx.saw_wait_api_in_fn = false;
-                walk_c_node(root, body, src, parsed, ctx);
-                if ctx.saw_wait_api_in_fn {
-                    let drained: Vec<_> = ctx.pending_short_timeouts.drain(prev_pending_len..).collect();
-                    for (line, snip) in drained {
-                        if !parsed
-                            .cg13_short_timeout_hits
-                            .iter()
-                            .any(|(l, _)| *l == line)
-                        {
-                            parsed.cg13_short_timeout_hits.push((line, snip));
-                        }
-                    }
-                } else {
-                    ctx.pending_short_timeouts.truncate(prev_pending_len);
-                }
-                ctx.saw_wait_api_in_fn = prev_wait;
-                ctx.enclosing_callable = prev_fn;
-                ctx.nesting_depth = prev_depth;
-            }
-            return;
-        }
-        "struct_specifier" | "enum_specifier" | "union_specifier" | "class_specifier" => {
-            if let Some(body) = node.child_by_field_name("body") {
-                let name = node
-                    .child_by_field_name("name")
-                    .map(|n| node_text(n, src).to_string())
-                    .unwrap_or_default();
-                let mut fields = Vec::new();
-                c_collect_fields(body, src, &mut fields);
-                if !name.is_empty() {
-                    parsed.types.push(StateTypeNode {
-                        name: name.clone(),
-                        lang: parsed.lang,
-                        scope: SymbolScope::CTag,
-                        file: parsed.path.clone(),
-                        start_line: node_line(node),
-                        end_line: node_end_line(node),
-                        pub_super_fields: 0,
-                        fields,
-                    });
-                }
-                let prev_owner = ctx.owner_type.clone();
-                if kind == "class_specifier" && !name.is_empty() {
-                    ctx.owner_type = Some(name);
-                }
-                let mut cursor = body.walk();
-                for ch in body.named_children(&mut cursor) {
-                    walk_c_node(root, ch, src, parsed, ctx);
-                }
-                ctx.owner_type = prev_owner;
-                return;
-            }
-        }
+        "function_definition" => return c_handle_function_def(root, node, src, parsed, ctx),
+        "struct_specifier" | "enum_specifier" | "union_specifier" | "class_specifier"
+            if c_handle_type_spec(root, node, src, parsed, ctx) => return,
         "type_definition" => {
             let mut fields = Vec::new();
-            if let Some(ty) = node.child_by_field_name("type") {
-                if matches!(
-                    ty.kind(),
-                    "struct_specifier" | "enum_specifier" | "union_specifier"
-                ) {
-                    if let Some(body) = ty.child_by_field_name("body") {
-                        c_collect_fields(body, src, &mut fields);
-                    }
-                    walk_c_node(root, ty, src, parsed, ctx);
-                }
+            if let Some(ty) = node.child_by_field_name("type").filter(|t| matches!(t.kind(), "struct_specifier" | "enum_specifier" | "union_specifier")) {
+                if let Some(body) = ty.child_by_field_name("body") { c_collect_fields(body, src, &mut fields); }
+                walk_c_node(root, ty, src, parsed, ctx);
             }
-            let mut cursor = node.walk();
-            for decl in node.children_by_field_name("declarator", &mut cursor) {
+            let mut c = node.walk();
+            for decl in node.children_by_field_name("declarator", &mut c) {
                 if let (_, Some(alias)) = c_extract_declarator_ident(decl, src) {
-                    parsed.types.push(StateTypeNode {
-                        name: alias,
-                        lang: parsed.lang,
-                        scope: SymbolScope::TypeDef,
-                        file: parsed.path.clone(),
-                        start_line: node_line(node),
-                        end_line: node_end_line(node),
-                        pub_super_fields: 0,
-                        fields: fields.clone(),
-                    });
+                    parsed.types.push(StateTypeNode { name: alias, lang: parsed.lang, scope: SymbolScope::TypeDef, file: parsed.path.clone(), start_line: node_line(node), end_line: node_end_line(node), pub_super_fields: 0, fields: fields.clone() });
                 }
             }
             return;
         }
-        "declaration" | "field_declaration" => {
-            // CG-07: atomic_bool / _Atomic bool dirty/busy fields (never parameters!).
-            let ty_text = node
-                .child_by_field_name("type")
-                .map(|t| node_text(t, src))
-                .unwrap_or("");
-            let is_atomic_bool = ty_text.contains("atomic_bool")
-                || (ty_text.contains("_Atomic") && ty_text.contains("bool"));
-            let has_atomic_qual = {
-                let raw_prefix = node
-                    .child_by_field_name("declarator")
-                    .map(|d| &src[node.start_byte()..d.start_byte().min(node.end_byte())])
-                    .unwrap_or("");
-                is_atomic_bool
-                    || (raw_prefix.contains("_Atomic") && raw_prefix.contains("bool"))
-                    || raw_prefix.contains("atomic_bool")
-            };
-            if has_atomic_qual {
-                let mut cursor = node.walk();
-                for decl in node.children_by_field_name("declarator", &mut cursor) {
-                    if let (_, Some(name)) = c_extract_declarator_ident(decl, src) {
-                        if is_dirty_busy_ident(&name) {
-                            let line = node_line(node);
-                            parsed
-                                .cg07_dirty_hits
-                                .push((line, line_snippet(src, line)));
-                        }
-                    }
-                }
-            }
-        }
-        "cast_expression" => {
-            let ty_text = node
-                .child_by_field_name("type")
-                .map(|t| node_text(t, src).split_whitespace().collect::<String>())
-                .unwrap_or_default();
-            if ty_text == "void" {
-                if let Some(val) = node.child_by_field_name("value") {
-                    if unwrap_c_parens(val).kind() == "call_expression" {
-                        let line = node_line(node);
-                        parsed
-                            .error_swallows
-                            .push((line, node_text(node, src).trim().to_string()));
-                    }
-                }
-            }
-        }
-        "assignment_expression" => {
-            if let (Some(lhs), Some(rhs)) = (
-                node.child_by_field_name("left"),
-                node.child_by_field_name("right"),
-            ) {
-                let lhs_u = unwrap_c_parens(lhs);
-                if lhs_u.kind() == "field_expression" {
-                    let field_name = lhs_u
-                        .child_by_field_name("field")
-                        .map(|f| node_text(f, src))
-                        .unwrap_or("");
-                    let rhs_text = node_text(rhs, src).trim();
-                    if is_dirty_busy_field_name(field_name) && matches!(rhs_text, "false" | "0") {
-                        let line = node_line(node);
-                        parsed
-                            .cg07_dirty_hits
-                            .push((line, node_text(node, src).trim().to_string()));
-                    }
-                }
-            }
-        }
-        "call_expression" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                let callee = c_callee_leaf_name(func, src);
-                let line = node_line(node);
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].calls, callee.clone());
-                }
-                let snip = node_text(node, src).trim().to_string();
-
-                if callee == "clear_dirty" || callee.ends_with("_clear_dirty") {
-                    parsed.cg07_dirty_hits.push((line, snip.clone()));
-                }
-                if callee == "time" {
-                    if let Some(args) = node.child_by_field_name("arguments") {
-                        let a0 = args
-                            .named_child(0)
-                            .map(|a| node_text(a, src).trim())
-                            .unwrap_or("");
-                        if matches!(a0, "NULL" | "0" | "nullptr") {
-                            parsed.cg11_wall_clock_hits.push((line, snip.clone()));
-                        }
-                    }
-                } else if callee == "timespec_get" {
-                    parsed.cg11_wall_clock_hits.push((line, snip.clone()));
-                }
-                if C_WAIT_APIS.contains(&callee.as_str()) {
-                    ctx.saw_wait_api_in_fn = true;
-                    if let Some(args) = node.child_by_field_name("arguments") {
-                        if c_node_contains_short_timeout(args, src).is_some() {
-                            parsed.cg13_short_timeout_hits.push((line, snip.clone()));
-                        }
-                    }
-                }
-                if parse_short_timeout_arg(node, src).is_some() {
-                    ctx.pending_short_timeouts.push((line, snip.clone()));
-                }
-                if callee == "vTaskDelete" {
-                    if let Some(args) = node.child_by_field_name("arguments") {
-                        let a0 = args
-                            .named_child(0)
-                            .map(|a| node_text(a, src).trim())
-                            .unwrap_or("");
-                        if !a0.is_empty() && !matches!(a0, "NULL" | "0" | "nullptr") {
-                            parsed.cg06_abort_hits.push((line, snip.clone()));
-                        }
-                    }
-                } else if matches!(callee.as_str(), "pthread_cancel" | "TerminateThread") {
-                    parsed.cg06_abort_hits.push((line, snip.clone()));
-                }
-                if matches!(callee.as_str(), "malloc" | "calloc" | "realloc" | "strdup") {
-                    parsed.cg10_alloc_hits.push((line, snip.clone()));
-                }
-                if matches!(
-                    callee.as_str(),
-                    "pthread_create" | "xTaskCreate" | "xTaskCreatePinnedToCore"
-                ) {
-                    parsed.cg10_spawn_hits.push((line, snip.clone()));
-                }
-                if matches!(
-                    callee.as_str(),
-                    "TEST" | "UTEST" | "TEST_F" | "TEST_P" | "TEST_CASE"
-                ) {
-                    parsed.test_fn_count += 1;
-                }
-                if callee == "assert"
-                    || callee.starts_with("TEST_ASSERT")
-                    || callee.starts_with("EXPECT_")
-                    || callee.starts_with("ASSERT_")
-                {
-                    parsed.assertion_count += 1;
-                    if callee.starts_with("TEST_ASSERT_EQUAL")
-                        || matches!(
-                            callee.as_str(),
-                            "EXPECT_EQ" | "ASSERT_EQ" | "EXPECT_NE" | "ASSERT_NE"
-                        )
-                    {
-                        parsed.eq_assertion_count += 1;
-                    }
-                }
-            }
-        }
-        "field_expression" if !is_call_callee(node) => {
-            if let Some(fnode) = node.child_by_field_name("field") {
-                let field = node_text(fnode, src).to_string();
-                let receiver = node
-                    .child_by_field_name("argument")
-                    .map(|a| node_text(a, src).trim().to_string());
-                let is_write = is_c_assignment_lhs(node);
-                let enclosing_name = ctx
-                    .enclosing_callable
-                    .map(|i| parsed.callables[i].name.clone());
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].touched_fields, field.clone());
-                }
-                parsed.field_accesses.push(FieldAccess {
-                    field,
-                    receiver,
-                    is_write,
-                    line: node_line(node),
-                    enclosing_callable: enclosing_name,
-                });
-            }
+        "declaration" if ctx.enclosing_callable.is_some() => c_record_decl_types(node, src, &mut ctx.local_types),
+        "call_expression" => c_handle_call(node, src, parsed, ctx),
+        "field_expression" => {
+            let is_write = node.parent().is_some_and(|p| p.kind() == "update_expression" || (p.kind() == "assignment_expression" && p.child_by_field_name("left").is_some_and(|l| l.id() == node.id())));
+            record_field_access(parsed, node, ("field", "argument", "field_identifier"), is_write, ctx.enclosing_callable, &ctx.local_types, src);
         }
         _ => {}
     }
+    if matches!(kind, "for_statement" | "for_range_loop" | "while_statement" | "do_statement") {
+        parsed.loop_ranges.push((node_line(node), node_end_line(node)));
+    }
+    let is_ctl = matches!(kind, "if_statement" | "for_statement" | "for_range_loop" | "while_statement" | "do_statement" | "switch_statement" | "try_statement");
+    let bump = is_ctl && !is_else_if(node, "if_statement") && ctx.enclosing_callable.is_some();
+    if bump { bump_nesting(parsed, ctx.enclosing_callable, &mut ctx.nesting_depth); }
+    let mut cursor = node.walk();
+    for ch in node.named_children(&mut cursor) { walk_c_node(root, ch, src, parsed, ctx); }
+    if bump { ctx.nesting_depth -= 1; }
+}
 
-    let is_control = matches!(
-        kind,
-        "if_statement"
-            | "for_statement"
-            | "for_range_loop"
-            | "while_statement"
-            | "do_statement"
-            | "switch_statement"
-            | "try_statement"
-    );
-    let is_else_if = kind == "if_statement"
-        && node
-            .parent()
-            .map(|p| {
-                p.kind() == "else_clause"
-                    || (p.kind() == "if_statement"
-                        && p.child_by_field_name("alternative")
-                            .map(|a| a.id() == node.id())
-                            .unwrap_or(false))
-            })
-            .unwrap_or(false);
-    let bump = is_control && !is_else_if && ctx.enclosing_callable.is_some();
-    if bump {
-        ctx.nesting_depth += 1;
-        if let Some(idx) = ctx.enclosing_callable {
-            if ctx.nesting_depth > parsed.callables[idx].max_nesting {
-                parsed.callables[idx].max_nesting = ctx.nesting_depth;
-            }
+fn c_handle_call(node: Node, src: &str, parsed: &mut ParsedFile, ctx: &CWalkCtx) {
+    let Some(func) = node.child_by_field_name("function") else { return };
+    let callee = match func.kind() {
+        "identifier" => node_text(func, src),
+        "field_expression" => func.child_by_field_name("field").map(|f| node_text(f, src)).unwrap_or(""),
+        "qualified_identifier" => func.child_by_field_name("name").map(|n| node_text(n, src)).unwrap_or(""),
+        _ => node_text(func, src).trim(),
+    };
+    if let Some(idx) = ctx.enclosing_callable { dedup_push(&mut parsed.callables[idx].calls, callee.to_string()); }
+    if matches!(callee, "TEST" | "UTEST" | "TEST_F" | "TEST_P" | "TEST_CASE") {
+        parsed.test_fn_count += 1;
+    }
+    if callee == "assert" || callee.starts_with("TEST_ASSERT") || callee.starts_with("EXPECT_") || callee.starts_with("ASSERT_") {
+        parsed.assertion_count += 1;
+        if callee.starts_with("TEST_ASSERT_EQUAL") || matches!(callee, "EXPECT_EQ" | "ASSERT_EQ" | "EXPECT_NE" | "ASSERT_NE") {
+            parsed.eq_assertion_count += 1;
         }
     }
-
-    let mut cursor = node.walk();
-    for ch in node.named_children(&mut cursor) {
-        walk_c_node(root, ch, src, parsed, ctx);
-    }
-
-    if bump {
-        ctx.nesting_depth -= 1;
-    }
 }
+
+// --- Rust structural walker ---
 
 struct RustWalkCtx {
     in_test_mod: bool,
     in_test_fn: bool,
     in_foreign_mod: bool,
-    impl_owner: Option<(String, bool)>, // (type_name, is_trait_impl)
+    impl_owner: Option<(String, bool)>,
     enclosing_callable: Option<usize>,
     nesting_depth: usize,
+    local_types: BTreeMap<String, String>,
 }
 
-fn rust_base_type_name(raw: &str) -> String {
+fn base_type_name(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('&').trim();
     let after_mut = trimmed.strip_prefix("mut ").unwrap_or(trimmed).trim();
-    let base = after_mut
-        .split('<')
-        .next()
-        .unwrap_or(after_mut)
-        .rsplit("::")
-        .next()
-        .unwrap_or(after_mut)
-        .trim();
-    base.to_string()
+    after_mut.split('<').next().unwrap_or(after_mut).rsplit("::").next().unwrap_or(after_mut).trim().to_string()
 }
 
-fn rust_attr_is_test(attr_text: &str) -> bool {
-    let inner = attr_text
-        .trim()
-        .trim_start_matches("#[")
-        .trim_start_matches("#![")
-        .trim_end_matches(']')
-        .trim();
-    matches!(
-        inner,
-        "test" | "tokio::test" | "async_std::test" | "rstest"
-    ) || inner.starts_with("tokio::test(")
-        || inner.starts_with("rstest(")
+fn rust_attr_is_test(attr: &str) -> bool {
+    let inner = attr.trim().trim_start_matches("#[").trim_start_matches("#![").trim_end_matches(']').trim();
+    matches!(inner, "test" | "tokio::test" | "async_std::test" | "rstest") || inner.starts_with("tokio::test(") || inner.starts_with("rstest(")
 }
 
-fn rust_attr_is_cfg_test(attr_text: &str) -> bool {
-    let compact: String = attr_text.chars().filter(|c| !c.is_whitespace()).collect();
+fn rust_attr_is_cfg_test(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("cfg(test)") || compact.contains("cfg(all(test")
 }
 
-fn rust_attr_is_lint_gag(attr_text: &str) -> bool {
-    let t = attr_text.trim();
-    let inner = t
-        .strip_prefix("#![")
-        .or_else(|| t.strip_prefix("#["))
-        .unwrap_or("");
-    let inner = inner.trim_start();
-    inner.starts_with("allow(") || inner.starts_with("expect(")
+fn rust_attr_allows_many_args(attr: &str) -> bool {
+    let inner = attr.trim().strip_prefix("#![").or_else(|| attr.trim().strip_prefix("#[")).unwrap_or("").trim_start();
+    (inner.starts_with("allow(") || inner.starts_with("expect(")) && attr.contains("too_many_arguments")
 }
 
-fn rust_attr_allows_many_args(attr_text: &str) -> bool {
-    rust_attr_is_lint_gag(attr_text) && attr_text.contains("too_many_arguments")
+fn rust_fn_is_pub(node: Node, src: &str) -> bool {
+    let mut c = node.walk();
+    let ok = node.named_children(&mut c).any(|ch| ch.kind() == "visibility_modifier" && node_text(ch, src).trim_start().starts_with("pub"));
+    ok
+}
+
+fn rust_call_arg_count(node: Node) -> usize {
+    let Some(args) = node.child_by_field_name("arguments") else { return 0 };
+    let mut c = args.walk();
+    let n = args.named_children(&mut c).filter(|x| !is_comment_kind(x.kind())).count();
+    n
 }
 
 fn rust_is_field_chain_on_self(mut node: Node, src: &str) -> (bool, usize) {
@@ -1735,11 +1212,8 @@ fn rust_is_field_chain_on_self(mut node: Node, src: &str) -> (bool, usize) {
         match node.kind() {
             "field_expression" => {
                 segs += 1;
-                if let Some(val) = node.child_by_field_name("value") {
-                    node = val;
-                } else {
-                    return (false, segs);
-                }
+                let Some(v) = node.child_by_field_name("value") else { return (false, segs) };
+                node = v;
             }
             "self" => return (true, segs),
             "identifier" => return (node_text(node, src) == "self", segs),
@@ -1748,1250 +1222,533 @@ fn rust_is_field_chain_on_self(mut node: Node, src: &str) -> (bool, usize) {
     }
 }
 
-fn rust_collect_param_names(params_node: Node, src: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut cursor = params_node.walk();
-    for ch in params_node.named_children(&mut cursor) {
-        if ch.kind() == "parameter" {
-            if let Some(pat) = ch.child_by_field_name("pattern") {
-                collect_rust_pattern_idents(pat, src, &mut names);
-            }
-        }
-    }
-    names
-}
-
 fn collect_rust_pattern_idents(node: Node, src: &str, out: &mut BTreeSet<String>) {
-    match node.kind() {
-        "identifier" => {
-            out.insert(node_text(node, src).to_string());
-        }
-        "mut_pattern" | "ref_pattern" | "reference_pattern" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                collect_rust_pattern_idents(ch, src, out);
-            }
-        }
-        _ => {}
+    if node.kind() == "identifier" {
+        out.insert(node_text(node, src).to_string());
+    } else if matches!(node.kind(), "mut_pattern" | "ref_pattern" | "reference_pattern") {
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) { collect_rust_pattern_idents(ch, src, out); }
     }
 }
 
-fn rust_is_thin_field_delegation(body: Node, param_names: &BTreeSet<String>, src: &str) -> bool {
-    let mut cursor = body.walk();
-    let stmts: Vec<Node> = body
-        .named_children(&mut cursor)
-        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
-        .collect();
-    if stmts.len() != 1 {
-        return false;
-    }
-    let expr = if stmts[0].kind() == "expression_statement" {
-        match stmts[0].named_child(0) {
-            Some(inner) => inner,
-            None => return false,
-        }
-    } else {
-        stmts[0]
-    };
-    if expr.kind() != "call_expression" {
-        return false;
-    }
-    let Some(func) = expr.child_by_field_name("function") else {
-        return false;
-    };
-    if func.kind() != "field_expression" {
-        return false;
-    }
-    let (on_self, segs) = rust_is_field_chain_on_self(func, src);
-    // Require self.<field>.<method>(...) -> at least 2 field segments!
-    if !on_self || segs < 2 {
-        return false;
-    }
-    let Some(args) = expr.child_by_field_name("arguments") else {
-        return false;
-    };
-    let mut acursor = args.walk();
-    for arg in args.named_children(&mut acursor) {
-        if matches!(arg.kind(), "line_comment" | "block_comment") {
+fn rust_record_param_types(params: Node, owner: Option<&str>, src: &str, locals: &mut BTreeMap<String, String>) -> (usize, BTreeSet<String>) {
+    let (mut count, mut names, mut c) = (0usize, BTreeSet::new(), params.walk());
+    for ch in params.named_children(&mut c) {
+        if ch.kind() == "self_parameter" {
+            if let Some(ow) = owner { locals.insert("self".to_string(), ow.to_string()); }
             continue;
         }
-        match arg.kind() {
-            "identifier" => {
-                if !param_names.contains(node_text(arg, src)) {
-                    return false;
-                }
-            }
-            "reference_expression" => {
-                let Some(inner) = arg.child_by_field_name("value") else {
-                    return false;
-                };
-                if inner.kind() != "identifier" || !param_names.contains(node_text(inner, src)) {
-                    return false;
-                }
-            }
-            "field_expression" => {
-                let (ok, _) = rust_is_field_chain_on_self(arg, src);
-                if !ok {
-                    return false;
-                }
-            }
-            _ => return false,
+        if ch.kind() != "parameter" { continue; }
+        count += 1;
+        let Some(pat) = ch.child_by_field_name("pattern") else { continue };
+        let mut idents = BTreeSet::new();
+        collect_rust_pattern_idents(pat, src, &mut idents);
+        let ty = ch.child_by_field_name("type").map(|t| base_type_name(node_text(t, src))).unwrap_or_default();
+        for id in idents {
+            if !ty.is_empty() { locals.insert(id.clone(), ty.clone()); }
+            names.insert(id);
         }
     }
-    true
+    (count, names)
 }
 
-fn rust_count_params(params_node: Node) -> usize {
-    let mut cursor = params_node.walk();
-    params_node
-        .named_children(&mut cursor)
-        .filter(|ch| ch.kind() == "parameter")
-        .count()
-}
-
-fn rust_is_assignment_lhs(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    matches!(
-        parent.kind(),
-        "assignment_expression" | "compound_assignment_expr"
-    ) && parent
-        .child_by_field_name("left")
-        .map(|l| l.id() == node.id())
-        .unwrap_or(false)
-}
-
-fn parse_rust(root: Node, src: &str, parsed: &mut ParsedFile) {
-    let mut ctx = RustWalkCtx {
-        in_test_mod: false,
-        in_test_fn: false,
-        in_foreign_mod: false,
-        impl_owner: None,
-        enclosing_callable: None,
-        nesting_depth: 0,
-    };
-    walk_rust_children(root, src, parsed, &mut ctx);
-}
-
-fn walk_rust_children(parent: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut RustWalkCtx) {
-    let mut pending_attrs: Vec<String> = Vec::new();
-    let mut cursor = parent.walk();
-    for ch in parent.named_children(&mut cursor) {
-        match ch.kind() {
-            "attribute_item" => {
-                let raw = node_text(ch, src).trim().to_string();
-                let line = node_line(ch);
-                if raw.contains("cfg(") {
-                    let benign_test = is_cfg_test_only(&raw);
-                    parsed.guards.push(ConditionalGuard {
-                        raw_text: raw.clone(),
-                        line,
-                        is_header_include_guard: false,
-                        is_compiler_capability_only: benign_test,
-                    });
-                }
-                if rust_attr_is_lint_gag(&raw) {
-                    parsed.lint_gags.push((line, raw.clone()));
-                }
-                pending_attrs.push(raw);
-            }
-            "inner_attribute_item" => {
-                let raw = node_text(ch, src).trim().to_string();
-                let line = node_line(ch);
-                if raw.contains("cfg(") {
-                    let benign_test = is_cfg_test_only(&raw);
-                    parsed.guards.push(ConditionalGuard {
-                        raw_text: raw.clone(),
-                        line,
-                        is_header_include_guard: false,
-                        is_compiler_capability_only: benign_test,
-                    });
-                }
-                if rust_attr_is_lint_gag(&raw) {
-                    parsed.lint_gags.push((line, raw));
-                }
-            }
-            "line_comment" | "block_comment" => {
-                // Keep pending_attrs across doc/line comments between attr and item.
-            }
-            _ => {
-                let attrs = std::mem::take(&mut pending_attrs);
-                walk_rust_node(ch, &attrs, src, parsed, ctx);
-            }
-        }
+fn rust_infer_expr_type(mut expr: Node, src: &str) -> Option<String> {
+    while matches!(expr.kind(), "reference_expression" | "parenthesized_expression" | "await_expression" | "try_expression") {
+        expr = expr.named_child(0)?;
     }
+    if expr.kind() == "struct_expression" {
+        return expr.child_by_field_name("name").map(|n| base_type_name(node_text(n, src))).filter(|s| !s.is_empty());
+    }
+    let func = (expr.kind() == "call_expression").then(|| expr.child_by_field_name("function")).flatten()?;
+    let ty = (func.kind() == "scoped_identifier").then(|| func.child_by_field_name("path")).flatten().map(|p| base_type_name(node_text(p, src)))?;
+    ty.chars().next().filter(|c| c.is_ascii_uppercase()).map(|_| ty)
 }
 
-fn walk_rust_node(
-    node: Node,
-    pending_attrs: &[String],
-    src: &str,
-    parsed: &mut ParsedFile,
-    ctx: &mut RustWalkCtx,
-) {
-    let kind = node.kind();
-    let in_test = ctx.in_test_mod || ctx.in_test_fn;
-
-    match kind {
-        "mod_item" => {
-            let is_cfg_test = pending_attrs.iter().any(|a| rust_attr_is_cfg_test(a));
-            if let Some(body) = node.child_by_field_name("body") {
-                let prev = ctx.in_test_mod;
-                if is_cfg_test {
-                    ctx.in_test_mod = true;
-                }
-                walk_rust_children(body, src, parsed, ctx);
-                ctx.in_test_mod = prev;
-            } else if let Some(name_node) = node.child_by_field_name("name") {
-                parsed.imports.push(ImportEdge {
-                    source_file: parsed.path.clone(),
-                    target: node_text(name_node, src).to_string(),
-                    line: node_line(node),
-                    is_system: false,
-                });
-            }
-            return;
-        }
-        "foreign_mod_item" => {
-            let prev = ctx.in_foreign_mod;
-            ctx.in_foreign_mod = true;
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_rust_children(body, src, parsed, ctx);
-            }
-            ctx.in_foreign_mod = prev;
-            return;
-        }
-        "impl_item" => {
-            let ty_name = node
-                .child_by_field_name("type")
-                .map(|t| rust_base_type_name(node_text(t, src)))
-                .unwrap_or_default();
-            let is_trait_impl = node.child_by_field_name("trait").is_some();
-            let prev = ctx.impl_owner.clone();
-            ctx.impl_owner = Some((ty_name, is_trait_impl));
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_rust_children(body, src, parsed, ctx);
-            }
-            ctx.impl_owner = prev;
-            return;
-        }
-        "trait_item" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            if !name.is_empty() {
-                parsed.types.push(StateTypeNode {
-                    name: name.clone(),
-                    lang: Lang::Rust,
-                    scope: SymbolScope::TypeDef,
-                    file: parsed.path.clone(),
-                    start_line: node_line(node),
-                    end_line: node_end_line(node),
-                    pub_super_fields: 0,
-                    fields: Vec::new(),
-                });
-            }
-            let prev = ctx.impl_owner.clone();
-            ctx.impl_owner = Some((name, true));
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_rust_children(body, src, parsed, ctx);
-            }
-            ctx.impl_owner = prev;
-            return;
-        }
-        "struct_item" | "enum_item" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            let mut fields = Vec::new();
-            let mut pub_super_fields = 0usize;
-            if let Some(body) = node.child_by_field_name("body") {
-                let mut bcursor = body.walk();
-                for ch in body.named_children(&mut bcursor) {
-                    match ch.kind() {
-                        "field_declaration" => {
-                            if let Some(fname) = ch.child_by_field_name("name") {
-                                let field_str = node_text(fname, src).to_string();
-                                if let Some(ty) = ch.child_by_field_name("type") {
-                                    if node_text(ty, src).contains("AtomicBool")
-                                        && is_dirty_busy_ident(&field_str)
-                                    {
-                                        let line = node_line(ch);
-                                        parsed
-                                            .cg07_dirty_hits
-                                            .push((line, line_snippet(src, line)));
-                                    }
-                                }
-                                dedup_push(&mut fields, field_str);
-                            }
-                            let mut fcursor = ch.walk();
-                            for sub in ch.named_children(&mut fcursor) {
-                                if sub.kind() == "visibility_modifier" {
-                                    let vis: String = node_text(sub, src)
-                                        .chars()
-                                        .filter(|c| !c.is_whitespace())
-                                        .collect();
-                                    if vis == "pub(super)" || vis.starts_with("pub(in") {
-                                        pub_super_fields += 1;
-                                    }
-                                }
-                            }
-                        }
-                        "enum_variant" => {
-                            if let Some(vname) = ch.child_by_field_name("name") {
-                                dedup_push(&mut fields, node_text(vname, src).to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !name.is_empty() {
-                parsed.types.push(StateTypeNode {
-                    name,
-                    lang: Lang::Rust,
-                    scope: SymbolScope::TypeDef,
-                    file: parsed.path.clone(),
-                    start_line: node_line(node),
-                    end_line: node_end_line(node),
-                    pub_super_fields,
-                    fields,
-                });
-            }
-            return;
-        }
-        "use_declaration" => {
-            if let Some(arg) = node.child_by_field_name("argument") {
-                let mut edges = Vec::new();
-                collect_rust_use_edges(arg, "", src, &mut edges);
-                for (target, line) in edges {
-                    parsed.imports.push(ImportEdge {
-                        source_file: parsed.path.clone(),
-                        target,
-                        line,
-                        is_system: false,
-                    });
-                }
-            }
-            return;
-        }
-        "function_item" | "function_signature_item" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            if name.is_empty() {
-                return;
-            }
-            let has_test_attr = pending_attrs.iter().any(|a| rust_attr_is_test(a));
-            let is_test = has_test_attr || ctx.in_test_mod;
-            if has_test_attr {
-                parsed.test_fn_count += 1;
-            }
-            let has_allow_many_args = pending_attrs.iter().any(|a| rust_attr_allows_many_args(a));
-            let (owner_type, is_trait_impl) = match &ctx.impl_owner {
-                Some((o, tr)) => (Some(o.clone()), *tr),
-                None => (None, false),
-            };
-            let scope = if ctx.in_foreign_mod {
-                SymbolScope::ForeignExtern
-            } else if is_test {
-                SymbolScope::TestFunction
-            } else if owner_type.is_some() && is_trait_impl {
-                SymbolScope::TraitMethod
-            } else if owner_type.is_some() {
-                SymbolScope::InherentMethod
-            } else {
-                SymbolScope::FreeFunction
-            };
-            let params_node = node.child_by_field_name("parameters");
-            let param_count = params_node.map(rust_count_params).unwrap_or(0);
-            let param_names = params_node
-                .map(|p| rust_collect_param_names(p, src))
-                .unwrap_or_default();
-            let body_node = node.child_by_field_name("body");
-            let is_thin = body_node
-                .map(|b| rust_is_thin_field_delegation(b, &param_names, src))
-                .unwrap_or(false);
-
-            let idx = parsed.callables.len();
-            parsed.callables.push(CallableNode {
-                name,
-                lang: Lang::Rust,
-                scope,
-                owner_type,
-                file: parsed.path.clone(),
-                start_line: node_line(node),
-                end_line: node_end_line(node),
-                param_count,
-                max_nesting: 0,
-                has_allow_many_args,
-                is_thin_field_delegation: is_thin,
-                in_conditional_else: false,
-                is_static: false,
-                is_inline: pending_attrs.iter().any(|a| a.contains("inline")),
-                is_test,
-                touched_fields: Vec::new(),
-                calls: Vec::new(),
-            });
-
-            if let Some(body) = body_node {
-                let prev_fn = ctx.enclosing_callable;
-                let prev_depth = ctx.nesting_depth;
-                let prev_test_fn = ctx.in_test_fn;
-                ctx.enclosing_callable = Some(idx);
-                ctx.nesting_depth = 0;
-                ctx.in_test_fn = is_test;
-                walk_rust_children(body, src, parsed, ctx);
-                ctx.enclosing_callable = prev_fn;
-                ctx.nesting_depth = prev_depth;
-                ctx.in_test_fn = prev_test_fn;
-            }
-            return;
-        }
-        "let_declaration" => {
-            if !in_test {
-                if let (Some(pat), Some(val)) = (
-                    node.child_by_field_name("pattern"),
-                    node.child_by_field_name("value"),
-                ) {
-                    if (matches!(pat.kind(), "wildcard_pattern" | "_")
-                        || node_text(pat, src).trim() == "_")
-                        && rust_expr_is_call(val)
-                    {
-                        let line = node_line(node);
-                        parsed
-                            .error_swallows
-                            .push((line, node_text(node, src).trim().to_string()));
-                    }
-                }
-            }
-        }
-        "assignment_expression" => {
-            if !in_test {
-                if let (Some(lhs), Some(rhs)) = (
-                    node.child_by_field_name("left"),
-                    node.child_by_field_name("right"),
-                ) {
-                    if lhs.kind() == "field_expression" {
-                        let fname = lhs
-                            .child_by_field_name("field")
-                            .map(|f| node_text(f, src))
-                            .unwrap_or("");
-                        if is_dirty_busy_field_name(fname) && node_text(rhs, src).trim() == "false"
-                        {
-                            let line = node_line(node);
-                            parsed
-                                .cg07_dirty_hits
-                                .push((line, node_text(node, src).trim().to_string()));
-                        }
-                    }
-                }
-            }
-        }
-        "call_expression" => {
-            if let Some(func) = node.child_by_field_name("function") {
-                let func_text = node_text(func, src).trim();
-                let line = node_line(node);
-                let snip = node_text(node, src).trim().to_string();
-                let arg_count = node
-                    .child_by_field_name("arguments")
-                    .map(|a| {
-                        let mut c = a.walk();
-                        a.named_children(&mut c)
-                            .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let leaf = match func.kind() {
-                    "field_expression" => func
-                        .child_by_field_name("field")
-                        .map(|f| node_text(f, src))
-                        .unwrap_or(""),
-                    "scoped_identifier" => func
-                        .child_by_field_name("name")
-                        .map(|n| node_text(n, src))
-                        .unwrap_or(""),
-                    _ => func_text,
-                };
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].calls, leaf.to_string());
-                }
-                if !in_test {
-                    if func.kind() == "field_expression"
-                        && arg_count == 0
-                        && matches!(leaf, "ok" | "unwrap_or_default")
-                        && rust_call_is_discarded(node, src)
-                    {
-                        parsed.error_swallows.push((line, snip.clone()));
-                    }
-                    if func.kind() == "field_expression" && matches!(leaf, "unwrap" | "expect") {
-                        parsed.cg09_panic_hits.push((line, snip.clone()));
-                    }
-                    let is_direct_thread_spawn =
-                        func_text == "thread::spawn" || func_text.ends_with("::thread::spawn");
-                    let is_builder_spawn = func.kind() == "field_expression"
-                        && matches!(leaf, "spawn" | "spawn_scoped")
-                        && func
-                            .child_by_field_name("value")
-                            .is_some_and(|v| node_text(v, src).contains("thread::Builder"));
-                    if is_direct_thread_spawn || is_builder_spawn {
-                        parsed.cg10_spawn_hits.push((line, snip.clone()));
-                    }
-                    if matches!(
-                        func_text,
-                        "Vec::new" | "String::new" | "Box::new"
-                    ) || func_text.ends_with("::Vec::new")
-                        || func_text.ends_with("::String::new")
-                        || func_text.ends_with("::Box::new")
-                    {
-                        parsed.cg10_alloc_hits.push((line, snip.clone()));
-                    }
-                    if func_text.ends_with("SystemTime::now") {
-                        parsed.cg11_wall_clock_hits.push((line, snip.clone()));
-                    }
-                    if func_text.ends_with("Duration::from_millis") && arg_count == 1 {
-                        if let Some(args) = node.child_by_field_name("arguments") {
-                            if let Some(a0) = args.named_child(0) {
-                                if let Ok(v) = eval_int_expr(node_text(a0, src), false) {
-                                    if (1..=250).contains(&v) {
-                                        parsed.cg13_short_timeout_hits.push((line, snip.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if func_text.ends_with("thread::sleep")
-                        || func_text.ends_with("tokio::time::sleep")
-                    {
-                        parsed.cg18_sleep_hits.push((line, snip.clone()));
-                    }
-                    if leaf == "clear_dirty" || leaf.ends_with("_clear_dirty") {
-                        parsed.cg07_dirty_hits.push((line, snip.clone()));
-                    }
-                } else if leaf == "is_err" {
-                    parsed.cg18_bare_err_asserts.push((line, snip.clone()));
-                }
-            }
-        }
-        "macro_invocation" => {
-            if let Some(mnode) = node.child_by_field_name("macro") {
-                let mname = node_text(mnode, src).trim();
-                let leaf = mname.rsplit("::").next().unwrap_or(mname);
-                let line = node_line(node);
-                let snip = node_text(node, src).trim().to_string();
-                match leaf {
-                    "panic" | "todo" | "unimplemented" => {
-                        if !in_test {
-                            parsed.cg09_panic_hits.push((line, snip));
-                        }
-                    }
-                    "vec" => {
-                        if !in_test {
-                            parsed.cg10_alloc_hits.push((line, snip));
-                        }
-                    }
-                    "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
-                    | "debug_assert_ne" => {
-                        parsed.assertion_count += 1;
-                        if matches!(
-                            leaf,
-                            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne"
-                        ) {
-                            parsed.eq_assertion_count += 1;
-                        }
-                        if in_test && leaf == "assert" && snip.contains(".is_err()") {
-                            parsed.cg18_bare_err_asserts.push((line, snip));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "field_expression" if !is_call_callee(node) => {
-            if let Some(fnode) = node.child_by_field_name("field") {
-                let field = node_text(fnode, src).to_string();
-                let receiver = node
-                    .child_by_field_name("value")
-                    .map(|v| node_text(v, src).trim().to_string());
-                let is_write = rust_is_assignment_lhs(node);
-                let enclosing_name = ctx
-                    .enclosing_callable
-                    .map(|i| parsed.callables[i].name.clone());
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].touched_fields, field.clone());
-                }
-                parsed.field_accesses.push(FieldAccess {
-                    field,
-                    receiver,
-                    is_write,
-                    line: node_line(node),
-                    enclosing_callable: enclosing_name,
-                });
-            }
-        }
-        _ => {}
-    }
-
-    let is_control = matches!(
-        kind,
-        "if_expression"
-            | "for_expression"
-            | "while_expression"
-            | "loop_expression"
-            | "match_expression"
-    );
-    let is_else_if = kind == "if_expression"
-        && node
-            .parent()
-            .map(|p| {
-                p.kind() == "else_clause"
-                    || (p.kind() == "if_expression"
-                        && p.child_by_field_name("alternative")
-                            .map(|a| a.id() == node.id())
-                            .unwrap_or(false))
-            })
-            .unwrap_or(false);
-    let bump = is_control && !is_else_if && ctx.enclosing_callable.is_some();
-    if bump {
-        ctx.nesting_depth += 1;
-        if let Some(idx) = ctx.enclosing_callable {
-            if ctx.nesting_depth > parsed.callables[idx].max_nesting {
-                parsed.callables[idx].max_nesting = ctx.nesting_depth;
-            }
-        }
-    }
-
-    if kind == "block" {
-        walk_rust_children(node, src, parsed, ctx);
-    } else {
-        let mut cursor = node.walk();
-        for ch in node.named_children(&mut cursor) {
-            walk_rust_node(ch, &[], src, parsed, ctx);
-        }
-    }
-
-    if bump {
-        ctx.nesting_depth -= 1;
-    }
+fn rust_record_let_type(node: Node, src: &str, locals: &mut BTreeMap<String, String>) {
+    let Some(pat) = node.child_by_field_name("pattern") else { return };
+    let ty = node.child_by_field_name("type").map(|t| base_type_name(node_text(t, src))).filter(|s| !s.is_empty())
+        .or_else(|| node.child_by_field_name("value").and_then(|v| rust_infer_expr_type(v, src)));
+    let Some(ty_name) = ty else { return };
+    let mut idents = BTreeSet::new();
+    collect_rust_pattern_idents(pat, src, &mut idents);
+    for id in idents { locals.insert(id, ty_name.clone()); }
 }
 
-fn rust_call_is_discarded(node: Node, src: &str) -> bool {
-    let mut cur = node;
+fn rust_is_thin_field_delegation(body: Node, params: &BTreeSet<String>, src: &str) -> bool {
+    let mut bc = body.walk();
+    let stmts: Vec<Node> = body.named_children(&mut bc).filter(|n| !is_comment_kind(n.kind())).collect();
+    if stmts.len() != 1 { return false; }
+    let expr = if stmts[0].kind() == "expression_statement" {
+        let Some(inner) = stmts[0].named_child(0) else { return false };
+        inner
+    } else { stmts[0] };
+    let Some(func) = (expr.kind() == "call_expression").then(|| expr.child_by_field_name("function")).flatten() else { return false };
+    let (on_self, segs) = rust_is_field_chain_on_self(func, src);
+    let Some(args) = (func.kind() == "field_expression" && on_self && segs >= 2).then(|| expr.child_by_field_name("arguments")).flatten() else { return false };
+    let mut ac = args.walk();
+    let ok = args.named_children(&mut ac).filter(|a| !is_comment_kind(a.kind())).all(|arg| match arg.kind() {
+        "identifier" => params.contains(node_text(arg, src)),
+        "reference_expression" => arg.child_by_field_name("value").is_some_and(|v| v.kind() == "identifier" && params.contains(node_text(v, src))),
+        "field_expression" => rust_is_field_chain_on_self(arg, src).0,
+        _ => false,
+    });
+    ok
+}
+
+fn rust_call_is_discarded(mut cur: Node, src: &str) -> bool {
     while let Some(parent) = cur.parent() {
         match parent.kind() {
-            "parenthesized_expression" | "await_expression" | "try_expression" => {
-                cur = parent;
-            }
+            "parenthesized_expression" | "await_expression" | "try_expression" => cur = parent,
             "expression_statement" => return true,
-            "let_declaration" => {
-                if let Some(pat) = parent.child_by_field_name("pattern") {
-                    return matches!(pat.kind(), "wildcard_pattern" | "_")
-                        || node_text(pat, src).trim() == "_";
-                }
-                return false;
-            }
+            "let_declaration" => return parent.child_by_field_name("pattern").is_some_and(|p| matches!(p.kind(), "wildcard_pattern" | "_") || node_text(p, src).trim() == "_"),
             _ => return false,
         }
     }
     false
 }
 
-fn push_use_leaf(prefix: &str, seg: &str, line: usize, out: &mut Vec<(String, usize)>) {
-    let clean = seg.trim();
-    if clean.is_empty() {
+fn rust_is_direct_wildcard_let(mut cur: Node, src: &str) -> bool {
+    while let Some(parent) = cur.parent() {
+        if matches!(parent.kind(), "await_expression" | "try_expression") {
+            cur = parent;
+            continue;
+        }
+        return parent.kind() == "let_declaration" && parent.child_by_field_name("pattern").is_some_and(|p| matches!(p.kind(), "wildcard_pattern" | "_") || node_text(p, src).trim() == "_");
+    }
+    false
+}
+
+fn parse_rust(root: Node, src: &str, parsed: &mut ParsedFile) {
+    let mut ctx = RustWalkCtx {
+        in_test_mod: false, in_test_fn: false, in_foreign_mod: false, impl_owner: None,
+        enclosing_callable: None, nesting_depth: 0, local_types: BTreeMap::new(),
+    };
+    walk_rust_children(root, src, parsed, &mut ctx);
+}
+
+fn walk_rust_children(parent: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut RustWalkCtx) {
+    let (mut pending_attrs, mut cursor) = (Vec::new(), parent.walk());
+    for ch in parent.named_children(&mut cursor) {
+        if is_comment_kind(ch.kind()) { continue; }
+        if matches!(ch.kind(), "attribute_item" | "inner_attribute_item") {
+            let raw = node_text(ch, src).trim().to_string();
+            if raw.contains("cfg(") {
+                let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                parsed.guards.push(ConditionalGuard { raw_text: raw.clone(), line: node_line(ch), is_header_include_guard: false, is_compiler_capability_only: matches!(compact.as_str(), "#[cfg(test)]" | "#![cfg(test)]") });
+            }
+            if ch.kind() == "attribute_item" { pending_attrs.push(raw); }
+            continue;
+        }
+        let attrs = std::mem::take(&mut pending_attrs);
+        walk_rust_node(ch, &attrs, src, parsed, ctx);
+    }
+}
+
+fn rust_field_is_pub_super(field_decl: Node, src: &str) -> bool {
+    let mut c = field_decl.walk();
+    let ok = field_decl.named_children(&mut c).any(|sub| {
+        if sub.kind() != "visibility_modifier" { return false; }
+        let vis: String = node_text(sub, src).chars().filter(|c| !c.is_whitespace()).collect();
+        vis == "pub(super)" || vis.starts_with("pub(in")
+    });
+    ok
+}
+
+fn rust_handle_function(node: Node, pending_attrs: &[String], src: &str, parsed: &mut ParsedFile, ctx: &mut RustWalkCtx) {
+    let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
+    if name.is_empty() { return; }
+    let has_test = pending_attrs.iter().any(|a| rust_attr_is_test(a));
+    let is_test = has_test || ctx.in_test_mod;
+    if has_test { parsed.test_fn_count += 1; }
+    let (owner_type, is_trait) = ctx.impl_owner.as_ref().map(|(o, t)| (Some(o.clone()), *t)).unwrap_or((None, false));
+    let scope = if ctx.in_foreign_mod { SymbolScope::ForeignExtern } else if is_test { SymbolScope::TestFunction } else if owner_type.is_some() && is_trait { SymbolScope::TraitMethod } else if owner_type.is_some() { SymbolScope::InherentMethod } else { SymbolScope::FreeFunction };
+    let mut fn_locals = BTreeMap::new();
+    let (param_count, param_names) = node.child_by_field_name("parameters")
+        .map(|p| rust_record_param_types(p, owner_type.as_deref(), src, &mut fn_locals))
+        .unwrap_or_default();
+    let body_node = node.child_by_field_name("body");
+    let idx = parsed.callables.len();
+    let mut c = new_callable(parsed, node, name, scope, owner_type, param_count);
+    c.has_allow_many_args = pending_attrs.iter().any(|a| rust_attr_allows_many_args(a));
+    c.is_thin_field_delegation = body_node.is_some_and(|b| rust_is_thin_field_delegation(b, &param_names, src));
+    c.is_inline = pending_attrs.iter().any(|a| a.contains("inline"));
+    c.is_test = is_test;
+    c.is_pub = rust_fn_is_pub(node, src);
+    c.has_hot_attr = pending_attrs.iter().any(|a| is_hot_attr_text(a));
+    parsed.callables.push(c);
+    let Some(body) = body_node else { return };
+    let (prev_fn, prev_depth, prev_test, prev_locals) = (ctx.enclosing_callable.replace(idx), std::mem::take(&mut ctx.nesting_depth), std::mem::replace(&mut ctx.in_test_fn, is_test), std::mem::replace(&mut ctx.local_types, fn_locals));
+    walk_rust_children(body, src, parsed, ctx);
+    (ctx.enclosing_callable, ctx.nesting_depth, ctx.in_test_fn, ctx.local_types) = (prev_fn, prev_depth, prev_test, prev_locals);
+}
+
+fn rust_handle_item_scope(node: Node, attrs: &[String], src: &str, parsed: &mut ParsedFile, ctx: &mut RustWalkCtx) -> bool {
+    match node.kind() {
+        "mod_item" => {
+            if let Some(body) = node.child_by_field_name("body") {
+                let prev = ctx.in_test_mod;
+                ctx.in_test_mod |= attrs.iter().any(|a| rust_attr_is_cfg_test(a));
+                walk_rust_children(body, src, parsed, ctx);
+                ctx.in_test_mod = prev;
+            } else if let Some(nm) = node.child_by_field_name("name") {
+                parsed.imports.push(ImportEdge { source_file: parsed.path.clone(), target: node_text(nm, src).to_string(), line: node_line(node), is_system: false });
+            }
+            true
+        }
+        "foreign_mod_item" => {
+            let prev = std::mem::replace(&mut ctx.in_foreign_mod, true);
+            if let Some(body) = node.child_by_field_name("body") { walk_rust_children(body, src, parsed, ctx); }
+            ctx.in_foreign_mod = prev;
+            true
+        }
+        "impl_item" | "trait_item" => {
+            let is_trait = node.kind() == "trait_item" || node.child_by_field_name("trait").is_some();
+            let key = if node.kind() == "trait_item" { "name" } else { "type" };
+            let name = node.child_by_field_name(key).map(|t| base_type_name(node_text(t, src))).unwrap_or_default();
+            if node.kind() == "trait_item" && !name.is_empty() {
+                parsed.types.push(StateTypeNode { name: name.clone(), lang: Lang::Rust, scope: SymbolScope::TypeDef, file: parsed.path.clone(), start_line: node_line(node), end_line: node_end_line(node), pub_super_fields: 0, fields: Vec::new() });
+            }
+            let prev = ctx.impl_owner.replace((name, is_trait));
+            if let Some(body) = node.child_by_field_name("body") { walk_rust_children(body, src, parsed, ctx); }
+            ctx.impl_owner = prev;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn rust_handle_struct_or_enum(node: Node, src: &str, parsed: &mut ParsedFile) {
+    let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
+    if name.is_empty() { return; }
+    let (mut fields, mut pub_super_fields) = (Vec::new(), 0usize);
+    if let Some(body) = node.child_by_field_name("body") {
+        let mut bc = body.walk();
+        for ch in body.named_children(&mut bc) {
+            if let Some(f) = ch.child_by_field_name("name").filter(|_| matches!(ch.kind(), "field_declaration" | "enum_variant")) {
+                dedup_push(&mut fields, node_text(f, src).to_string());
+            }
+            if ch.kind() == "field_declaration" && rust_field_is_pub_super(ch, src) { pub_super_fields += 1; }
+        }
+    }
+    parsed.types.push(StateTypeNode { name, lang: Lang::Rust, scope: SymbolScope::TypeDef, file: parsed.path.clone(), start_line: node_line(node), end_line: node_end_line(node), pub_super_fields, fields });
+}
+
+fn walk_rust_node(node: Node, pending_attrs: &[String], src: &str, parsed: &mut ParsedFile, ctx: &mut RustWalkCtx) {
+    if rust_handle_item_scope(node, pending_attrs, src, parsed, ctx) { return; }
+    let kind = node.kind();
+    match kind {
+        "struct_item" | "enum_item" => return rust_handle_struct_or_enum(node, src, parsed),
+        "use_declaration" => {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                let mut edges = Vec::new();
+                collect_rust_use_edges(arg, "", src, &mut edges);
+                for (target, line) in edges {
+                    parsed.imports.push(ImportEdge { source_file: parsed.path.clone(), target, line, is_system: false });
+                }
+            }
+            return;
+        }
+        "function_item" | "function_signature_item" => return rust_handle_function(node, pending_attrs, src, parsed, ctx),
+        "let_declaration" if ctx.enclosing_callable.is_some() => rust_record_let_type(node, src, &mut ctx.local_types),
+        "call_expression" | "macro_invocation" => rust_handle_call_or_macro(node, src, parsed, ctx),
+        "field_expression" => {
+            let is_write = node.parent().is_some_and(|p| matches!(p.kind(), "assignment_expression" | "compound_assignment_expr") && p.child_by_field_name("left").is_some_and(|l| l.id() == node.id()));
+            record_field_access(parsed, node, ("field", "value", "field_identifier"), is_write, ctx.enclosing_callable, &ctx.local_types, src);
+        }
+        _ => {}
+    }
+    if matches!(kind, "for_expression" | "while_expression" | "loop_expression") {
+        parsed.loop_ranges.push((node_line(node), node_end_line(node)));
+    }
+    let is_ctl = matches!(kind, "if_expression" | "for_expression" | "while_expression" | "loop_expression" | "match_expression");
+    let bump = is_ctl && !is_else_if(node, "if_expression") && ctx.enclosing_callable.is_some();
+    if bump { bump_nesting(parsed, ctx.enclosing_callable, &mut ctx.nesting_depth); }
+    if kind == "block" {
+        walk_rust_children(node, src, parsed, ctx);
+    } else {
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) { walk_rust_node(ch, &[], src, parsed, ctx); }
+    }
+    if bump { ctx.nesting_depth -= 1; }
+}
+
+fn rust_handle_call_or_macro(node: Node, src: &str, parsed: &mut ParsedFile, ctx: &RustWalkCtx) {
+    if node.kind() == "call_expression" {
+        let Some(func) = node.child_by_field_name("function") else { return };
+        let leaf = match func.kind() {
+            "field_expression" => func.child_by_field_name("field").map(|f| node_text(f, src)).unwrap_or(""),
+            "scoped_identifier" => func.child_by_field_name("name").map(|n| node_text(n, src)).unwrap_or(""),
+            _ => node_text(func, src).trim(),
+        };
+        if let Some(idx) = ctx.enclosing_callable { dedup_push(&mut parsed.callables[idx].calls, leaf.to_string()); }
         return;
     }
-    let full = if clean == "self" {
-        if prefix.is_empty() {
-            "self".to_string()
-        } else {
-            prefix.to_string()
+    let Some(m) = node.child_by_field_name("macro") else { return };
+    let leaf = node_text(m, src).trim().rsplit("::").next().unwrap_or("");
+    if matches!(leaf, "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne") {
+        parsed.assertion_count += 1;
+        if matches!(leaf, "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne") {
+            parsed.eq_assertion_count += 1;
         }
-    } else if prefix.is_empty() {
-        clean.to_string()
-    } else {
-        format!("{prefix}::{clean}")
-    };
-    out.push((full, line));
+    }
 }
 
 fn collect_rust_use_edges(node: Node, prefix: &str, src: &str, out: &mut Vec<(String, usize)>) {
     match node.kind() {
         "scoped_use_list" => {
-            let sub_prefix = if let Some(path_node) = node.child_by_field_name("path") {
-                let ptxt = node_text(path_node, src).trim();
-                if prefix.is_empty() {
-                    ptxt.to_string()
-                } else if ptxt.is_empty() {
-                    prefix.to_string()
-                } else {
-                    format!("{prefix}::{ptxt}")
-                }
-            } else {
-                prefix.to_string()
-            };
-            if let Some(list) = node.child_by_field_name("list") {
-                collect_rust_use_edges(list, &sub_prefix, src, out);
-            }
+            let sub = node.child_by_field_name("path").map(|p| node_text(p, src).trim()).unwrap_or("");
+            let next = if prefix.is_empty() { sub.to_string() } else if sub.is_empty() { prefix.to_string() } else { format!("{prefix}::{sub}") };
+            if let Some(list) = node.child_by_field_name("list") { collect_rust_use_edges(list, &next, src, out); }
         }
         "use_list" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if matches!(ch.kind(), "line_comment" | "block_comment") {
-                    continue;
-                }
-                collect_rust_use_edges(ch, prefix, src, out);
-            }
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c).filter(|x| !is_comment_kind(x.kind())) { collect_rust_use_edges(ch, prefix, src, out); }
         }
         "use_as_clause" => {
-            if let Some(path_node) = node.child_by_field_name("path") {
-                collect_rust_use_edges(path_node, prefix, src, out);
-            }
-        }
-        "use_wildcard" => {
-            push_use_leaf(prefix, "*", node_line(node), out);
-        }
-        "scoped_identifier" | "identifier" | "self" | "crate" | "super" => {
-            push_use_leaf(prefix, node_text(node, src), node_line(node), out);
+            if let Some(p) = node.child_by_field_name("path") { collect_rust_use_edges(p, prefix, src, out); }
         }
         _ => {
-            let txt = node_text(node, src).trim();
-            if !txt.is_empty() {
-                push_use_leaf(prefix, txt, node_line(node), out);
-            }
+            let seg = if node.kind() == "use_wildcard" { "*" } else { node_text(node, src).trim() };
+            if seg.is_empty() { return; }
+            let full = if seg == "self" {
+                if prefix.is_empty() { "self".to_string() } else { prefix.to_string() }
+            } else if prefix.is_empty() { seg.to_string() } else { format!("{prefix}::{seg}") };
+            out.push((full, node_line(node)));
         }
     }
 }
 
-fn rust_expr_is_call(node: Node) -> bool {
-    match node.kind() {
-        "call_expression" | "method_call_expression" | "macro_invocation" => true,
-        "await_expression" | "try_expression" | "parenthesized_expression" => node
-            .named_child(0)
-            .map(rust_expr_is_call)
-            .unwrap_or(false),
-        _ => false,
-    }
-}
+// --- Python & Bash structural walkers ---
 
 struct PyWalkCtx {
     current_class: Option<String>,
     enclosing_callable: Option<usize>,
     nesting_depth: usize,
+    local_types: BTreeMap<String, String>,
 }
 
 fn parse_python(root: Node, src: &str, parsed: &mut ParsedFile) {
-    let mut ctx = PyWalkCtx {
-        current_class: None,
-        enclosing_callable: None,
-        nesting_depth: 0,
-    };
+    let mut ctx = PyWalkCtx { current_class: None, enclosing_callable: None, nesting_depth: 0, local_types: BTreeMap::new() };
     walk_py_node(root, src, parsed, &mut ctx);
 }
 
-fn py_count_params(params: Node, src: &str) -> usize {
-    let mut count = 0usize;
-    let mut cursor = params.walk();
-    for ch in params.named_children(&mut cursor) {
-        let name = match ch.kind() {
-            "identifier" => node_text(ch, src).trim(),
-            "typed_parameter" | "default_parameter" | "typed_default_parameter" => ch
-                .child_by_field_name("name")
-                .or_else(|| ch.named_child(0))
-                .map(|n| node_text(n, src).trim())
-                .unwrap_or(""),
-            "list_splat_pattern" | "dictionary_splat_pattern" => node_text(ch, src).trim(),
-            _ => continue,
-        };
-        if matches!(name, "self" | "cls") {
-            continue;
+fn py_param_name<'a>(param: Node<'a>, src: &'a str) -> &'a str {
+    match param.kind() {
+        "identifier" | "list_splat_pattern" | "dictionary_splat_pattern" => node_text(param, src).trim(),
+        "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
+            param.child_by_field_name("name").or_else(|| param.named_child(0)).map(|n| node_text(n, src).trim()).unwrap_or("")
         }
-        count += 1;
+        _ => "",
     }
-    count
-}
-
-fn py_is_assignment_lhs(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    matches!(parent.kind(), "assignment" | "augmented_assignment")
-        && parent
-            .child_by_field_name("left")
-            .map(|l| l.id() == node.id())
-            .unwrap_or(false)
 }
 
 fn py_except_is_swallow(except_node: Node) -> bool {
-    let mut cursor = except_node.walk();
-    let Some(block) = except_node
-        .named_children(&mut cursor)
-        .find(|n| n.kind() == "block")
-    else {
-        return false;
-    };
-    let mut bcursor = block.walk();
-    let stmts: Vec<Node> = block
-        .named_children(&mut bcursor)
-        .filter(|n| n.kind() != "comment")
-        .collect();
-    if stmts.is_empty() {
-        return false;
+    let mut c = except_node.walk();
+    let Some(block) = except_node.named_children(&mut c).find(|n| n.kind() == "block") else { return false };
+    let mut bc = block.walk();
+    let stmts: Vec<Node> = block.named_children(&mut bc).filter(|n| n.kind() != "comment").collect();
+    !stmts.is_empty()
+        && stmts.iter().all(|s| matches!(s.kind(), "pass_statement" | "continue_statement") || (s.kind() == "expression_statement" && s.named_child(0).is_some_and(|x| x.kind() == "ellipsis")))
+}
+
+fn py_has_hot_decorator(fn_node: Node, src: &str) -> bool {
+    let Some(parent) = fn_node.parent().filter(|p| p.kind() == "decorated_definition") else { return false };
+    let mut c = parent.walk();
+    let ok = parent.named_children(&mut c).filter(|x| x.kind() == "decorator").any(|x| is_hot_attr_text(node_text(x, src)));
+    ok
+}
+
+fn py_handle_function(node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut PyWalkCtx) {
+    let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
+    if name.is_empty() { return; }
+    let is_test = name.starts_with("test_");
+    if is_test { parsed.test_fn_count += 1; }
+    let scope = if ctx.current_class.is_some() { SymbolScope::ClassMethod } else if is_test { SymbolScope::TestFunction } else { SymbolScope::FreeFunction };
+    let (mut param_count, mut fn_locals) = (0usize, BTreeMap::new());
+    if let Some(cls) = ctx.current_class.as_deref() { fn_locals.insert("self".to_string(), cls.to_string()); }
+    if let Some(params) = node.child_by_field_name("parameters") {
+        let mut pc = params.walk();
+        for ch in params.named_children(&mut pc) {
+            let nm = py_param_name(ch, src);
+            if !nm.is_empty() && !matches!(nm, "self" | "cls") { param_count += 1; }
+            if let Some(ty) = ch.child_by_field_name("type").filter(|_| matches!(ch.kind(), "typed_parameter" | "typed_default_parameter")) {
+                let tn = base_type_name(node_text(ty, src));
+                if !nm.is_empty() && !tn.is_empty() { fn_locals.insert(nm.to_string(), tn); }
+            }
+        }
     }
-    stmts.iter().all(|s| match s.kind() {
-        "pass_statement" | "continue_statement" => true,
-        "expression_statement" => s
-            .named_child(0)
-            .map(|c| c.kind() == "ellipsis")
-            .unwrap_or(false),
-        _ => false,
-    })
+    let idx = parsed.callables.len();
+    let mut c = new_callable(parsed, node, name.clone(), scope, ctx.current_class.clone(), param_count);
+    c.is_test = is_test;
+    c.is_pub = !name.starts_with('_');
+    c.has_hot_attr = py_has_hot_decorator(node, src);
+    parsed.callables.push(c);
+    let Some(body) = node.child_by_field_name("body") else { return };
+    let (prev_fn, prev_depth, prev_locals) = (ctx.enclosing_callable.replace(idx), std::mem::take(&mut ctx.nesting_depth), std::mem::replace(&mut ctx.local_types, fn_locals));
+    walk_py_node(body, src, parsed, ctx);
+    (ctx.enclosing_callable, ctx.nesting_depth, ctx.local_types) = (prev_fn, prev_depth, prev_locals);
 }
 
 fn walk_py_node(node: Node, src: &str, parsed: &mut ParsedFile, ctx: &mut PyWalkCtx) {
     let kind = node.kind();
     match kind {
         "import_statement" | "import_from_statement" => {
-            parsed.imports.push(ImportEdge {
-                source_file: parsed.path.clone(),
-                target: node_text(node, src).trim().to_string(),
-                line: node_line(node),
-                is_system: false,
-            });
-            return;
-        }
-        "comment" => {
-            let raw = node_text(node, src);
-            if raw.contains("# noqa")
-                || raw.contains("#noqa")
-                || raw.contains("# type: ignore")
-                || raw.contains("# type:ignore")
-            {
-                parsed
-                    .lint_gags
-                    .push((node_line(node), raw.trim().to_string()));
-            }
-            return;
+            return parsed.imports.push(ImportEdge { source_file: parsed.path.clone(), target: node_text(node, src).trim().to_string(), line: node_line(node), is_system: false });
         }
         "class_definition" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
+            let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
             if !name.is_empty() {
-                parsed.types.push(StateTypeNode {
-                    name: name.clone(),
-                    lang: Lang::Python,
-                    scope: SymbolScope::TypeDef,
-                    file: parsed.path.clone(),
-                    start_line: node_line(node),
-                    end_line: node_end_line(node),
-                    pub_super_fields: 0,
-                    fields: Vec::new(),
-                });
+                parsed.types.push(StateTypeNode { name: name.clone(), lang: Lang::Python, scope: SymbolScope::TypeDef, file: parsed.path.clone(), start_line: node_line(node), end_line: node_end_line(node), pub_super_fields: 0, fields: Vec::new() });
             }
-            let prev = ctx.current_class.clone();
-            ctx.current_class = Some(name);
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_py_node(body, src, parsed, ctx);
-            }
+            let prev = ctx.current_class.replace(name);
+            if let Some(body) = node.child_by_field_name("body") { walk_py_node(body, src, parsed, ctx); }
             ctx.current_class = prev;
             return;
         }
-        "function_definition" => {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, src).to_string())
-                .unwrap_or_default();
-            if name.is_empty() {
-                return;
-            }
-            let is_test = name.starts_with("test_");
-            if is_test {
-                parsed.test_fn_count += 1;
-            }
-            let scope = if ctx.current_class.is_some() {
-                SymbolScope::ClassMethod
-            } else if is_test {
-                SymbolScope::TestFunction
-            } else {
-                SymbolScope::FreeFunction
-            };
-            let param_count = node
-                .child_by_field_name("parameters")
-                .map(|p| py_count_params(p, src))
-                .unwrap_or(0);
-            let idx = parsed.callables.len();
-            parsed.callables.push(CallableNode {
-                name,
-                lang: Lang::Python,
-                scope,
-                owner_type: ctx.current_class.clone(),
-                file: parsed.path.clone(),
-                start_line: node_line(node),
-                end_line: node_end_line(node),
-                param_count,
-                max_nesting: 0,
-                has_allow_many_args: false,
-                is_thin_field_delegation: false,
-                in_conditional_else: false,
-                is_static: false,
-                is_inline: false,
-                is_test,
-                touched_fields: Vec::new(),
-                calls: Vec::new(),
-            });
-            if let Some(body) = node.child_by_field_name("body") {
-                let prev_fn = ctx.enclosing_callable;
-                let prev_depth = ctx.nesting_depth;
-                ctx.enclosing_callable = Some(idx);
-                ctx.nesting_depth = 0;
-                walk_py_node(body, src, parsed, ctx);
-                ctx.enclosing_callable = prev_fn;
-                ctx.nesting_depth = prev_depth;
-            }
-            return;
-        }
-        "except_clause" => {
-            if py_except_is_swallow(node) {
-                let line = node_line(node);
-                parsed
-                    .error_swallows
-                    .push((line, line_snippet(src, line)));
-            }
-        }
+        "function_definition" => return py_handle_function(node, src, parsed, ctx),
         "assert_statement" => {
             parsed.assertion_count += 1;
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if ch.kind() == "comparison_operator" {
-                    let mut op_c = ch.walk();
-                    let has_eq_op = ch
-                        .children(&mut op_c)
-                        .any(|tok| matches!(node_text(tok, src).trim(), "==" | "!="));
-                    if has_eq_op {
-                        parsed.eq_assertion_count += 1;
-                    }
-                    break;
-                }
+            let mut c = node.walk();
+            let cmp = node.named_children(&mut c).find(|x| x.kind() == "comparison_operator");
+            if let Some(cmp) = cmp {
+                let mut oc = cmp.walk();
+                if cmp.children(&mut oc).any(|t| matches!(node_text(t, src).trim(), "==" | "!=")) { parsed.eq_assertion_count += 1; }
             }
         }
+        "assignment" if ctx.enclosing_callable.is_some() => py_record_assign_type(node, src, &mut ctx.local_types),
         "call" => {
             if let Some(func) = node.child_by_field_name("function") {
-                let ftxt = node_text(func, src).trim();
-                let line = node_line(node);
-                let leaf = ftxt.rsplit('.').next().unwrap_or(ftxt);
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].calls, leaf.to_string());
-                }
-                if matches!(leaf, "assertEqual" | "assertNotEqual") {
-                    parsed.assertion_count += 1;
-                    parsed.eq_assertion_count += 1;
-                }
-                if ftxt == "time.sleep" || ftxt.ends_with(".sleep") {
-                    parsed
-                        .cg18_sleep_hits
-                        .push((line, node_text(node, src).trim().to_string()));
-                } else if ftxt == "threading.Thread" || ftxt.ends_with(".Thread") {
-                    parsed
-                        .cg10_spawn_hits
-                        .push((line, node_text(node, src).trim().to_string()));
-                } else if ftxt == "bytearray" {
-                    parsed
-                        .cg10_alloc_hits
-                        .push((line, node_text(node, src).trim().to_string()));
-                }
+                let leaf = node_text(func, src).trim().rsplit('.').next().unwrap_or("");
+                if let Some(idx) = ctx.enclosing_callable { dedup_push(&mut parsed.callables[idx].calls, leaf.to_string()); }
+                if matches!(leaf, "assertEqual" | "assertNotEqual") { parsed.assertion_count += 1; parsed.eq_assertion_count += 1; }
             }
         }
-        "attribute" if !is_call_callee(node) => {
-            if let Some(attr) = node.child_by_field_name("attribute") {
-                let field = node_text(attr, src).to_string();
-                let receiver = node
-                    .child_by_field_name("object")
-                    .map(|o| node_text(o, src).trim().to_string());
-                let is_write = py_is_assignment_lhs(node);
-                let enclosing_name = ctx
-                    .enclosing_callable
-                    .map(|i| parsed.callables[i].name.clone());
-                if let Some(idx) = ctx.enclosing_callable {
-                    dedup_push(&mut parsed.callables[idx].touched_fields, field.clone());
-                }
-                if is_write && receiver.as_deref() == Some("self") {
-                    if let Some(ref cls) = ctx.current_class {
-                        if let Some(ty) = parsed.types.iter_mut().rev().find(|t| t.name == *cls) {
-                            dedup_push(&mut ty.fields, field.clone());
-                        }
+        "attribute" => {
+            let is_write = node.parent().is_some_and(|p| matches!(p.kind(), "assignment" | "augmented_assignment") && p.child_by_field_name("left").is_some_and(|l| l.id() == node.id()));
+            if let Some((field, Some(recv))) = record_field_access(parsed, node, ("attribute", "object", "identifier"), is_write, ctx.enclosing_callable, &ctx.local_types, src) {
+                if is_write && recv == "self" {
+                    if let Some(ty) = ctx.current_class.as_deref().and_then(|cls| parsed.types.iter_mut().rev().find(|t| t.name == cls)) {
+                        dedup_push(&mut ty.fields, field);
                     }
                 }
-                parsed.field_accesses.push(FieldAccess {
-                    field,
-                    receiver,
-                    is_write,
-                    line: node_line(node),
-                    enclosing_callable: enclosing_name,
-                });
             }
         }
         _ => {}
     }
-
-    let is_control = matches!(
-        kind,
-        "if_statement"
-            | "for_statement"
-            | "while_statement"
-            | "try_statement"
-            | "with_statement"
-            | "match_statement"
-    );
-    let bump = is_control && ctx.enclosing_callable.is_some();
-    if bump {
-        ctx.nesting_depth += 1;
-        if let Some(idx) = ctx.enclosing_callable {
-            if ctx.nesting_depth > parsed.callables[idx].max_nesting {
-                parsed.callables[idx].max_nesting = ctx.nesting_depth;
-            }
-        }
-    }
-
+    if matches!(kind, "for_statement" | "while_statement") { parsed.loop_ranges.push((node_line(node), node_end_line(node))); }
+    let bump = ctx.enclosing_callable.is_some() && matches!(kind, "if_statement" | "for_statement" | "while_statement" | "try_statement" | "with_statement" | "match_statement");
+    if bump { bump_nesting(parsed, ctx.enclosing_callable, &mut ctx.nesting_depth); }
     let mut cursor = node.walk();
-    for ch in node.named_children(&mut cursor) {
-        walk_py_node(ch, src, parsed, ctx);
-    }
-
-    if bump {
-        ctx.nesting_depth -= 1;
-    }
+    for ch in node.named_children(&mut cursor) { walk_py_node(ch, src, parsed, ctx); }
+    if bump { ctx.nesting_depth -= 1; }
 }
 
-fn parse_bash(root: Node, src: &str, parsed: &mut ParsedFile) {
-    walk_bash_node(root, src, parsed, None, 0);
+fn py_record_assign_type(node: Node, src: &str, locals: &mut BTreeMap<String, String>) {
+    let Some(lhs) = node.child_by_field_name("left").filter(|l| l.kind() == "identifier") else { return };
+    let var = node_text(lhs, src).trim().to_string();
+    if let Some(ty) = node.child_by_field_name("type").map(|t| base_type_name(node_text(t, src))).filter(|s| !s.is_empty()) {
+        locals.insert(var, ty);
+        return;
+    }
+    let Some(leaf) = node.child_by_field_name("right").filter(|r| r.kind() == "call")
+        .and_then(|r| r.child_by_field_name("function"))
+        .map(|f| node_text(f, src).trim().rsplit('.').next().unwrap_or("")) else { return };
+    if leaf.chars().next().is_some_and(|c| c.is_ascii_uppercase()) { locals.insert(var, leaf.to_string()); }
 }
 
-fn walk_bash_node(
-    node: Node,
-    src: &str,
-    parsed: &mut ParsedFile,
-    enclosing: Option<usize>,
-    depth: usize,
-) {
+fn walk_bash_node(node: Node, src: &str, parsed: &mut ParsedFile, enclosing: Option<usize>, mut depth: usize) {
     let kind = node.kind();
     if kind == "function_definition" {
-        let name = node
-            .child_by_field_name("name")
-            .map(|n| node_text(n, src).to_string())
-            .unwrap_or_default();
+        let name = node.child_by_field_name("name").map(|n| node_text(n, src).to_string()).unwrap_or_default();
         if !name.is_empty() {
             let idx = parsed.callables.len();
-            parsed.callables.push(CallableNode {
-                name,
-                lang: Lang::Bash,
-                scope: SymbolScope::FreeFunction,
-                owner_type: None,
-                file: parsed.path.clone(),
-                start_line: node_line(node),
-                end_line: node_end_line(node),
-                param_count: 0,
-                max_nesting: 0,
-                has_allow_many_args: false,
-                is_thin_field_delegation: false,
-                in_conditional_else: false,
-                is_static: false,
-                is_inline: false,
-                is_test: false,
-                touched_fields: Vec::new(),
-                calls: Vec::new(),
-            });
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_bash_node(body, src, parsed, Some(idx), 0);
-            }
+            let mut c = new_callable(parsed, node, name.clone(), SymbolScope::FreeFunction, None, 0);
+            c.is_test = name.starts_with("test_");
+            c.is_pub = !name.starts_with('_');
+            parsed.callables.push(c);
+            if let Some(body) = node.child_by_field_name("body") { walk_bash_node(body, src, parsed, Some(idx), 0); }
             return;
         }
     }
-    if kind == "command" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            let cmd_name = node_text(name_node, src).trim();
-            if cmd_name == "sleep" {
-                let line = node_line(node);
-                parsed
-                    .cg18_sleep_hits
-                    .push((line, node_text(node, src).trim().to_string()));
-            }
-        }
+    if matches!(kind, "for_statement" | "while_statement" | "c_style_for_statement") {
+        parsed.loop_ranges.push((node_line(node), node_end_line(node)));
     }
-    let is_control = matches!(
-        kind,
-        "if_statement" | "for_statement" | "while_statement" | "case_statement"
-    );
-    let next_depth = if is_control && enclosing.is_some() {
-        let d = depth + 1;
-        if let Some(idx) = enclosing {
-            if d > parsed.callables[idx].max_nesting {
-                parsed.callables[idx].max_nesting = d;
-            }
-        }
-        d
-    } else {
-        depth
-    };
-    let mut cursor = node.walk();
-    for ch in node.named_children(&mut cursor) {
-        walk_bash_node(ch, src, parsed, enclosing, next_depth);
+    if enclosing.is_some() && matches!(kind, "if_statement" | "for_statement" | "while_statement" | "c_style_for_statement" | "case_statement") {
+        bump_nesting(parsed, enclosing, &mut depth);
     }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) { walk_bash_node(ch, src, parsed, enclosing, depth); }
 }
 
 // --- Constant extraction & integer evaluator ---
 
-pub fn extract_constant_value(
-    lang: Lang,
-    source: &str,
-    symbol: &str,
-    ifdef_branch: Option<&str>,
-) -> Result<Option<(usize, i128)>, String> {
+pub fn extract_constant_value(lang: Lang, source: &str, symbol: &str, ifdef_branch: Option<&str>) -> Result<Option<(usize, i128)>, String> {
     let mut parser = Parser::new();
-    parser
-        .set_language(&ts_language(lang))
-        .map_err(|e| format!("set_language failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "tree-sitter failed to parse source".to_string())?;
-    let root = tree.root_node();
-
+    parser.set_language(&ts_language(lang)).map_err(|e| format!("set_language failed: {e}"))?;
+    let tree = parser.parse(source, None).ok_or_else(|| "tree-sitter failed to parse source".to_string())?;
     match lang {
-        Lang::Rust => find_rust_const(root, source, symbol),
-        Lang::C | Lang::Cpp => {
-            let mut branches = Vec::new();
-            find_c_define(root, source, symbol, ifdef_branch, &mut branches)
-        }
+        Lang::Rust => find_rust_const(tree.root_node(), source, symbol),
+        Lang::C | Lang::Cpp => find_c_define(tree.root_node(), source, symbol, ifdef_branch, &mut Vec::new()),
         _ => Ok(None),
     }
 }
 
 fn find_rust_const(node: Node, src: &str, symbol: &str) -> Result<Option<(usize, i128)>, String> {
     if node.kind() == "const_item" {
-        if let (Some(name_node), Some(val_node)) = (
-            node.child_by_field_name("name"),
-            node.child_by_field_name("value"),
-        ) {
-            if node_text(name_node, src).trim() == symbol {
-                let line = node_line(node);
-                let val_text = node_text(val_node, src);
-                let val = eval_int_expr(val_text, false).map_err(|e| {
-                    format!(
-                        "cannot evaluate Rust const '{symbol}' at line {line} ('{val_text}'): {e}"
-                    )
-                })?;
-                return Ok(Some((line, val)));
+        if let (Some(nm), Some(val_n)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) {
+            if node_text(nm, src).trim() == symbol {
+                let (line, vt) = (node_line(node), node_text(val_n, src));
+                return Ok(Some((line, eval_int_expr(vt, false).map_err(|e| format!("cannot evaluate Rust const '{symbol}' at line {line} ('{vt}'): {e}"))?)));
             }
         }
     }
-    let mut cursor = node.walk();
-    for ch in node.named_children(&mut cursor) {
-        if let Some(hit) = find_rust_const(ch, src, symbol)? {
-            return Ok(Some(hit));
-        }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if let Some(hit) = find_rust_const(ch, src, symbol)? { return Ok(Some(hit)); }
     }
     Ok(None)
 }
 
-fn find_c_define(
-    node: Node,
-    src: &str,
-    symbol: &str,
-    ifdef_branch: Option<&str>,
-    branches: &mut Vec<String>,
-) -> Result<Option<(usize, i128)>, String> {
-    match node.kind() {
-        "preproc_if" | "preproc_ifdef" | "preproc_elif" => {
-            let header = c_extract_directive_header(node, src);
-            branches.push(header);
-            let alt_id = node.child_by_field_name("alternative").map(|a| a.id());
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if Some(ch.id()) == alt_id {
-                    continue;
-                }
-                if let Some(hit) = find_c_define(ch, src, symbol, ifdef_branch, branches)? {
-                    branches.pop();
-                    return Ok(Some(hit));
-                }
-            }
-            branches.pop();
-            if let Some(alt) = node.child_by_field_name("alternative") {
-                return find_c_define(alt, src, symbol, ifdef_branch, branches);
-            }
-            Ok(None)
+fn find_c_define(node: Node, src: &str, sym: &str, filter: Option<&str>, branches: &mut Vec<String>) -> Result<Option<(usize, i128)>, String> {
+    if node.kind() == "preproc_def" {
+        let hit_sym = node.child_by_field_name("name").is_some_and(|n| node_text(n, src).trim() == sym);
+        if !hit_sym || !filter.map(|f| branches.iter().any(|b| b.contains(f))).unwrap_or(true) {
+            return Ok(None);
         }
-        "preproc_else" => {
-            branches.push("#else".to_string());
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if let Some(hit) = find_c_define(ch, src, symbol, ifdef_branch, branches)? {
-                    branches.pop();
-                    return Ok(Some(hit));
-                }
-            }
-            branches.pop();
-            Ok(None)
+        let (line, raw) = (node_line(node), node.child_by_field_name("value").map(|v| node_text(v, src)).unwrap_or(""));
+        return Ok(Some((line, eval_int_expr(raw, true).map_err(|e| format!("cannot evaluate C #define '{sym}' at line {line} ('{}'): {e}", raw.trim()))?)));
+    }
+    let is_branch = matches!(node.kind(), "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_else");
+    let alt = is_branch.then(|| node.child_by_field_name("alternative")).flatten();
+    if is_branch {
+        branches.push(if node.kind() == "preproc_else" { "#else".to_string() } else { c_directive_header(node, src) });
+    }
+    let mut c = node.walk();
+    let mut found = None;
+    for ch in node.named_children(&mut c) {
+        if Some(ch.id()) != alt.map(|a| a.id()) {
+            if let Some(hit) = find_c_define(ch, src, sym, filter, branches)? { found = Some(hit); break; }
         }
-        "preproc_def" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                if node_text(name_node, src).trim() == symbol {
-                    let branch_ok = match ifdef_branch {
-                        Some(filter) => branches.iter().any(|b| b.contains(filter)),
-                        None => true,
-                    };
-                    if branch_ok {
-                        let line = node_line(node);
-                        let raw_val = node
-                            .child_by_field_name("value")
-                            .map(|v| node_text(v, src))
-                            .unwrap_or("");
-                        let val = eval_int_expr(raw_val, true).map_err(|e| {
-                            format!(
-                                "cannot evaluate C #define '{symbol}' at line {line} ('{}'): {e}",
-                                raw_val.trim()
-                            )
-                        })?;
-                        return Ok(Some((line, val)));
-                    }
-                }
-            }
-            Ok(None)
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                if let Some(hit) = find_c_define(ch, src, symbol, ifdef_branch, branches)? {
-                    return Ok(Some(hit));
-                }
-            }
-            Ok(None)
-        }
+    }
+    if is_branch { branches.pop(); }
+    if found.is_some() { return Ok(found); }
+    match alt {
+        Some(a) => find_c_define(a, src, sym, filter, branches),
+        None => Ok(None),
     }
 }
 
 fn strip_c_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
+    let (bytes, mut out, mut i) = (input.as_bytes(), String::with_capacity(input.len()), 0usize);
     while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
             i = (i + 2).min(bytes.len());
             out.push(' ');
-        } else if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+        } else if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
             i += 2;
             out.push(' ');
         } else {
@@ -3003,185 +1760,54 @@ fn strip_c_comments(input: &str) -> String {
 }
 
 fn eval_int_expr(raw: &str, is_c: bool) -> Result<i128, String> {
-    let cleaned = if is_c {
-        strip_c_comments(raw)
-    } else {
-        raw.to_string()
-    };
-    let mut p = IntParser {
-        bytes: cleaned.as_bytes(),
-        pos: 0,
-        is_c,
-    };
-    let v = p.parse_bitor()?;
+    let cleaned = if is_c { strip_c_comments(raw) } else { raw.to_string() };
+    let mut p = IntParser { bytes: cleaned.as_bytes(), pos: 0, is_c };
+    let v = p.parse_prec(0)?;
     p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err(format!("trailing tokens at byte {}", p.pos));
-    }
+    if p.pos != p.bytes.len() { return Err(format!("trailing tokens at byte {}", p.pos)); }
     Ok(v)
 }
 
-struct IntParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    is_c: bool,
-}
+struct IntParser<'a> { bytes: &'a [u8], pos: usize, is_c: bool }
 
 impl<'a> IntParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && (self.bytes[self.pos] as char).is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn starts_with(&mut self, s: &[u8]) -> bool {
-        self.skip_ws();
-        self.bytes[self.pos..].starts_with(s)
-    }
-
-    fn parse_bitor(&mut self) -> Result<i128, String> {
-        let mut lhs = self.parse_bitxor()?;
-        while self.starts_with(b"|") && !self.starts_with(b"||") {
-            self.pos += 1;
-            lhs |= self.parse_bitxor()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitxor(&mut self) -> Result<i128, String> {
-        let mut lhs = self.parse_bitand()?;
-        while self.starts_with(b"^") {
-            self.pos += 1;
-            lhs ^= self.parse_bitand()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitand(&mut self) -> Result<i128, String> {
-        let mut lhs = self.parse_shift()?;
-        while self.starts_with(b"&") && !self.starts_with(b"&&") {
-            self.pos += 1;
-            lhs &= self.parse_shift()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_shift(&mut self) -> Result<i128, String> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            if self.starts_with(b"<<") {
-                self.pos += 2;
-                let rhs = self.parse_add()?;
-                if !(0..128).contains(&rhs) {
-                    return Err(format!("shift amount {rhs} out of range"));
-                }
-                lhs = lhs.wrapping_shl(rhs as u32);
-            } else if self.starts_with(b">>") {
-                self.pos += 2;
-                let rhs = self.parse_add()?;
-                if !(0..128).contains(&rhs) {
-                    return Err(format!("shift amount {rhs} out of range"));
-                }
-                lhs = lhs.wrapping_shr(rhs as u32);
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self) -> Result<i128, String> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            match self.peek() {
-                Some(b'+') => {
-                    self.pos += 1;
-                    lhs = lhs
-                        .checked_add(self.parse_mul()?)
-                        .ok_or_else(|| "integer overflow".to_string())?;
-                }
-                Some(b'-') => {
-                    self.pos += 1;
-                    lhs = lhs
-                        .checked_sub(self.parse_mul()?)
-                        .ok_or_else(|| "integer overflow".to_string())?;
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Result<i128, String> {
+    fn skip_ws(&mut self) { while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+    fn peek(&mut self) -> Option<u8> { self.skip_ws(); self.bytes.get(self.pos).copied() }
+    fn parse_prec(&mut self, min_p: u8) -> Result<i128, String> {
         let mut lhs = self.parse_unary()?;
-        loop {
-            match self.peek() {
-                Some(b'*') => {
-                    self.pos += 1;
-                    lhs = lhs
-                        .checked_mul(self.parse_unary()?)
-                        .ok_or_else(|| "integer overflow".to_string())?;
-                }
-                Some(b'/') => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    if rhs == 0 {
-                        return Err("division by zero".to_string());
-                    }
-                    lhs = lhs
-                        .checked_div(rhs)
-                        .ok_or_else(|| "integer overflow".to_string())?;
-                }
-                Some(b'%') => {
-                    self.pos += 1;
-                    let rhs = self.parse_unary()?;
-                    if rhs == 0 {
-                        return Err("modulo by zero".to_string());
-                    }
-                    lhs %= rhs;
-                }
-                _ => break,
-            }
+        while let Some((op, prec, len)) = self.peek_op(min_p) {
+            self.pos += len;
+            let rhs = self.parse_prec(prec + 1)?;
+            lhs = apply_binop(op, lhs, rhs)?;
         }
         Ok(lhs)
     }
-
+    fn peek_op(&mut self, min_p: u8) -> Option<(&'static str, u8, usize)> {
+        self.skip_ws();
+        let r = &self.bytes[self.pos..];
+        let spec = if r.starts_with(b"<<") { ("<<", 3, 2) }
+            else if r.starts_with(b">>") { (">>", 3, 2) }
+            else if r.starts_with(b"|") && !r.starts_with(b"||") { ("|", 0, 1) }
+            else if r.starts_with(b"^") { ("^", 1, 1) }
+            else if r.starts_with(b"&") && !r.starts_with(b"&&") { ("&", 2, 1) }
+            else if r.starts_with(b"+") { ("+", 4, 1) }
+            else if r.starts_with(b"-") { ("-", 4, 1) }
+            else if r.starts_with(b"*") { ("*", 5, 1) }
+            else if r.starts_with(b"/") { ("/", 5, 1) }
+            else if r.starts_with(b"%") { ("%", 5, 1) }
+            else { return None };
+        (spec.1 >= min_p).then_some(spec)
+    }
     fn parse_unary(&mut self) -> Result<i128, String> {
         match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                let v = self.parse_unary()?;
-                v.checked_neg().ok_or_else(|| "integer overflow".to_string())
-            }
-            Some(b'~') => {
-                self.pos += 1;
-                Ok(!self.parse_unary()?)
-            }
-            Some(b'!') if !self.is_c => {
-                self.pos += 1;
-                Ok(!self.parse_unary()?)
-            }
-            _ => self.parse_primary(),
-        }
-    }
-
-    fn parse_primary(&mut self) -> Result<i128, String> {
-        match self.peek() {
+            Some(b'+') => { self.pos += 1; self.parse_unary() }
+            Some(b'-') => { self.pos += 1; self.parse_unary()?.checked_neg().ok_or_else(|| "integer overflow".into()) }
+            Some(b'~') => { self.pos += 1; Ok(!self.parse_unary()?) }
+            Some(b'!') if !self.is_c => { self.pos += 1; Ok(!self.parse_unary()?) }
             Some(b'(') => {
                 self.pos += 1;
-                let v = self.parse_bitor()?;
-                if self.peek() != Some(b')') {
-                    return Err("expected ')'".to_string());
-                }
+                let v = self.parse_prec(0)?;
+                if self.peek() != Some(b')') { return Err("expected ')'".into()); }
                 self.pos += 1;
                 Ok(v)
             }
@@ -3189,1435 +1815,313 @@ impl<'a> IntParser<'a> {
             _ => Err(format!("unexpected token at byte {}", self.pos)),
         }
     }
-
     fn parse_int_literal(&mut self) -> Result<i128, String> {
-        let start = self.pos;
-        let (radix, digit_start) = if self.bytes[start..].starts_with(b"0x")
-            || self.bytes[start..].starts_with(b"0X")
-        {
-            (16, start + 2)
-        } else if self.bytes[start..].starts_with(b"0b")
-            || self.bytes[start..].starts_with(b"0B")
-        {
-            (2, start + 2)
-        } else if self.bytes[start..].starts_with(b"0o")
-            || self.bytes[start..].starts_with(b"0O")
-        {
-            (8, start + 2)
-        } else if self.is_c
-            && self.bytes[start] == b'0'
-            && start + 1 < self.bytes.len()
-            && (self.bytes[start + 1] as char).is_ascii_digit()
-        {
-            (8, start + 1)
-        } else {
-            (10, start)
-        };
-        let mut end = digit_start;
-        while end < self.bytes.len() {
-            let c = self.bytes[end] as char;
-            if c == '_' || c.is_digit(radix) {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-        let digits: String = self.bytes[digit_start..end]
-            .iter()
-            .filter(|&&b| b != b'_')
-            .map(|&b| b as char)
-            .collect();
-        if digits.is_empty() {
-            return Err("empty integer literal".to_string());
-        }
+        let r = &self.bytes[self.pos..];
+        let (radix, start) = if r.starts_with(b"0x") || r.starts_with(b"0X") { (16, self.pos + 2) }
+            else if r.starts_with(b"0b") || r.starts_with(b"0B") { (2, self.pos + 2) }
+            else if r.starts_with(b"0o") || r.starts_with(b"0O") { (8, self.pos + 2) }
+            else if self.is_c && r.first() == Some(&b'0') && r.get(1).is_some_and(|b| b.is_ascii_digit()) { (8, self.pos + 1) }
+            else { (10, self.pos) };
+        let mut end = start;
+        while end < self.bytes.len() && (self.bytes[end] == b'_' || (self.bytes[end] as char).is_digit(radix)) { end += 1; }
+        let digits: String = self.bytes[start..end].iter().filter(|&&b| b != b'_').map(|&b| b as char).collect();
+        if digits.is_empty() { return Err("empty integer literal".into()); }
+        let suf_start = end;
         self.pos = end;
-        // Consume optional integer suffix.
-        let suf_start = self.pos;
-        while self.pos < self.bytes.len()
-            && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
-                || self.bytes[self.pos] == b'_')
-        {
-            self.pos += 1;
-        }
+        while self.pos < self.bytes.len() && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_') { self.pos += 1; }
         if self.pos > suf_start {
-            let suf = std::str::from_utf8(&self.bytes[suf_start..self.pos])
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let suf = std::str::from_utf8(&self.bytes[suf_start..self.pos]).unwrap_or("").to_ascii_lowercase();
             let valid = if self.is_c {
                 matches!(suf.as_str(), "u" | "l" | "ul" | "lu" | "ll" | "ull" | "llu" | "z" | "uz")
             } else {
-                matches!(
-                    suf.as_str(),
-                    "u8" | "u16"
-                        | "u32"
-                        | "u64"
-                        | "u128"
-                        | "usize"
-                        | "i8"
-                        | "i16"
-                        | "i32"
-                        | "i64"
-                        | "i128"
-                        | "isize"
-                )
+                matches!(suf.as_str(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
             };
-            if !valid {
-                return Err(format!("invalid integer suffix '{suf}'"));
-            }
+            if !valid { return Err(format!("invalid integer suffix '{suf}'")); }
         }
         i128::from_str_radix(&digits, radix).map_err(|e| format!("bad integer '{digits}': {e}"))
     }
 }
 
-// --- Cognitive locality analysis ---
-
-struct UnionFind {
-    parent: Vec<usize>,
+fn apply_binop(op: &str, l: i128, r: i128) -> Result<i128, String> {
+    match op {
+        "|" => Ok(l | r), "^" => Ok(l ^ r), "&" => Ok(l & r),
+        "<<" if (0..128).contains(&r) => Ok(l.wrapping_shl(r as u32)),
+        ">>" if (0..128).contains(&r) => Ok(l.wrapping_shr(r as u32)),
+        "<<" | ">>" => Err(format!("shift amount {r} out of range")),
+        "+" => l.checked_add(r).ok_or_else(|| "integer overflow".into()),
+        "-" => l.checked_sub(r).ok_or_else(|| "integer overflow".into()),
+        "*" => l.checked_mul(r).ok_or_else(|| "integer overflow".into()),
+        "/" if r != 0 => l.checked_div(r).ok_or_else(|| "integer overflow".into()),
+        "%" if r != 0 => Ok(l % r),
+        _ => Err("division/modulo by zero".into()),
+    }
 }
 
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
-    }
+// --- Cognitive locality analysis ---
 
+struct UnionFind { parent: Vec<usize> }
+impl UnionFind {
+    fn new(n: usize) -> Self { Self { parent: (0..n).collect() } }
     fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
+        while self.parent[x] != x { self.parent[x] = self.parent[self.parent[x]]; x = self.parent[x]; }
         x
     }
-
     fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb { self.parent[rb] = ra; }
     }
 }
 
 pub fn analyze_cognitive(parsed: &ParsedFile, thresholds: &TriageThresholds) -> CognitiveReport {
     let mut overloaded_callables = Vec::new();
-    let mut high_arity_callables = Vec::new();
-    let mut seen_high_arity = BTreeSet::new();
-
+    let (mut high_arity_callables, mut seen_ha) = (Vec::new(), BTreeSet::new());
     for c in &parsed.callables {
         if !c.is_test && c.max_nesting >= thresholds.max_callable_nesting {
             overloaded_callables.push((c.name.clone(), c.start_line, c.max_nesting));
         }
-        if (c.param_count >= thresholds.max_callable_arity || c.has_allow_many_args)
-            && seen_high_arity.insert((c.name.clone(), c.start_line))
-        {
+        if (c.param_count >= thresholds.max_callable_arity || c.has_allow_many_args) && seen_ha.insert((c.name.clone(), c.start_line)) {
             high_arity_callables.push((c.name.clone(), c.start_line, c.param_count));
         }
     }
-
-    let scattered_types: Vec<(String, usize, usize)> = parsed
-        .types
-        .iter()
-        .filter(|t| t.pub_super_fields >= thresholds.max_pub_super_fields)
-        .map(|t| (t.name.clone(), t.start_line, t.pub_super_fields))
-        .collect();
-
-    // Bipartite union-find between types and non-test callables.
-    let non_test_callables: Vec<&CallableNode> =
-        parsed.callables.iter().filter(|c| !c.is_test).collect();
-    let t_len = parsed.types.len();
-    let c_len = non_test_callables.len();
-    let mut uf = UnionFind::new(t_len + c_len);
-
-    let mut type_idx_by_name: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut field_to_types: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let scattered_types = parsed.types.iter().filter(|t| t.pub_super_fields >= thresholds.max_pub_super_fields)
+        .map(|t| (t.name.clone(), t.start_line, t.pub_super_fields)).collect();
+    let non_test: Vec<&CallableNode> = parsed.callables.iter().filter(|c| !c.is_test).collect();
+    let (t_len, mut uf) = (parsed.types.len(), UnionFind::new(parsed.types.len() + non_test.len()));
+    let (mut ty_idx, mut f_to_t): (BTreeMap<&str, usize>, BTreeMap<&str, Vec<usize>>) = (BTreeMap::new(), BTreeMap::new());
     for (ti, t) in parsed.types.iter().enumerate() {
-        type_idx_by_name.entry(t.name.as_str()).or_insert(ti);
-        for f in &t.fields {
-            field_to_types.entry(f.as_str()).or_default().push(ti);
+        ty_idx.entry(t.name.as_str()).or_insert(ti);
+        for f in &t.fields { f_to_t.entry(f.as_str()).or_default().push(ti); }
+    }
+    let mut c_idx: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (ci, c) in non_test.iter().enumerate() { c_idx.entry(c.name.as_str()).or_default().push(ci); }
+    for (ci, c) in non_test.iter().enumerate() {
+        let targets: Vec<usize> = match c.owner_type.as_deref() {
+            Some(ow) => ty_idx.get(ow).copied().into_iter().collect(),
+            None => c.touched_fields.iter().flat_map(|f| f_to_t.get(f.as_str()).into_iter().flatten().copied()).collect(),
+        };
+        for ti in targets { uf.union(ti, t_len + ci); }
+        for o in c.calls.iter().flat_map(|cl| c_idx.get(cl.as_str()).into_iter().flatten().copied()) {
+            if non_test[o].owner_type.is_none() || c.owner_type == non_test[o].owner_type { uf.union(t_len + ci, t_len + o); }
         }
     }
-    let mut callable_idx_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (ci, c) in non_test_callables.iter().enumerate() {
-        callable_idx_by_name.entry(c.name.as_str()).or_default().push(ci);
-    }
-
-    for (ci, c) in non_test_callables.iter().enumerate() {
-        let node_c = t_len + ci;
-        if let Some(ref owner) = c.owner_type {
-            if let Some(&ti) = type_idx_by_name.get(owner.as_str()) {
-                uf.union(ti, node_c);
-            }
-        } else {
-            for f in &c.touched_fields {
-                if let Some(tis) = field_to_types.get(f.as_str()) {
-                    for &ti in tis {
-                        uf.union(ti, node_c);
-                    }
-                }
-            }
-        }
-        for callee in &c.calls {
-            if let Some(cis) = callable_idx_by_name.get(callee.as_str()) {
-                for &other_ci in cis {
-                    let other = non_test_callables[other_ci];
-                    if other.owner_type.is_none() || c.owner_type == other.owner_type {
-                        uf.union(node_c, t_len + other_ci);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut write_roots: BTreeSet<usize> = BTreeSet::new();
-    for acc in &parsed.field_accesses {
-        if !acc.is_write {
-            continue;
-        }
-        if let Some(ref enc) = acc.enclosing_callable {
-            if let Some(cis) = callable_idx_by_name.get(enc.as_str()) {
-                let mut matched = false;
-                for &ci in cis {
-                    let c = non_test_callables[ci];
-                    if c.start_line <= acc.line && acc.line <= c.end_line {
-                        write_roots.insert(uf.find(t_len + ci));
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    for &ci in cis {
-                        write_roots.insert(uf.find(t_len + ci));
-                    }
-                }
-            }
-        } else if let Some(tis) = field_to_types.get(acc.field.as_str()) {
-            for &ti in tis {
-                write_roots.insert(uf.find(ti));
-            }
-        }
-    }
-
+    let write_roots = collect_write_roots(parsed, &mut uf, t_len, &non_test, &f_to_t, &c_idx);
     let mut comps: BTreeMap<usize, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
-    for (ti, t) in parsed.types.iter().enumerate() {
-        let root = uf.find(ti);
-        comps.entry(root).or_default().0.insert(t.name.clone());
-    }
-    for (ci, c) in non_test_callables.iter().enumerate() {
-        let root = uf.find(t_len + ci);
-        comps.entry(root).or_default().1.insert(c.name.clone());
-    }
+    for (ti, t) in parsed.types.iter().enumerate() { comps.entry(uf.find(ti)).or_default().0.insert(t.name.clone()); }
+    for (ci, c) in non_test.iter().enumerate() { comps.entry(uf.find(t_len + ci)).or_default().1.insert(c.name.clone()); }
+    let state_islands = comps.into_iter().filter(|(r, (ts, cs))| !ts.is_empty() && !cs.is_empty() && write_roots.contains(r))
+        .map(|(_, (ts, cs))| StateIsland { types: ts.into_iter().collect(), callables: cs.into_iter().collect() }).collect();
+    CognitiveReport { file: parsed.path.clone(), overloaded_callables, state_islands, scattered_types, high_arity_callables }
+}
 
-    let state_islands: Vec<StateIsland> = comps
-        .into_iter()
-        .filter(|(root, (types, callables))| {
-            !types.is_empty() && !callables.is_empty() && write_roots.contains(root)
-        })
-        .map(|(_, (types, callables))| StateIsland {
-            types: types.into_iter().collect(),
-            callables: callables.into_iter().collect(),
-        })
-        .collect();
-
-    CognitiveReport {
-        file: parsed.path.clone(),
-        overloaded_callables,
-        state_islands,
-        scattered_types,
-        high_arity_callables,
+fn collect_write_roots(parsed: &ParsedFile, uf: &mut UnionFind, t_len: usize, non_test: &[&CallableNode], f_to_t: &BTreeMap<&str, Vec<usize>>, c_idx: &BTreeMap<&str, Vec<usize>>) -> BTreeSet<usize> {
+    let mut roots = BTreeSet::new();
+    for acc in parsed.field_accesses.iter().filter(|a| a.is_write) {
+        let Some(cis) = acc.enclosing_callable.as_deref().and_then(|e| c_idx.get(e)) else {
+            for &ti in f_to_t.get(acc.field.as_str()).map(Vec::as_slice).unwrap_or(&[]) { roots.insert(uf.find(ti)); }
+            continue;
+        };
+        let exact: Vec<usize> = cis.iter().copied().filter(|&i| non_test[i].start_line <= acc.line && acc.line <= non_test[i].end_line).collect();
+        for &i in if exact.is_empty() { cis.as_slice() } else { exact.as_slice() } { roots.insert(uf.find(t_len + i)); }
     }
+    roots
 }
 
 // --- Lifecycle & AST focal slicing ---
 
-pub(crate) fn find_lifecycle_counterpart_name(name: &str) -> Vec<(bool, String)> {
-    let mut results = Vec::new();
-    let lower = name.to_ascii_lowercase();
-    for &(acq, rel) in LIFECYCLE_PAIRS {
-        if let Some(alt) = replace_token_boundary(name, &lower, acq, rel) {
-            results.push((true, alt));
-        }
-        if let Some(alt) = replace_token_boundary(name, &lower, rel, acq) {
-            results.push((false, alt));
-        }
+pub(crate) fn find_lifecycle_counterparts_dir(name: &str, pairs: &[[String; 2]]) -> Vec<(bool, String)> {
+    let (mut out, lower) = (Vec::new(), name.to_ascii_lowercase());
+    let push_pair = |out: &mut Vec<(bool, String)>, acq: &str, rel: &str| {
+        if let Some(a) = replace_token_boundary(name, &lower, acq, rel) { out.push((true, a)); }
+        if let Some(a) = replace_token_boundary(name, &lower, rel, acq) { out.push((false, a)); }
+    };
+    if pairs.is_empty() {
+        for &(acq, rel) in DEFAULT_LIFECYCLE_PAIRS { push_pair(&mut out, acq, rel); }
+    } else {
+        for [acq, rel] in pairs { push_pair(&mut out, acq, rel); }
     }
-    results
+    out
+}
+
+pub fn find_lifecycle_counterpart_with_pairs(name: &str, pairs: &[[String; 2]]) -> Option<String> {
+    find_lifecycle_counterparts_dir(name, pairs).into_iter().map(|(_, alt)| alt).next()
+}
+
+pub fn find_lifecycle_counterpart_name(name: &str) -> Option<String> {
+    find_lifecycle_counterpart_with_pairs(name, &[])
 }
 
 fn replace_token_boundary(orig: &str, lower: &str, from: &str, to: &str) -> Option<String> {
     let mut start = 0usize;
     while let Some(rel_pos) = lower[start..].find(from) {
-        let pos = start + rel_pos;
-        let end = pos + from.len();
-        let left_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
-        let right_ok = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            let mut replaced = String::with_capacity(orig.len() + to.len());
-            replaced.push_str(&orig[..pos]);
-            replaced.push_str(to);
-            replaced.push_str(&orig[end..]);
-            return Some(replaced);
-        }
+        let (pos, end) = (start + rel_pos, start + rel_pos + from.len());
+        let ok_l = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let ok_r = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+        if ok_l && ok_r { return Some(format!("{}{to}{}", &orig[..pos], &orig[end..])); }
         start = pos + 1;
     }
     None
 }
 
-pub fn build_focal_slice(
+pub fn build_focal_slice(_repo_root: &Path, rel_path: &str, symbol_or_line: &str, tier: ModelTier, parsed: &ParsedFile, source: &str) -> Option<FocalSlice> {
+    build_focal_slice_with_config(_repo_root, rel_path, symbol_or_line, tier, parsed, source, None)
+}
+
+pub fn build_focal_slice_with_config(
     _repo_root: &Path,
     rel_path: &str,
     symbol_or_line: &str,
     tier: ModelTier,
     parsed: &ParsedFile,
     source: &str,
+    cfg: Option<&TriageConfig>,
 ) -> Option<FocalSlice> {
     let lines: Vec<&str> = source.lines().collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let max_lines = tier.focal_max_lines().max(1);
-    let target_key = symbol_or_line.trim();
-    let target_line = target_key.parse::<usize>().ok();
-
-    let target_callable = if let Some(ln) = target_line {
-        parsed
-            .callables
-            .iter()
-            .filter(|c| c.start_line <= ln && ln <= c.end_line)
-            .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
-    } else {
-        let short = target_key.rsplit("::").next().unwrap_or(target_key);
-        let owner_filter = target_key.rsplit_once("::").map(|(o, _)| o);
-        parsed.callables.iter().find(|c| {
-            c.name == short
-                && owner_filter
-                    .map(|o| c.owner_type.as_deref() == Some(o))
-                    .unwrap_or(true)
-        })
+    if lines.is_empty() { return None; }
+    let (max_lines, key) = (tier.focal_max_lines().max(1), symbol_or_line.trim());
+    let target_line = key.parse::<usize>().ok();
+    let tc = match target_line {
+        Some(ln) => parsed.callables.iter().filter(|c| c.start_line <= ln && ln <= c.end_line).min_by_key(|c| c.end_line.saturating_sub(c.start_line)),
+        None => {
+            let (short, ow) = (key.rsplit("::").next().unwrap_or(key), key.rsplit_once("::").map(|(o, _)| o));
+            parsed.callables.iter().find(|c| c.name == short && ow.map(|o| c.owner_type.as_deref() == Some(o)).unwrap_or(true))
+        }
     };
-
-    let target_type = if let Some(c) = target_callable {
-        c.owner_type
-            .as_deref()
-            .and_then(|ow| parsed.types.iter().find(|t| t.name == ow))
-    } else if let Some(ln) = target_line {
-        parsed
-            .types
-            .iter()
-            .filter(|t| t.start_line <= ln && ln <= t.end_line)
-            .min_by_key(|t| t.end_line.saturating_sub(t.start_line))
-    } else {
-        parsed.types.iter().find(|t| t.name == target_key)
-    };
-
-    let (symbol, mut start_line, mut end_line) = if let Some(c) = target_callable {
+    let tt = tc.and_then(|c| c.owner_type.as_deref().and_then(|ow| parsed.types.iter().find(|t| t.name == ow)))
+        .or_else(|| target_line.and_then(|ln| parsed.types.iter().filter(|t| t.start_line <= ln && ln <= t.end_line).min_by_key(|t| t.end_line.saturating_sub(t.start_line))))
+        .or_else(|| (tc.is_none() && target_line.is_none()).then(|| parsed.types.iter().find(|t| t.name == key)).flatten());
+    let (symbol, rs, re) = if let Some(c) = tc {
         (c.name.clone(), c.start_line, c.end_line)
-    } else if let Some(t) = target_type {
+    } else if let Some(t) = tt {
         (t.name.clone(), t.start_line, t.end_line)
     } else {
-        let ln = target_line?;
-        if ln == 0 || ln > lines.len() {
-            return None;
-        }
-        let half = max_lines / 2;
-        (
-            format!("L{ln}"),
-            ln.saturating_sub(half).max(1),
-            (ln + half).min(lines.len()),
-        )
+        let ln = target_line.filter(|&l| l > 0 && l <= lines.len())?;
+        (format!("L{ln}"), ln.saturating_sub(max_lines / 2).max(1), (ln + max_lines / 2).min(lines.len()))
     };
-
-    start_line = start_line.max(1).min(lines.len());
-    end_line = end_line.max(start_line).min(lines.len());
-
-    let mut content_lines: Vec<String> = Vec::new();
-    let mut budget = max_lines;
-    let mut slice_start_line = start_line;
-
-    if let (Some(_c), Some(t)) = (target_callable, target_type) {
-        let t_span = t.end_line.saturating_sub(t.start_line) + 1;
-        let c_span = end_line.saturating_sub(start_line) + 1;
-        if t.end_line < start_line && t_span + 1 + c_span <= budget {
-            for ln in t.start_line..=t.end_line.min(lines.len()) {
-                content_lines.push(format!("{ln}: {}", lines[ln - 1]));
-                budget = budget.saturating_sub(1);
-            }
-            content_lines.push("...".to_string());
-            budget = budget.saturating_sub(1);
-            slice_start_line = t.start_line.max(1).min(lines.len());
+    let (start_line, end_line) = (rs.max(1).min(lines.len()), re.max(rs.max(1).min(lines.len())).min(lines.len()));
+    let (mut content, mut budget, mut slice_start) = (Vec::new(), max_lines, start_line);
+    if let (Some(_), Some(t)) = (tc, tt) {
+        let (ts, cs) = (t.end_line.saturating_sub(t.start_line) + 1, end_line.saturating_sub(start_line) + 1);
+        if t.end_line < start_line && ts + 1 + cs <= budget {
+            for ln in t.start_line..=t.end_line.min(lines.len()) { content.push(format!("{ln}: {}", lines[ln - 1])); budget = budget.saturating_sub(1); }
+            content.push("...".into()); budget = budget.saturating_sub(1); slice_start = t.start_line.max(1).min(lines.len());
         } else if t.start_line < start_line && budget >= 2 {
-            // Compact type header line when full type doesn't fit in budget.
-            content_lines.push(format!("{}: {}", t.start_line, lines[t.start_line - 1]));
-            content_lines.push("...".to_string());
-            budget = budget.saturating_sub(2);
-            slice_start_line = t.start_line.max(1).min(lines.len());
+            content.push(format!("{}: {}", t.start_line, lines[t.start_line - 1]));
+            content.push("...".into()); budget = budget.saturating_sub(2); slice_start = t.start_line.max(1).min(lines.len());
         }
     }
-
     let final_end = end_line.min(start_line.saturating_add(budget.saturating_sub(1)));
-    for ln in start_line..=final_end.min(lines.len()) {
-        content_lines.push(format!("{ln}: {}", lines[ln - 1]));
-    }
-
+    for ln in start_line..=final_end.min(lines.len()) { content.push(format!("{ln}: {}", lines[ln - 1])); }
+    let norm = normalize_slashes(rel_path);
     let mut related_locations = Vec::new();
-    if let Some(c) = target_callable {
-        let norm_file = normalize_slashes(rel_path);
-        // Delta=1 same-struct field accessors in the same file.
-        if !c.touched_fields.is_empty() {
-            let touched: BTreeSet<&str> = c.touched_fields.iter().map(|s| s.as_str()).collect();
-            for acc in &parsed.field_accesses {
-                if touched.contains(acc.field.as_str())
-                    && acc.enclosing_callable.as_deref() != Some(c.name.as_str())
-                {
-                    let peer = acc.enclosing_callable.as_deref().unwrap_or("<module>");
-                    dedup_push(
-                        &mut related_locations,
-                        format!("{norm_file}:{} {peer} (field {})", acc.line, acc.field),
-                    );
-                }
-            }
+    if let Some(c) = tc {
+        let touched: BTreeSet<&str> = c.touched_fields.iter().map(String::as_str).collect();
+        for acc in parsed.field_accesses.iter().filter(|a| touched.contains(a.field.as_str()) && a.enclosing_callable.as_deref() != Some(c.name.as_str())) {
+            dedup_push(&mut related_locations, format!("{norm}:{} {} (field {})", acc.line, acc.enclosing_callable.as_deref().unwrap_or("<module>"), acc.field));
         }
-        // Symmetric lifecycle counterpart.
-        let counterparts = find_lifecycle_counterpart_name(&c.name);
-        for (_, alt_name) in counterparts {
-            if let Some(peer) = parsed
-                .callables
-                .iter()
-                .find(|p| p.name == alt_name && p.owner_type == c.owner_type)
-            {
-                dedup_push(
-                    &mut related_locations,
-                    format!(
-                        "{norm_file}:{} {} (lifecycle counterpart)",
-                        peer.start_line, peer.name
-                    ),
-                );
+        let lc_pairs = cfg.map(|c| c.lifecycle_pairs.as_slice()).unwrap_or(&[]);
+        for (_, alt) in find_lifecycle_counterparts_dir(&c.name, lc_pairs) {
+            if let Some(p) = parsed.callables.iter().find(|p| p.name == alt && p.owner_type == c.owner_type) {
+                dedup_push(&mut related_locations, format!("{norm}:{} {} (lifecycle counterpart)", p.start_line, p.name));
             }
         }
     }
-
-    Some(FocalSlice {
-        file: normalize_slashes(rel_path),
-        symbol,
-        start_line: slice_start_line,
-        end_line: final_end,
-        related_locations,
-        content: content_lines.join("\n"),
-    })
+    Some(FocalSlice { file: norm, symbol, start_line: slice_start, end_line: final_end, related_locations, content: content.join("\n") })
 }
 
 // --- Sibling backends & CG-02 deduplication ---
 
-fn is_backend_segment(seg: &str) -> bool {
-    let lower = seg.to_ascii_lowercase();
-    BACKEND_TOKENS.contains(&lower.as_str())
-        || lower.starts_with("board_")
-        || lower.starts_with("board-")
-        || lower.starts_with("arch_")
-        || lower.starts_with("plat_")
-        || lower.starts_with("port_")
-        || lower.starts_with("target_")
-        || lower.starts_with("soc_")
-        || lower.starts_with("mcu_")
-        || lower.starts_with("os_")
+fn has_token(list: &[String], defaults: &[&str], needle: &str) -> bool {
+    if list.is_empty() { defaults.contains(&needle) } else { list.iter().any(|t| t.eq_ignore_ascii_case(needle)) }
 }
 
-fn strip_backend_stem(file_name: &str) -> Option<(String, String)> {
+fn strip_backend_stem(file_name: &str, tokens: &[String]) -> Option<(String, String)> {
     let lower = file_name.to_ascii_lowercase();
-    let (stem, ext) = match lower.rsplit_once('.') {
-        Some((s, e)) => (s, e),
-        None => (lower.as_str(), ""),
-    };
-    // Handle *_osal_<backend>.h / *_pal_<backend>.c / *_<backend>.c
-    if let Some((prefix, last)) = stem.rsplit_once('_') {
-        if BACKEND_TOKENS.contains(&last) {
-            return Some((format!("{prefix}.{ext}"), last.to_string()));
-        }
+    let (stem, ext) = lower.rsplit_once('.').unwrap_or((lower.as_str(), ""));
+    if let Some((p, last)) = stem.rsplit_once('_').filter(|(_, l)| has_token(tokens, DEFAULT_BACKEND_TOKENS, l)) {
+        return Some((format!("{p}.{ext}"), last.to_string()));
     }
-    // Handle <backend>_foo.c
-    if let Some((first, rest)) = stem.split_once('_') {
-        if BACKEND_TOKENS.contains(&first) {
-            return Some((format!("{rest}.{ext}"), first.to_string()));
-        }
-    }
-    None
+    stem.split_once('_').filter(|(f, _)| has_token(tokens, DEFAULT_BACKEND_TOKENS, f)).map(|(f, r)| (format!("{r}.{ext}"), f.to_string()))
 }
 
 pub fn is_sibling_backend_peer(path_a: &str, path_b: &str) -> bool {
-    let norm_a = normalize_slashes(path_a).to_ascii_lowercase();
-    let norm_b = normalize_slashes(path_b).to_ascii_lowercase();
-    if norm_a == norm_b {
-        return false;
-    }
-    let segs_a: Vec<&str> = norm_a.split('/').filter(|s| !s.is_empty()).collect();
-    let segs_b: Vec<&str> = norm_b.split('/').filter(|s| !s.is_empty()).collect();
-    if segs_a.is_empty() || segs_b.is_empty() {
-        return false;
-    }
-    let file_a = segs_a[segs_a.len() - 1];
-    let file_b = segs_b[segs_b.len() - 1];
-    let dir_a = &segs_a[..segs_a.len() - 1];
-    let dir_b = &segs_b[..segs_b.len() - 1];
-
-    // Case 1: Same directory, matching stem with distinct backend suffix/prefix (e.g. foo_osal_win.h vs foo_osal_linux.h).
-    if dir_a == dir_b && file_a != file_b {
-        if let (Some((base_a, back_a)), Some((base_b, back_b))) =
-            (strip_backend_stem(file_a), strip_backend_stem(file_b))
-        {
-            if base_a == base_b && back_a != back_b {
-                return true;
-            }
-        }
-    }
-
-    // Case 2: Same directory depth, differ at exactly one directory segment representing sibling OS/board backend.
-    if dir_a.len() == dir_b.len() {
-        let same_file = file_a == file_b
-            || matches!(
-                (strip_backend_stem(file_a), strip_backend_stem(file_b)),
-                (Some((ba, _)), Some((bb, _))) if ba == bb
-            );
-        if same_file {
-            let diffs: Vec<usize> = (0..dir_a.len())
-                .filter(|&i| dir_a[i] != dir_b[i])
-                .collect();
-            if diffs.len() == 1 {
-                let d = diffs[0];
-                let sa = dir_a[d];
-                let sb = dir_b[d];
-                if is_backend_segment(sa) && is_backend_segment(sb) {
-                    return true;
-                }
-                if d > 0 && BACKEND_PARENT_DIRS.contains(&dir_a[d - 1]) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    is_sibling_backend_peer_with_config(path_a, path_b, &[], &[])
 }
 
-fn is_cg02_eligible_scope(scope: SymbolScope) -> bool {
-    matches!(scope, SymbolScope::FreeFunction | SymbolScope::InherentMethod)
+pub fn is_sibling_backend_peer_with_config(path_a: &str, path_b: &str, tokens: &[String], parents: &[String]) -> bool {
+    let (na, nb) = (normalize_slashes(path_a).to_ascii_lowercase(), normalize_slashes(path_b).to_ascii_lowercase());
+    let sa: Vec<&str> = na.split('/').filter(|s| !s.is_empty()).collect();
+    let sb: Vec<&str> = nb.split('/').filter(|s| !s.is_empty()).collect();
+    if na == nb || sa.is_empty() || sb.is_empty() { return false; }
+    let ((da, fa), (db, fb)) = ((&sa[..sa.len() - 1], sa[sa.len() - 1]), (&sb[..sb.len() - 1], sb[sb.len() - 1]));
+    if da == db && fa != fb {
+        return matches!((strip_backend_stem(fa, tokens), strip_backend_stem(fb, tokens)), (Some((ba, ka)), Some((bb, kb))) if ba == bb && ka != kb);
+    }
+    let same_file = fa == fb || matches!((strip_backend_stem(fa, tokens), strip_backend_stem(fb, tokens)), (Some((ba, _)), Some((bb, _))) if ba == bb);
+    if da.len() != db.len() || !same_file { return false; }
+    let diffs: Vec<usize> = (0..da.len()).filter(|&i| da[i] != db[i]).collect();
+    if diffs.len() != 1 { return false; }
+    let d = diffs[0];
+    let is_seg = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        has_token(tokens, DEFAULT_BACKEND_TOKENS, &l) || ["board_", "board-", "arch_", "plat_", "port_", "target_", "soc_", "mcu_", "os_"].iter().any(|p| l.starts_with(p))
+    };
+    (is_seg(da[d]) && is_seg(db[d])) || (d > 0 && has_token(parents, DEFAULT_BACKEND_PARENT_DIRS, da[d - 1]))
 }
 
 pub fn is_duplicate_symbol_pair(a: &CallableNode, b: &CallableNode) -> bool {
-    if a.name != b.name {
-        return false;
-    }
-    if a.file == b.file {
-        return false;
-    }
-    if a.lang.namespace_family() != b.lang.namespace_family() {
-        return false;
-    }
-    if !is_cg02_eligible_scope(a.scope) || !is_cg02_eligible_scope(b.scope) {
-        return false;
-    }
-    if a.name.len() < 6 {
-        return false;
-    }
-    if a.name.starts_with("__") && a.name.ends_with("__") {
-        return false;
-    }
-    if a.name.starts_with("test_") || a.is_test || b.is_test {
-        return false;
-    }
-    if is_test_path(&a.file) || is_test_path(&b.file) {
-        return false;
-    }
-    if a.lang == Lang::Python && a.name.starts_with('_') {
-        return false;
-    }
-    if a.is_thin_field_delegation || b.is_thin_field_delegation {
+    is_duplicate_symbol_pair_with_config(a, b, None)
+}
+
+pub fn is_duplicate_symbol_pair_with_config(a: &CallableNode, b: &CallableNode, cfg: Option<&TriageConfig>) -> bool {
+    let ok_scope = |s| matches!(s, SymbolScope::FreeFunction | SymbolScope::InherentMethod);
+    if a.name != b.name || a.file == b.file || a.lang.namespace_family() != b.lang.namespace_family()
+        || !ok_scope(a.scope) || !ok_scope(b.scope) || a.name.len() < 6 || a.name == "run_cli"
+        || (a.name.starts_with("__") && a.name.ends_with("__")) || a.name.starts_with("test_")
+        || a.is_test || b.is_test || is_test_path(&a.file) || is_test_path(&b.file)
+        || (a.lang == Lang::Python && a.name.starts_with('_'))
+        || a.is_thin_field_delegation || b.is_thin_field_delegation
+        || (a.lang == Lang::Rust && a.scope == SymbolScope::FreeFunction && (!a.is_pub || !b.is_pub))
+        || (matches!(a.lang, Lang::C | Lang::Cpp) && (a.is_static || b.is_static))
+    {
         return false;
     }
     if a.scope == SymbolScope::InherentMethod || b.scope == SymbolScope::InherentMethod {
-        if a.scope != SymbolScope::InherentMethod || b.scope != SymbolScope::InherentMethod {
-            return false;
-        }
-        if a.owner_type.is_none() || b.owner_type.is_none() || a.owner_type == b.owner_type {
-            return false;
-        }
-        if a.param_count != b.param_count {
-            return false;
-        }
-        if !a.calls.contains(&a.name) || !b.calls.contains(&b.name) {
-            return false;
-        }
-        if a.touched_fields.is_empty() || b.touched_fields.is_empty() {
-            return false;
-        }
+        let valid = a.scope == SymbolScope::InherentMethod && b.scope == SymbolScope::InherentMethod
+            && a.owner_type.is_some() && b.owner_type.is_some() && a.owner_type != b.owner_type
+            && a.param_count == b.param_count && a.calls.contains(&a.name) && b.calls.contains(&b.name)
+            && !a.touched_fields.is_empty() && !b.touched_fields.is_empty();
+        if !valid { return false; }
     }
-    if matches!(a.lang, Lang::C | Lang::Cpp) && a.file != b.file && (a.is_static || b.is_static) {
-        return false;
-    }
-    if is_sibling_backend_peer(&a.file, &b.file) {
-        return false;
-    }
-    true
+    let (tokens, parents) = cfg.map(|c| (c.backend_tokens.as_slice(), c.backend_parent_dirs.as_slice())).unwrap_or((&[], &[]));
+    !is_sibling_backend_peer_with_config(&a.file, &b.file, tokens, parents)
 }
 
-pub fn detect_cg02_duplicates(
-    files: &[ParsedFile],
-    boilerplate: &[String],
-) -> Vec<(String, String, String)> {
-    let bp_set: BTreeSet<&str> = boilerplate.iter().map(|s| s.as_str()).collect();
+pub fn detect_cg02_duplicates(files: &[ParsedFile], boilerplate: &[String]) -> Vec<(String, String, String)> {
+    detect_cg02_duplicates_inner(files, boilerplate, None)
+}
+
+pub fn detect_cg02_duplicates_with_config(files: &[ParsedFile], cfg: &TriageConfig) -> Vec<(String, String, String)> {
+    detect_cg02_duplicates_inner(files, &cfg.boilerplate_symbols, Some(cfg))
+}
+
+fn detect_cg02_duplicates_inner(files: &[ParsedFile], boilerplate: &[String], cfg: Option<&TriageConfig>) -> Vec<(String, String, String)> {
+    let bp: BTreeSet<&str> = boilerplate.iter().map(String::as_str).collect();
     let mut by_name: BTreeMap<&str, Vec<&CallableNode>> = BTreeMap::new();
-    for f in files {
-        for c in &f.callables {
-            if !is_cg02_eligible_scope(c.scope) || bp_set.contains(c.name.as_str()) {
-                continue;
-            }
+    for c in files.iter().flat_map(|f| f.callables.iter()) {
+        if matches!(c.scope, SymbolScope::FreeFunction | SymbolScope::InherentMethod) && !bp.contains(c.name.as_str()) {
             by_name.entry(c.name.as_str()).or_default().push(c);
         }
     }
-
-    let mut seen = BTreeSet::new();
-    let mut dups = Vec::new();
+    let (mut seen, mut dups) = (BTreeSet::new(), Vec::new());
     for (name, list) in by_name {
-        if list.len() < 2 {
-            continue;
-        }
         for i in 0..list.len() {
             for j in (i + 1)..list.len() {
-                if is_duplicate_symbol_pair(list[i], list[j]) {
-                    let loc_a = format!("{}:{}", list[i].file, list[i].start_line);
-                    let loc_b = format!("{}:{}", list[j].file, list[j].start_line);
-                    let (first, second) = if loc_a <= loc_b {
-                        (loc_a, loc_b)
-                    } else {
-                        (loc_b, loc_a)
-                    };
-                    if seen.insert((name.to_string(), first.clone(), second.clone())) {
-                        dups.push((name.to_string(), first, second));
-                    }
-                }
+                if !is_duplicate_symbol_pair_with_config(list[i], list[j], cfg) { continue; }
+                let (la, lb) = (format!("{}:{}", list[i].file, list[i].start_line), format!("{}:{}", list[j].file, list[j].start_line));
+                let key = if la <= lb { (name.to_string(), la, lb) } else { (name.to_string(), lb, la) };
+                if seen.insert(key.clone()) { dups.push(key); }
             }
         }
     }
     dups
-}
-
-// --- Shell clause parser (tree-sitter-bash + PowerShell/cmd/WSL recursion) ---
-
-pub fn parse_shell_clauses(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    split_shell_recursive(command, &mut out, 0);
-    out
-}
-
-fn has_word_token_ci(raw: &str, needle: &str) -> bool {
-    raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .any(|tok| tok.eq_ignore_ascii_case(needle))
-}
-
-fn has_git_and_commit_tokens(raw: &str) -> bool {
-    has_word_token_ci(raw, "git") && has_word_token_ci(raw, "commit")
-}
-
-fn is_standalone_git_commit_clause(clause: &str) -> bool {
-    let tokens = tokenize_shell_spans(clause);
-    if tokens.is_empty() {
-        return false;
-    }
-    let exe = tokens[0]
-        .2
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&tokens[0].2)
-        .to_ascii_lowercase();
-    if !matches!(exe.as_str(), "git" | "git.exe") {
-        return false;
-    }
-    let mut ti = 1usize;
-    while ti < tokens.len() {
-        let t = tokens[ti].2.as_str();
-        if matches!(
-            t,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
-        ) {
-            ti += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            ti += 1;
-            continue;
-        }
-        return t.eq_ignore_ascii_case("commit");
-    }
-    false
-}
-
-fn after_quote_is_sep(chars: &[char], idx: usize, brace_depth: usize, paren_depth: usize) -> bool {
-    let mut j = idx;
-    while j < chars.len() && matches!(chars[j], ' ' | '\t') {
-        j += 1;
-    }
-    if j >= chars.len() {
-        return true;
-    }
-    match chars[j] {
-        ';' | '|' | '\n' | '\r' => true,
-        '&' => chars.get(j + 1) == Some(&'&'),
-        ')' => paren_depth > 0,
-        '}' => brace_depth > 0,
-        _ => false,
-    }
-}
-
-fn split_top_level_clauses(input: &str) -> (Vec<(String, bool)>, bool) {
-    let chars: Vec<char> = input.chars().collect();
-    let mut clauses = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut saw_escaped_quote_in_double = false;
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut preceded_by_pipe = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    cur.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                if chars[i + 1] == '"' {
-                    cur.push('"');
-                    if !saw_escaped_quote_in_double
-                        && after_quote_is_sep(&chars, i + 2, brace_depth, paren_depth)
-                    {
-                        in_double = false;
-                    } else {
-                        saw_escaped_quote_in_double = true;
-                    }
-                    i += 2;
-                    continue;
-                }
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == '`' && i + 1 < chars.len() {
-                cur.push(chars[i + 1]);
-                if chars[i + 1] == '"' {
-                    saw_escaped_quote_in_double = true;
-                }
-                i += 2;
-                continue;
-            }
-            if ch == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '#' if brace_depth == 0
-                && paren_depth == 0
-                && (cur.is_empty()
-                    || cur.ends_with(|c: char| {
-                        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | '{')
-                    })) =>
-            {
-                while i < chars.len() && !matches!(chars[i], '\n' | '\r') {
-                    i += 1;
-                }
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(ch);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                saw_escaped_quote_in_double = false;
-                cur.push(ch);
-                i += 1;
-            }
-            '{' => {
-                brace_depth += 1;
-                cur.push(ch);
-                i += 1;
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                cur.push(ch);
-                i += 1;
-            }
-            '(' => {
-                paren_depth += 1;
-                cur.push(ch);
-                i += 1;
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-                i += 1;
-            }
-            ';' | '\n' | '\r' if brace_depth == 0 && paren_depth == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    clauses.push((t.to_string(), preceded_by_pipe));
-                }
-                cur.clear();
-                preceded_by_pipe = false;
-                i += 1;
-            }
-            '&' if brace_depth == 0 && paren_depth == 0 => {
-                if i + 1 < chars.len() && chars[i + 1] == '&' {
-                    let t = cur.trim();
-                    if !t.is_empty() {
-                        clauses.push((t.to_string(), preceded_by_pipe));
-                    }
-                    cur.clear();
-                    preceded_by_pipe = false;
-                    i += 2;
-                } else {
-                    cur.push(ch);
-                    i += 1;
-                }
-            }
-            '|' if brace_depth == 0 && paren_depth == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    clauses.push((t.to_string(), preceded_by_pipe));
-                }
-                cur.clear();
-                if i + 1 < chars.len() && chars[i + 1] == '|' {
-                    preceded_by_pipe = false;
-                    i += 2;
-                } else {
-                    preceded_by_pipe = true;
-                    i += 1;
-                }
-            }
-            _ => {
-                cur.push(ch);
-                i += 1;
-            }
-        }
-    }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        clauses.push((tail.to_string(), preceded_by_pipe));
-    }
-    (clauses, in_single || in_double)
-}
-
-fn strip_matching_quotes(s: &str) -> &str {
-    let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
-}
-
-fn tokenize_shell_spans(clause: &str) -> Vec<(usize, usize, String)> {
-    let chars: Vec<char> = clause.chars().collect();
-    let mut i = 0usize;
-    let mut tokens: Vec<(usize, usize, String)> = Vec::new();
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() {
-            break;
-        }
-        let start = i;
-        let mut buf = String::new();
-        if chars[i] == '\'' {
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        buf.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                buf.push(chars[i]);
-                i += 1;
-            }
-        } else if chars[i] == '"' {
-            let mut saw_escaped_quote = false;
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\\') {
-                    if chars[i + 1] == '"'
-                        && !saw_escaped_quote
-                        && (i + 2 >= chars.len() || chars[i + 2].is_whitespace())
-                    {
-                        buf.push('\\');
-                        i += 2;
-                        break;
-                    }
-                    if chars[i + 1] == '"' {
-                        saw_escaped_quote = true;
-                    }
-                    buf.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '`' && i + 1 < chars.len() {
-                    if chars[i + 1] == '"' {
-                        saw_escaped_quote = true;
-                    }
-                    buf.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '"' {
-                    i += 1;
-                    break;
-                }
-                buf.push(chars[i]);
-                i += 1;
-            }
-        } else {
-            while i < chars.len() && !chars[i].is_whitespace() {
-                buf.push(chars[i]);
-                i += 1;
-            }
-        }
-        tokens.push((start, i, buf));
-    }
-    tokens
-}
-
-fn tokenize_shell_flag_value(
-    clause: &str,
-    exes: &[&str],
-    flags: &[&str],
-) -> Option<(Option<String>, String)> {
-    let chars: Vec<char> = clause.chars().collect();
-    let tokens = tokenize_shell_spans(clause);
-    if tokens.len() < 3 {
-        return None;
-    }
-    let exe_leaf = tokens[0]
-        .2
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&tokens[0].2)
-        .to_ascii_lowercase();
-    if !exes.contains(&exe_leaf.as_str()) {
-        return None;
-    }
-    let mut workdir: Option<String> = None;
-    for ti in 1..tokens.len().saturating_sub(1) {
-        let fl = tokens[ti].2.to_ascii_lowercase();
-        if matches!(fl.as_str(), "-workingdirectory" | "-wd") {
-            workdir = Some(tokens[ti + 1].2.clone());
-            continue;
-        }
-        if flags.contains(&fl.as_str()) {
-            let arg_tok = &tokens[ti + 1];
-            let raw_first_char = chars.get(arg_tok.0).copied();
-            let inner = if matches!(raw_first_char, Some('"' | '\'')) {
-                arg_tok.2.clone()
-            } else {
-                let rest: String = chars[arg_tok.0..].iter().collect();
-                strip_matching_quotes(&rest).to_string()
-            };
-            return Some((workdir, inner));
-        }
-    }
-    None
-}
-
-fn tokenize_first_arg_after_flag(cmd: &str, exes: &[&str], flags: &[&str]) -> Option<String> {
-    tokenize_shell_flag_value(cmd, exes, flags).map(|(_, inner)| inner)
-}
-
-fn is_dynamic_powershell_invocation(clause: &str, preceded_by_pipe: bool) -> bool {
-    let tokens = tokenize_shell_spans(clause);
-    if tokens.is_empty() {
-        return false;
-    }
-    let first = tokens[0].2.to_ascii_lowercase();
-    if matches!(first.as_str(), "invoke-expression" | "iex")
-        && (tokens.len() >= 2 || preceded_by_pipe)
-    {
-        return true;
-    }
-    let exe_leaf = first.rsplit(['/', '\\']).next().unwrap_or(&first);
-    if matches!(
-        exe_leaf,
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
-    ) {
-        for ti in 1..tokens.len().saturating_sub(1) {
-            let fl = tokens[ti].2.to_ascii_lowercase();
-            if matches!(fl.as_str(), "-encodedcommand" | "-enc" | "-ec")
-                && !tokens[ti + 1].2.is_empty()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn tokenize_wsl_wrapper(clause: &str) -> Option<(Option<String>, String)> {
-    let chars: Vec<char> = clause.chars().collect();
-    let tokens = tokenize_shell_spans(clause);
-    if tokens.len() < 2 {
-        return None;
-    }
-    let exe_leaf = tokens[0]
-        .2
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&tokens[0].2)
-        .to_ascii_lowercase();
-    if !matches!(exe_leaf.as_str(), "wsl" | "wsl.exe") {
-        return None;
-    }
-    let mut workdir: Option<String> = None;
-    let mut ti = 1usize;
-    while ti < tokens.len() {
-        let fl = tokens[ti].2.to_ascii_lowercase();
-        match fl.as_str() {
-            "--distribution" | "-d" | "--user" | "-u" | "--shell-type" => {
-                if ti + 1 >= tokens.len() {
-                    return None;
-                }
-                ti += 2;
-            }
-            "--cd" => {
-                if ti + 1 >= tokens.len() {
-                    return None;
-                }
-                workdir = Some(tokens[ti + 1].2.clone());
-                ti += 2;
-            }
-            "--" | "-e" | "--exec" => {
-                ti += 1;
-                break;
-            }
-            s if s.starts_with('-') => return None,
-            _ => break,
-        }
-    }
-    if ti >= tokens.len() {
-        return None;
-    }
-    let inner: String = chars[tokens[ti].0..].iter().collect();
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some((workdir, trimmed.to_string()))
-    }
-}
-
-fn find_matching_delim(chars: &[char], start: usize, open: char, close: char) -> Option<usize> {
-    if chars.get(start).copied() != Some(open) {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = start;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            if ch == '\'' {
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if (ch == '\\' || ch == '`') && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if ch == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            c if c == open => depth += 1,
-            c if c == close => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn extract_subexprs(s: &str, out: &mut Vec<String>) {
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0usize;
-    while i + 1 < chars.len() {
-        if chars[i] == '$' && chars[i + 1] == '(' {
-            if let Some(end) = find_matching_delim(&chars, i + 1, '(', ')') {
-                let inner: String = chars[i + 2..end].iter().collect();
-                if !inner.trim().is_empty() {
-                    out.push(inner.trim().to_string());
-                }
-                i = end + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-fn unwrap_powershell_control_flow(s: &str) -> Option<Vec<String>> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut pos = 0usize;
-    let mut extracted = Vec::new();
-    loop {
-        while pos < chars.len() && chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        if pos >= chars.len() {
-            break;
-        }
-        let kw_start = pos;
-        while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
-            pos += 1;
-        }
-        if pos == kw_start {
-            return None;
-        }
-        let kw: String = chars[kw_start..pos]
-            .iter()
-            .collect::<String>()
-            .to_ascii_lowercase();
-        while pos < chars.len() && chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        match kw.as_str() {
-            "if" | "elseif" | "foreach" | "while" => {
-                let paren_end = find_matching_delim(&chars, pos, '(', ')')?;
-                let cond: String = chars[pos + 1..paren_end].iter().collect();
-                extract_subexprs(&cond, &mut extracted);
-                pos = paren_end + 1;
-                while pos < chars.len() && chars[pos].is_whitespace() {
-                    pos += 1;
-                }
-                let brace_end = find_matching_delim(&chars, pos, '{', '}')?;
-                let body: String = chars[pos + 1..brace_end].iter().collect();
-                if !body.trim().is_empty() {
-                    extracted.push(body.trim().to_string());
-                }
-                pos = brace_end + 1;
-            }
-            "catch" => {
-                if chars.get(pos) == Some(&'[') {
-                    let br_end = find_matching_delim(&chars, pos, '[', ']')?;
-                    pos = br_end + 1;
-                    while pos < chars.len() && chars[pos].is_whitespace() {
-                        pos += 1;
-                    }
-                }
-                let brace_end = find_matching_delim(&chars, pos, '{', '}')?;
-                let body: String = chars[pos + 1..brace_end].iter().collect();
-                if !body.trim().is_empty() {
-                    extracted.push(body.trim().to_string());
-                }
-                pos = brace_end + 1;
-            }
-            "else" | "finally" | "try" => {
-                let brace_end = find_matching_delim(&chars, pos, '{', '}')?;
-                let body: String = chars[pos + 1..brace_end].iter().collect();
-                if !body.trim().is_empty() {
-                    extracted.push(body.trim().to_string());
-                }
-                pos = brace_end + 1;
-            }
-            _ => return None,
-        }
-    }
-    if extracted.is_empty() {
-        None
-    } else {
-        Some(extracted)
-    }
-}
-
-fn unwrap_powershell_void_or_subexpr(s: &str) -> Option<String> {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() >= 3 && chars[0] == '$' && chars[1] == '(' {
-        let end = find_matching_delim(&chars, 1, '(', ')')?;
-        if end + 1 == chars.len() {
-            let inner: String = chars[2..end].iter().collect();
-            return Some(inner.trim().to_string());
-        }
-    }
-    if chars.first() == Some(&'[') {
-        let br_end = find_matching_delim(&chars, 0, '[', ']')?;
-        let ty: String = chars[1..br_end].iter().collect();
-        if ty.eq_ignore_ascii_case("void") {
-            let mut p = br_end + 1;
-            while p < chars.len() && chars[p].is_whitespace() {
-                p += 1;
-            }
-            let paren_end = find_matching_delim(&chars, p, '(', ')')?;
-            if paren_end + 1 == chars.len() {
-                let inner: String = chars[p + 1..paren_end].iter().collect();
-                return Some(inner.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-fn unwrap_powershell_var_assign(s: &str) -> Option<String> {
-    let rest = s.strip_prefix('$')?;
-    let name_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':')
-        .count();
-    if name_len == 0 {
-        return None;
-    }
-    let after_name = rest[name_len..].trim_start();
-    let after_eq = after_name.strip_prefix('=')?;
-    if after_eq.starts_with('=') {
-        return None;
-    }
-    let rhs = after_eq.trim();
-    if rhs.is_empty() {
-        None
-    } else {
-        Some(rhs.to_string())
-    }
-}
-
-fn unwrap_powershell_call_quoted_exe(s: &str) -> Option<String> {
-    let after_amp = s.strip_prefix('&')?.trim_start();
-    let quote = after_amp.chars().next()?;
-    if !matches!(quote, '"' | '\'') {
-        return None;
-    }
-    let chars: Vec<char> = after_amp.chars().collect();
-    let mut i = 1usize;
-    let mut exe = String::new();
-    while i < chars.len() {
-        if chars[i] == quote {
-            i += 1;
-            break;
-        }
-        exe.push(chars[i]);
-        i += 1;
-    }
-    if i > chars.len() || exe.is_empty() {
-        return None;
-    }
-    let rest: String = chars[i..].iter().collect();
-    let exe_out = if exe.chars().any(char::is_whitespace) {
-        format!("\"{exe}\"")
-    } else {
-        exe
-    };
-    let tail = rest.trim();
-    if tail.is_empty() {
-        Some(exe_out)
-    } else {
-        Some(format!("{exe_out} {tail}"))
-    }
-}
-
-fn collect_bash_clauses(node: Node, src: &str, out: &mut Vec<String>) {
-    match node.kind() {
-        "subshell" => {
-            out.push("\0AGY_SUBSHELL_BEGIN".to_string());
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                collect_bash_clauses(ch, src, out);
-            }
-            out.push("\0AGY_SUBSHELL_END".to_string());
-        }
-        "program" | "list" | "pipeline" | "compound_statement" => {
-            let mut cursor = node.walk();
-            for ch in node.named_children(&mut cursor) {
-                collect_bash_clauses(ch, src, out);
-            }
-        }
-        _ => {
-            let txt = node_text(node, src).trim();
-            if !txt.is_empty() {
-                out.push(txt.to_string());
-            }
-        }
-    }
-}
-
-fn split_shell_recursive(cmd: &str, out: &mut Vec<String>, depth: usize) {
-    if depth > 8 {
-        out.push("\0AGY_DEPTH_OVERFLOW".to_string());
-        return;
-    }
-
-    let (clauses, unbalanced_quote) = split_top_level_clauses(cmd);
-    if unbalanced_quote && has_git_and_commit_tokens(cmd) {
-        out.push("\0AGY_UNPARSED_GIT_COMMIT".to_string());
-        return;
-    }
-
-    for (clause, preceded_by_pipe) in clauses {
-        let trimmed = clause.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // PowerShell scriptblock: & { ... } or { ... }
-        let sb_candidate = trimmed
-            .strip_prefix('&')
-            .map(|r| r.trim())
-            .unwrap_or(trimmed);
-        if sb_candidate.starts_with('{') && sb_candidate.ends_with('}') && sb_candidate.len() >= 2 {
-            let inner = &sb_candidate[1..sb_candidate.len() - 1];
-            split_shell_recursive(inner, out, depth + 1);
-            continue;
-        }
-        // Dynamic execution fail-closed markers (Invoke-Expression/iex or -EncodedCommand/-enc/-ec)
-        if is_dynamic_powershell_invocation(trimmed, preceded_by_pipe) {
-            out.push("\0AGY_DYNAMIC_COMMIT".to_string());
-            continue;
-        }
-        // PowerShell -Command / -c (preserve -WorkingDirectory inside isolated scope)
-        if let Some((wd, inner)) = tokenize_shell_flag_value(
-            trimmed,
-            &["pwsh", "pwsh.exe", "powershell", "powershell.exe"],
-            &["-c", "-command", "-cmd"],
-        ) {
-            out.push("\0AGY_SUBSHELL_BEGIN".to_string());
-            if let Some(dir) = wd {
-                let norm = dir.replace('\\', "/");
-                out.push(format!("Set-Location \"{norm}\""));
-            }
-            split_shell_recursive(&inner, out, depth + 1);
-            out.push("\0AGY_SUBSHELL_END".to_string());
-            continue;
-        }
-        // cmd /c
-        if let Some(inner) =
-            tokenize_first_arg_after_flag(trimmed, &["cmd", "cmd.exe"], &["/c", "/k"])
-        {
-            split_shell_recursive(&inner, out, depth + 1);
-            continue;
-        }
-        // wsl [--distribution|-d] [--user|-u] [--cd] [--|-e|--exec] <inner...>
-        if let Some((wd, inner)) = tokenize_wsl_wrapper(trimmed) {
-            if let Some(dir) = wd {
-                let norm = dir.replace('\\', "/");
-                out.push("\0AGY_SUBSHELL_BEGIN".to_string());
-                out.push(format!("Set-Location \"{norm}\""));
-                split_shell_recursive(&inner, out, depth + 1);
-                out.push("\0AGY_SUBSHELL_END".to_string());
-            } else {
-                split_shell_recursive(&inner, out, depth + 1);
-            }
-            continue;
-        }
-        // bash / sh -c (parsed via tree-sitter-bash)
-        if let Some(inner) = tokenize_first_arg_after_flag(
-            trimmed,
-            &["bash", "sh", "bash.exe", "sh.exe", "zsh"],
-            &["-c", "-lc"],
-        ) {
-            let mut parser = Parser::new();
-            if parser.set_language(&ts_language(Lang::Bash)).is_ok() {
-                if let Some(tree) = parser.parse(&inner, None) {
-                    if !tree.root_node().has_error() {
-                        let mut leaves = Vec::new();
-                        collect_bash_clauses(tree.root_node(), &inner, &mut leaves);
-                        if !leaves.is_empty() {
-                            for leaf in leaves {
-                                split_shell_recursive(&leaf, out, depth + 1);
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            split_shell_recursive(&inner, out, depth + 1);
-            continue;
-        }
-        // PowerShell control-flow blocks: if/elseif/else/try/catch/finally/foreach/while
-        if let Some(bodies) = unwrap_powershell_control_flow(trimmed) {
-            for body in bodies {
-                split_shell_recursive(&body, out, depth + 1);
-            }
-            continue;
-        }
-        // PowerShell [void](...) and $(...)
-        if let Some(inner) = unwrap_powershell_void_or_subexpr(trimmed) {
-            split_shell_recursive(&inner, out, depth + 1);
-            continue;
-        }
-        // PowerShell $var = <rhs>
-        if let Some(rhs) = unwrap_powershell_var_assign(trimmed) {
-            split_shell_recursive(&rhs, out, depth + 1);
-            continue;
-        }
-        // PowerShell &"git" ... / & 'git' ...
-        if let Some(stripped) = unwrap_powershell_call_quoted_exe(trimmed) {
-            split_shell_recursive(&stripped, out, depth + 1);
-            continue;
-        }
-        // Standalone bash clause refinement via tree-sitter-bash when it has compound sub-nodes.
-        let mut bash_has_error = false;
-        let mut parser = Parser::new();
-        if parser.set_language(&ts_language(Lang::Bash)).is_ok() {
-            if let Some(tree) = parser.parse(trimmed, None) {
-                let root = tree.root_node();
-                bash_has_error = root.has_error();
-                if !bash_has_error {
-                    let mut leaves = Vec::new();
-                    collect_bash_clauses(root, trimmed, &mut leaves);
-                    if leaves.len() > 1 {
-                        for leaf in leaves {
-                            split_shell_recursive(&leaf, out, depth + 1);
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        if bash_has_error
-            && has_git_and_commit_tokens(trimmed)
-            && !is_standalone_git_commit_clause(trimmed)
-        {
-            out.push("\0AGY_UNPARSED_GIT_COMMIT".to_string());
-            continue;
-        }
-        out.push(trimmed.to_string());
-    }
 }

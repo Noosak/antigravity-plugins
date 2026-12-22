@@ -36,10 +36,16 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
   `config/coarse_routes.toml` with repository-local `.agy.toml` overrides.
   Weight context by graph distance, field peers, and lifecycle pairs so plugins
   never hardcode repository-specific paths.
-- **Four-step mechanical anti-sycophancy loop**: Inspect diffs before commit to
-  catch four appeasement patterns: lint gags, error swallows, assertion weakening,
-  and shallow splits.
-  Fix root causes instead of silencing checks or shrinking assertions.
+- **Machine-native verification records**: Emit compact machine JSON summaries
+  and `stamp.json` receipts instead of prose tables or HTML reports.
+- **Four-step mechanical anti-sycophancy loop**: Run `[PREMISE_FALSIFIED]` premise
+  checks, block commits on `unresolved_appeasements` in `stamp.json`, and flag
+  `[CO_MUTATED_CONTRACT]` edits that loosen tests or formal specs alongside code.
+  Feed isolated reviewers sharded `<= 6 KB` output via `--audit-pack --shard <id>`.
+- **Declarative `.scm` rules and `.agy.toml` overrides**: Author `scope = "loop_or_hot"`
+  rules in `config/queries/*.scm` and `config/triage_rules.toml`.
+  Configure repository-local `hot_paths`, `disable_rules`, and `allow_appeasements`
+  inside `.agy.toml`.
 - **Cognitive locality and focal projection**: Measure per-callable nesting depth,
   disconnected state islands, scattered type methods, and deduplicated arity
   instead of enforcing mechanical 800-line or 1200-line file-size hard fails.
@@ -48,14 +54,17 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
 
 ## Self-Maintenance and Self-Update Lifecycle
 
-- **Immutable dual-OS launcher cache**: `bin/agy-gate-run` and
-  `bin/agy-gate-run.cmd` key compiled binaries by `.src_hash` so Windows and
-  POSIX hosts rebuild automatically when `tools/agy-gate` sources change.
+- **Immutable launcher cache and prebuilt fallback**: `bin/agy-gate-run` and
+  `bin/agy-gate-run.cmd` resolve binaries by `.src_hash`.
+  On a cache miss, they check `$AGY_GATE_PREBUILT_DIR` and `bin/prebuilt/` before
+  building from source with `cargo`.
+  If neither prebuilt nor `cargo` is available, they fail closed with
+  `[BLOCKED_MISSING_PREREQ]` and exit `2`.
   Run `self-sync --update-hash` after engine edits so `.src_hash` updates only
   after the release build and binary install succeed.
 - **Pre-commit query and canary self-check**: Superproject commits run
-  `plugin-verify --superproject` to compile all `config/queries/*.scm` files
-  and run paired positive and benign controls in `config/canaries/core_gates.toml`.
+  `plugin-verify --superproject` to compile and validate all `config/queries/*.scm`
+  captures plus paired positive and benign controls in `config/canaries/core_gates.toml`.
   This keeps 100% recall and zero false positives across engine changes.
 - **Transition verifier shim**: `scripts/_plugin_verifier.py` is a thin
   forwarding shim kept strictly until Stage 2 migrates child
@@ -68,8 +77,8 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
   3. Put external spec and errata pointers into `kb_providers.json`.
   4. Put semantic judgment and stop boundaries into `SKILL.md` with
      `1-In, 1-Out` replacement.
-- **Plugin SPI roadmap**: Stage 2 introduces per-plugin `agy_plugin.toml` manifests
-  paired with `agy-gate plugin-audit` coupling checks.
+- **Plugin SPI auto-discovery**: Per-plugin `*/agy_plugin.toml` manifests supply
+  SPI routes for auto-discovery alongside `agy-gate plugin-audit` coupling checks.
   Stage 1 keeps all 9 child submodules untouched while parent tooling stabilizes.
 
 ## Context-Budget and Portability Rules

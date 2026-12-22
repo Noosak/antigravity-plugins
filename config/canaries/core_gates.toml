@@ -665,40 +665,65 @@ def probe(port):
 """
 
 [[cases]]
-id = "shell-echo-string-benign"
-pair_id = "shell-clause-parsing"
-category = "shell_clauses"
+id = "hook-commit-echo-benign"
+pair_id = "hook-commit-intent"
+category = "hook_commit"
 gate = "CG-18"
 kind = "shell"
 lang = "bash"
 filename = "hook_command.sh"
 expect_hit = false
-description = "A quoted echo literal mentioning git commit is not an executed commit clause."
-snippet = """echo "cd host; git commit -m x" """
+description = "A quoted echo literal mentioning git commit is not a real commit command."
+snippet = 'echo "git commit"'
 
 [[cases]]
-id = "shell-pwsh-nested-positive"
-pair_id = "shell-clause-parsing"
-category = "shell_clauses"
+id = "hook-commit-grep-benign"
+pair_id = "hook-commit-intent"
+category = "hook_commit"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = false
+description = "Searching commit history with git log --grep is not a git commit."
+snippet = 'git log --grep="git commit"'
+
+[[cases]]
+id = "hook-commit-pwsh-positive"
+pair_id = "hook-commit-intent"
+category = "hook_commit"
 gate = "CG-18"
 kind = "shell"
 lang = "bash"
 filename = "hook_command.sh"
 expect_hit = true
-description = "Nested pwsh -Command clause resolves target repo host before git commit."
-snippet = """pwsh -Command "cd host; git commit -m x" """
+description = "Nested pwsh -Command script block running git commit triggers hook commit intent."
+snippet = 'pwsh -Command "if ($true) { git commit -m x }"'
 
 [[cases]]
-id = "shell-scriptblock-positive"
-pair_id = "shell-clause-parsing"
-category = "shell_clauses"
+id = "hook-commit-noverify-positive"
+pair_id = "hook-commit-intent"
+category = "hook_commit"
 gate = "CG-18"
 kind = "shell"
 lang = "bash"
 filename = "hook_command.sh"
 expect_hit = true
-description = "PowerShell script-block clause resolves target repo term before git commit."
-snippet = """& { cd term; git commit -m y }"""
+expect_no_verify = true
+description = "Bypassing git hooks via --no-verify sets both is_commit and has_no_verify."
+snippet = 'git commit --no-verify -m x'
+
+[[cases]]
+id = "hook-commit-win-cd-positive"
+pair_id = "hook-commit-intent"
+category = "hook_commit"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = true
+description = "Windows cd with trailing backslash inside double quotes before git commit triggers intent."
+snippet = 'cd "R:\dir\"; git commit -m x'
 
 [[cases]]
 id = "formal-smt2-weakening-benign"
@@ -775,7 +800,7 @@ kind = "diff"
 lang = "cfg"
 filename = "formal/Lease.cfg"
 expect_hit = true
-description = "Removing a TLC INVARIANT or disabling deadlock checking weakens the .cfg contract."
+description = "Disabling deadlock checking while preserving INVARIANT Safety weakens the .cfg contract."
 before = """
 SPECIFICATION Spec
 INVARIANT Safety
@@ -783,6 +808,7 @@ CHECK_DEADLOCK TRUE
 """
 after = """
 SPECIFICATION Spec
+INVARIANT Safety
 CHECK_DEADLOCK FALSE
 """
 
@@ -998,5 +1024,43 @@ description = "xQueueReceive with brittle pdMS_TO_TICKS(10) triggers CG-13 short
 snippet = """
 int wait_msg(void *q, void *out) {
     return xQueueReceive(q, out, pdMS_TO_TICKS(10));
+}
+"""
+
+[[cases]]
+id = "rust-loop-alloc-benign"
+pair_id = "rust-loop-alloc"
+category = "loop_alloc"
+gate = "CG-10"
+kind = "source"
+lang = "rust"
+filename = "src/buf.rs"
+expect_hit = false
+description = "Cold Vec::new() allocation outside loops and hot functions passes CG-10."
+snippet = """
+pub fn init_buffer() -> Vec<u8> {
+    Vec::new()
+}
+"""
+
+[[cases]]
+id = "rust-loop-alloc-positive"
+pair_id = "rust-loop-alloc"
+category = "loop_alloc"
+gate = "CG-10"
+kind = "source"
+lang = "rust"
+filename = "src/buf.rs"
+expect_hit = true
+description = "Allocating Vec::new() inside a for loop triggers CG-10 with in_loop_or_hot."
+snippet = """
+pub fn process_items(items: &[u8]) -> usize {
+    let mut total = 0;
+    for _item in items {
+        let mut scratch = Vec::new();
+        scratch.push(1u8);
+        total += scratch.len();
+    }
+    total
 }
 """

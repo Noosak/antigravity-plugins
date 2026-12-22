@@ -1,5 +1,6 @@
 use crate::cst;
 use crate::formal::{find_in_path, win_to_wsl_path};
+use crate::plugin_maint::parse_flag_val as parse_flag_value;
 use crate::types::{ArchGatesConfig, ArchLayerSpec, Lang, Z3ContractsConfig};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -64,12 +65,30 @@ struct CompiledLayer<'a> {
     forbid_includes: GlobSet,
 }
 
+struct CargoCrateInfo {
+    dir: String,
+    entry: String,
+}
+
+struct EdgeRef<'a> {
+    rel: &'a str,
+    line: usize,
+    raw_target: &'a str,
+    resolved: Option<&'a str>,
+}
+
 enum Z3Engine {
     Native(PathBuf),
     Wsl(String),
 }
 
-use crate::plugin_maint::parse_flag_val as parse_flag_value;
+type LayerAssign<'a> = (&'a CompiledLayer<'a>, &'a str);
+type DiscoveredCrates = (
+    Vec<(String, PathBuf)>,
+    BTreeMap<String, CargoCrateInfo>,
+    BTreeMap<String, CargoCrateInfo>,
+    BTreeMap<String, PathBuf>,
+);
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
     let mut b = GlobSetBuilder::new();
@@ -79,6 +98,22 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
         b.add(g);
     }
     b.build().map_err(|e| format!("globset build failed: {e}"))
+}
+
+fn compile_layers(specs: &[ArchLayerSpec]) -> Result<Vec<CompiledLayer<'_>>, String> {
+    let mut compiled = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut matchers = Vec::with_capacity(spec.globs.len());
+        for g in &spec.globs {
+            let norm = g.replace('\\', "/");
+            let glob = Glob::new(&norm).map_err(|e| format!("layer '{}' glob '{g}': {e}", spec.name))?;
+            matchers.push((norm, glob.compile_matcher()));
+        }
+        let forbid_includes = build_globset(&spec.forbid_includes)
+            .map_err(|e| format!("layer '{}' forbid_includes: {e}", spec.name))?;
+        compiled.push(CompiledLayer { spec, matchers, forbid_includes });
+    }
+    Ok(compiled)
 }
 
 fn glob_specificity(pattern: &str) -> (usize, usize, isize) {
@@ -99,7 +134,7 @@ fn literal_dir_prefix(pattern: &str) -> String {
     let norm = pattern.replace('\\', "/");
     let mut parts = Vec::new();
     for seg in norm.split('/') {
-        if seg.contains('*') || seg.contains('?') || seg.contains('[') || seg.contains('{') {
+        if seg.contains(['*', '?', '[', '{']) {
             break;
         }
         if !seg.is_empty() {
@@ -111,136 +146,70 @@ fn literal_dir_prefix(pattern: &str) -> String {
 
 fn peer_id_for_file(rel_path: &str, matched_glob: &str) -> String {
     let prefix = literal_dir_prefix(matched_glob);
-    let tail = if !prefix.is_empty() {
+    let tail = if prefix.is_empty() {
         rel_path
-            .strip_prefix(&format!("{prefix}/"))
-            .unwrap_or(rel_path)
     } else {
-        rel_path
+        rel_path.strip_prefix(&format!("{prefix}/")).unwrap_or(rel_path)
     };
     let first = tail.split('/').next().unwrap_or(tail);
-    if let Some((stem, _ext)) = first.rsplit_once('.') {
-        if tail == first {
+    if tail == first {
+        if let Some((stem, _ext)) = first.rsplit_once('.') {
             return stem.to_string();
         }
     }
     first.to_string()
 }
 
-fn assign_layer<'a>(
+fn best_layer_in<'a>(
     rel_path: &str,
-    layers: &'a [CompiledLayer<'a>],
-) -> Option<(&'a CompiledLayer<'a>, &'a str)> {
-    let mut best: Option<((usize, usize, isize), &'a CompiledLayer<'a>, &'a str)> = None;
+    layer: &'a CompiledLayer<'a>,
+) -> Option<((usize, usize, isize), LayerAssign<'a>)> {
+    let mut best: Option<((usize, usize, isize), LayerAssign<'a>)> = None;
+    for (pat, matcher) in &layer.matchers {
+        if !matcher.is_match(rel_path) {
+            continue;
+        }
+        let score = glob_specificity(pat);
+        if best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, (layer, pat.as_str())));
+        }
+    }
+    best
+}
+
+fn assign_layer<'a>(rel_path: &str, layers: &'a [CompiledLayer<'a>]) -> Option<LayerAssign<'a>> {
+    let mut best: Option<((usize, usize, isize), LayerAssign<'a>)> = None;
     for layer in layers {
-        for (pat, matcher) in &layer.matchers {
-            if matcher.is_match(rel_path) {
-                let score = glob_specificity(pat);
-                if best.map(|(b, _, _)| score > b).unwrap_or(true) {
-                    best = Some((score, layer, pat.as_str()));
-                }
-            }
+        let Some((score, assign)) = best_layer_in(rel_path, layer) else {
+            continue;
+        };
+        if best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, assign));
         }
     }
-    best.map(|(_, l, p)| (l, p))
+    best.map(|(_, assign)| assign)
 }
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn strip_comments_and_strings(lang: Lang, source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let hash_comments = matches!(lang, Lang::Python | Lang::Bash);
-    let slash_comments = matches!(lang, Lang::Rust | Lang::C | Lang::Cpp);
-
-    while i < bytes.len() {
-        let ch = bytes[i];
-        let nxt = bytes.get(i + 1).copied().unwrap_or(0);
-        if slash_comments && ch == b'/' && nxt == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out.push(b' ');
-                i += 1;
-            }
-            continue;
-        }
-        if slash_comments && ch == b'/' && nxt == b'*' {
-            out.extend_from_slice(b"  ");
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    out.extend_from_slice(b"  ");
-                    i += 2;
-                    break;
-                }
-                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-                i += 1;
-            }
-            continue;
-        }
-        if hash_comments && ch == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out.push(b' ');
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'"' || (ch == b'\'' && !matches!(lang, Lang::Rust)) {
-            let quote = ch;
-            out.push(b' ');
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' && i + 1 < bytes.len() {
-                    out.push(if c == b'\n' { b'\n' } else { b' ' });
-                    i += 1;
-                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-                    i += 1;
-                    continue;
-                }
-                out.push(if c == b'\n' { b'\n' } else { b' ' });
-                i += 1;
-                if c == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn find_forbidden_ident_hits(lang: Lang, source: &str, idents: &[String]) -> Vec<(usize, String)> {
-    if idents.is_empty() {
+fn find_forbidden_ident_hits(
+    identifiers: &[(usize, String)],
+    forbidden: &[String],
+) -> Vec<(usize, String)> {
+    if forbidden.is_empty() {
         return Vec::new();
     }
-    let cleaned = strip_comments_and_strings(lang, source);
+    let blocked: BTreeSet<&str> = forbidden
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if blocked.is_empty() {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
-    for (idx, line) in cleaned.lines().enumerate() {
-        let lineno = idx + 1;
-        let bytes = line.as_bytes();
-        for ident in idents {
-            let needle = ident.as_bytes();
-            if needle.is_empty() || bytes.len() < needle.len() {
-                continue;
-            }
-            let mut pos = 0;
-            while pos + needle.len() <= bytes.len() {
-                if &bytes[pos..pos + needle.len()] == needle {
-                    let prev_ok = pos == 0 || !is_ident_char(bytes[pos - 1]);
-                    let end = pos + needle.len();
-                    let next_ok = end == bytes.len() || !is_ident_char(bytes[end]);
-                    if prev_ok && next_ok {
-                        hits.push((lineno, ident.clone()));
-                        break;
-                    }
-                }
-                pos += 1;
-            }
+    let mut seen = BTreeSet::new();
+    for (line, ident) in identifiers {
+        if blocked.contains(ident.as_str()) && seen.insert((*line, ident.as_str())) {
+            hits.push((*line, ident.clone()));
         }
     }
     hits
@@ -252,18 +221,11 @@ fn normalize_rel(path: &str) -> String {
     for part in normalized.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                segs.pop();
-            }
+            ".." => { segs.pop(); }
             other => segs.push(other),
         }
     }
     segs.join("/")
-}
-
-struct CargoCrateInfo {
-    dir: String,
-    entry: String,
 }
 
 fn strip_win_extended_prefix(p: &Path) -> String {
@@ -271,114 +233,118 @@ fn strip_win_extended_prefix(p: &Path) -> String {
     s.strip_prefix("//?/").unwrap_or(&s).to_string()
 }
 
-type DiscoveredCrates = (
-    Vec<(String, PathBuf)>,
-    BTreeMap<String, CargoCrateInfo>,
-    BTreeMap<String, CargoCrateInfo>,
-    BTreeMap<String, PathBuf>,
-);
+fn detect_crate_entry(rel: &str, dir: &str, abs: &Path) -> String {
+    let parent = abs.parent();
+    if parent.map(|d| d.join("src/lib.rs").is_file()).unwrap_or(false) {
+        return if dir.is_empty() { "src/lib.rs".to_string() } else { format!("{dir}/src/lib.rs") };
+    }
+    if parent.map(|d| d.join("src/main.rs").is_file()).unwrap_or(false) {
+        return if dir.is_empty() { "src/main.rs".to_string() } else { format!("{dir}/src/main.rs") };
+    }
+    rel.to_string()
+}
+
+fn collect_workspace_deps(val: &toml::Value, root_abs: &Path, ws_deps: &mut BTreeMap<String, PathBuf>) {
+    let Some(wdeps) = val
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.as_table())
+    else {
+        return;
+    };
+    for (dk, dv) in wdeps {
+        let Some(p_str) = dv.get("path").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let cand = root_abs.join(p_str);
+        ws_deps.insert(dk.clone(), fs::canonicalize(&cand).unwrap_or(cand));
+    }
+}
+
+fn record_cargo_manifest(
+    repo: &Path,
+    rel: &str,
+    abs: &Path,
+    by_name: &mut BTreeMap<String, CargoCrateInfo>,
+    by_dir: &mut BTreeMap<String, CargoCrateInfo>,
+    ws_deps: &mut BTreeMap<String, PathBuf>,
+) {
+    let Ok(raw) = fs::read_to_string(abs) else {
+        return;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let dir = rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    let entry = detect_crate_entry(rel, &dir, abs);
+    by_dir.insert(dir.clone(), CargoCrateInfo { dir: dir.clone(), entry: entry.clone() });
+    if let Some(pkg) = val.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) {
+        let norm = pkg.replace('-', "_");
+        by_name.insert(norm, CargoCrateInfo { dir: dir.clone(), entry: entry.clone() });
+        by_name.insert(pkg.to_string(), CargoCrateInfo { dir: dir.clone(), entry });
+    }
+    if dir.is_empty() {
+        collect_workspace_deps(&val, abs.parent().unwrap_or(repo), ws_deps);
+    }
+}
+
+fn is_skipped_walk_dir(ent: &ignore::DirEntry) -> bool {
+    let name = ent.file_name().to_string_lossy();
+    !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "venvs" | ".venv")
+}
 
 fn discover_cargo_crates(repo: &Path) -> DiscoveredCrates {
     let mut manifests = Vec::new();
     let mut builder = WalkBuilder::new(repo);
-    builder.filter_entry(|ent| {
-        let name = ent.file_name().to_string_lossy();
-        !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "venvs" | ".venv")
-    });
+    builder.filter_entry(is_skipped_walk_dir);
     for entry in builder.build().flatten() {
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+        let is_cargo = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+            && entry.file_name() == "Cargo.toml";
+        if !is_cargo {
             continue;
         }
-        if entry.file_name() == "Cargo.toml" {
-            let p = entry.path().to_path_buf();
-            if let Ok(rel) = p.strip_prefix(repo) {
-                manifests.push((normalize_rel(&rel.to_string_lossy()), p));
-            }
+        let p = entry.path().to_path_buf();
+        if let Ok(rel) = p.strip_prefix(repo) {
+            manifests.push((normalize_rel(&rel.to_string_lossy()), p));
         }
     }
     manifests.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut by_name: BTreeMap<String, CargoCrateInfo> = BTreeMap::new();
-    let mut by_dir: BTreeMap<String, CargoCrateInfo> = BTreeMap::new();
-    let mut ws_deps: BTreeMap<String, PathBuf> = BTreeMap::new();
-
+    let mut by_name = BTreeMap::new();
+    let mut by_dir = BTreeMap::new();
+    let mut ws_deps = BTreeMap::new();
     for (rel, abs) in &manifests {
-        let Ok(raw) = fs::read_to_string(abs) else {
-            continue;
-        };
-        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-            continue;
-        };
-        let dir = rel
-            .rsplit_once('/')
-            .map(|(d, _)| d.to_string())
-            .unwrap_or_default();
-        let entry = if abs.parent().map(|d| d.join("src/lib.rs").is_file()).unwrap_or(false) {
-            if dir.is_empty() { "src/lib.rs".to_string() } else { format!("{dir}/src/lib.rs") }
-        } else if abs.parent().map(|d| d.join("src/main.rs").is_file()).unwrap_or(false) {
-            if dir.is_empty() { "src/main.rs".to_string() } else { format!("{dir}/src/main.rs") }
-        } else {
-            rel.clone()
-        };
-        let info = CargoCrateInfo {
-            dir: dir.clone(),
-            entry: entry.clone(),
-        };
-        by_dir.insert(dir.clone(), CargoCrateInfo { dir: dir.clone(), entry: entry.clone() });
-        if let Some(pkg_name) = val
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-        {
-            let norm = pkg_name.replace('-', "_");
-            by_name.insert(norm, CargoCrateInfo { dir: info.dir.clone(), entry: info.entry.clone() });
-            by_name.insert(pkg_name.to_string(), info);
-        }
-        if dir.is_empty() {
-            if let Some(wdeps) = val
-                .get("workspace")
-                .and_then(|w| w.get("dependencies"))
-                .and_then(|d| d.as_table())
-            {
-                let root_abs = abs.parent().unwrap_or(repo);
-                for (dk, dv) in wdeps {
-                    if let Some(p_str) = dv.get("path").and_then(|x| x.as_str()) {
-                        let cand = root_abs.join(p_str);
-                        ws_deps.insert(dk.clone(), fs::canonicalize(&cand).unwrap_or(cand));
-                    }
-                }
-            }
-        }
+        record_cargo_manifest(repo, rel, abs, &mut by_name, &mut by_dir, &mut ws_deps);
     }
     (manifests, by_name, by_dir, ws_deps)
 }
 
 fn find_caller_crate_dir<'a>(caller_rel: &str, sorted_dirs: &'a [String]) -> Option<&'a str> {
-    for d in sorted_dirs {
-        if d.is_empty() || caller_rel.starts_with(&format!("{d}/")) {
-            return Some(d.as_str());
-        }
-    }
-    None
+    sorted_dirs
+        .iter()
+        .find(|d| d.is_empty() || caller_rel.starts_with(&format!("{d}/")))
+        .map(|s| s.as_str())
 }
 
 fn find_toml_dep_line(raw: &str, section: &str, dep_key: &str) -> usize {
     let mut in_section = false;
     let sec_hdr = format!("[{section}]");
+    let sub_hdr = format!("[{section}.{dep_key}]");
     for (idx, line) in raw.lines().enumerate() {
         let t = line.trim();
         if t.starts_with('[') {
-            in_section = t == sec_hdr || t == format!("[{section}.{dep_key}]");
-            if t == format!("[{section}.{dep_key}]") {
+            if t == sub_hdr {
                 return idx + 1;
             }
+            in_section = t == sec_hdr;
             continue;
         }
-        if in_section {
-            if let Some((k, _)) = t.split_once('=') {
-                if k.trim().trim_matches('"') == dep_key {
-                    return idx + 1;
-                }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            if k.trim().trim_matches('"') == dep_key {
+                return idx + 1;
             }
         }
     }
@@ -387,10 +353,7 @@ fn find_toml_dep_line(raw: &str, section: &str, dep_key: &str) -> usize {
 
 /// Recursively expand Rust `use` paths including braced trees like `crate::{a::{b, c}, d as e}`.
 pub fn expand_rust_use_targets(raw_target: &str) -> Vec<String> {
-    let cleaned = raw_target
-        .trim()
-        .trim_end_matches(';')
-        .trim();
+    let cleaned = raw_target.trim().trim_end_matches(';').trim();
     let stripped = cleaned
         .trim_start_matches("pub(crate) ")
         .trim_start_matches("pub(super) ")
@@ -429,10 +392,16 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 fn strip_use_alias(item: &str) -> &str {
     let t = item.trim();
-    if let Some((lhs, _rhs)) = t.split_once(" as ") {
-        lhs.trim()
+    t.split_once(" as ").map(|(lhs, _)| lhs.trim()).unwrap_or(t)
+}
+
+fn join_use_prefix(prefix: &str, head: &str) -> String {
+    if prefix.is_empty() {
+        head.to_string()
+    } else if head.is_empty() {
+        prefix.to_string()
     } else {
-        t
+        format!("{prefix}::{head}")
     }
 }
 
@@ -444,37 +413,191 @@ fn expand_use_tree(node: &str, prefix: &str, out: &mut Vec<String>) {
     if let (Some(open), Some(close)) = (t.find('{'), t.rfind('}')) {
         if close > open {
             let head = t[..open].trim().trim_end_matches("::").trim();
-            let inner = &t[open + 1..close];
-            let new_prefix = if prefix.is_empty() {
-                head.to_string()
-            } else if head.is_empty() {
-                prefix.to_string()
-            } else {
-                format!("{prefix}::{head}")
-            };
-            for item in split_top_level_commas(inner) {
+            let new_prefix = join_use_prefix(prefix, head);
+            for item in split_top_level_commas(&t[open + 1..close]) {
                 expand_use_tree(item, &new_prefix, out);
             }
             return;
         }
     }
     let no_alias = strip_use_alias(t).trim_end_matches("::*").trim_end_matches("::").trim();
-    if no_alias.is_empty() || no_alias == "*" {
-        if !prefix.is_empty() {
-            out.push(prefix.to_string());
-        }
-        return;
-    }
-    let full = if no_alias == "self" {
+    let full = if no_alias.is_empty() || no_alias == "*" || no_alias == "self" {
         prefix.to_string()
-    } else if prefix.is_empty() {
-        no_alias.to_string()
     } else {
-        format!("{prefix}::{no_alias}")
+        join_use_prefix(prefix, no_alias)
     };
     if !full.is_empty() {
         out.push(full);
     }
+}
+
+struct RustCallerCtx<'a> {
+    caller_dir: &'a str,
+    caller_is_mod: bool,
+    caller_stem: &'a str,
+    crate_src_prefix: String,
+}
+
+fn push_rs_pair(cands: &mut Vec<String>, base_no_ext: &str) {
+    cands.push(normalize_rel(&format!("{base_no_ext}.rs")));
+    cands.push(normalize_rel(&format!("{base_no_ext}/mod.rs")));
+}
+
+fn rust_self_base(ctx: &RustCallerCtx<'_>) -> String {
+    if ctx.caller_is_mod || ctx.caller_stem.is_empty() {
+        ctx.caller_dir.to_string()
+    } else if ctx.caller_dir.is_empty() {
+        ctx.caller_stem.to_string()
+    } else {
+        format!("{}/{}", ctx.caller_dir, ctx.caller_stem)
+    }
+}
+
+fn resolve_rust_crate_path(rest: &str, ctx: &RustCallerCtx<'_>, cands: &mut Vec<String>) {
+    let path = rest.replace("::", "/");
+    push_rs_pair(cands, &format!("{}/{path}", ctx.crate_src_prefix));
+    if ctx.crate_src_prefix != "src" {
+        push_rs_pair(cands, &format!("src/{path}"));
+    }
+    push_rs_pair(cands, &path);
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return;
+    };
+    push_rs_pair(cands, &format!("{}/{parent}", ctx.crate_src_prefix));
+    if ctx.crate_src_prefix != "src" {
+        push_rs_pair(cands, &format!("src/{parent}"));
+    }
+    push_rs_pair(cands, parent);
+}
+
+fn resolve_rust_super_path(rest: &str, ctx: &RustCallerCtx<'_>, cands: &mut Vec<String>) {
+    let base_dir = if ctx.caller_is_mod {
+        ctx.caller_dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+    } else {
+        ctx.caller_dir
+    };
+    let prefix = if base_dir.is_empty() { String::new() } else { format!("{base_dir}/") };
+    let path = rest.replace("::", "/");
+    push_rs_pair(cands, &format!("{prefix}{path}"));
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        push_rs_pair(cands, &format!("{prefix}{parent}"));
+    }
+}
+
+fn resolve_rust_external(
+    first_seg: &str,
+    rest: &str,
+    known_files: &BTreeSet<String>,
+    crate_by_name: &BTreeMap<String, CargoCrateInfo>,
+) -> Option<String> {
+    let info = crate_by_name.get(&first_seg.replace('-', "_"))?;
+    let path = rest.replace("::", "/");
+    let src_root = if info.dir.is_empty() { "src".to_string() } else { format!("{}/src", info.dir) };
+    let mut cands = Vec::new();
+    push_rs_pair(&mut cands, &format!("{src_root}/{path}"));
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        push_rs_pair(&mut cands, &format!("{src_root}/{parent}"));
+    }
+    cands
+        .into_iter()
+        .find(|c| known_files.contains(c))
+        .or_else(|| Some(info.entry.clone()))
+}
+
+fn resolve_rust_bare(trimmed: &str, ctx: &RustCallerCtx<'_>, cands: &mut Vec<String>) {
+    let base = rust_self_base(ctx);
+    if !base.is_empty() {
+        push_rs_pair(cands, &format!("{base}/{trimmed}"));
+    }
+    if !ctx.caller_dir.is_empty() {
+        push_rs_pair(cands, &format!("{}/{trimmed}", ctx.caller_dir));
+    }
+    push_rs_pair(cands, &format!("{}/{trimmed}", ctx.crate_src_prefix));
+    push_rs_pair(cands, &format!("src/{trimmed}"));
+}
+
+fn resolve_rust_import(
+    caller_rel: &str,
+    cleaned: &str,
+    known_files: &BTreeSet<String>,
+    caller_crate_dir: Option<&str>,
+    crate_by_name: &BTreeMap<String, CargoCrateInfo>,
+    is_use_like: bool,
+) -> Option<String> {
+    let caller_dir = caller_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let caller_is_mod = ["mod.rs", "lib.rs", "main.rs"]
+        .iter()
+        .any(|m| caller_rel == *m || caller_rel.ends_with(&format!("/{m}")));
+    let caller_stem = caller_rel
+        .rsplit_once('/')
+        .map(|(_, f)| f)
+        .unwrap_or(caller_rel)
+        .strip_suffix(".rs")
+        .unwrap_or("");
+    let crate_src_prefix = match caller_crate_dir {
+        Some(d) if !d.is_empty() => format!("{d}/src"),
+        _ => "src".to_string(),
+    };
+    let ctx = RustCallerCtx { caller_dir, caller_is_mod, caller_stem, crate_src_prefix };
+    let trimmed = cleaned
+        .trim_start_matches("pub ")
+        .trim_start_matches("use ")
+        .trim_start_matches("mod ")
+        .trim_end_matches("::*")
+        .trim_end_matches("::");
+    let mut cands = Vec::new();
+    if let Some(rest) = trimmed.strip_prefix("crate::") {
+        resolve_rust_crate_path(rest, &ctx, &mut cands);
+    } else if let Some(rest) = trimmed.strip_prefix("super::") {
+        resolve_rust_super_path(rest, &ctx, &mut cands);
+    } else if let Some(rest) = trimmed.strip_prefix("self::") {
+        let base = rust_self_base(&ctx);
+        let prefix = if base.is_empty() { String::new() } else { format!("{base}/") };
+        push_rs_pair(&mut cands, &format!("{prefix}{}", rest.replace("::", "/")));
+    } else if let Some((first_seg, rest)) = trimmed.split_once("::") {
+        if let Some(found) = resolve_rust_external(first_seg, rest, known_files, crate_by_name) {
+            return Some(found);
+        }
+    } else if is_use_like {
+        if let Some(info) = crate_by_name.get(&trimmed.replace('-', "_")) {
+            return Some(info.entry.clone());
+        }
+    } else if !trimmed.contains("::") {
+        resolve_rust_bare(trimmed, &ctx, &mut cands);
+    }
+    cands.into_iter().find(|c| known_files.contains(c))
+}
+
+fn resolve_c_import(caller_dir: &str, cleaned: &str, known_files: &BTreeSet<String>) -> Option<String> {
+    let mut cands = Vec::new();
+    if !caller_dir.is_empty() {
+        cands.push(normalize_rel(&format!("{caller_dir}/{cleaned}")));
+    }
+    cands.push(normalize_rel(cleaned));
+    if let Some(hit) = cands.into_iter().find(|c| known_files.contains(c)) {
+        return Some(hit);
+    }
+    let suffix = format!("/{cleaned}");
+    known_files
+        .iter()
+        .find(|f| f.as_str() == cleaned || f.ends_with(&suffix))
+        .cloned()
+}
+
+fn resolve_py_import(caller_dir: &str, cleaned: &str, known_files: &BTreeSet<String>) -> Option<String> {
+    let path = cleaned.trim_start_matches('.').replace('.', "/");
+    let mut cands = Vec::new();
+    if !caller_dir.is_empty() && cleaned.starts_with('.') {
+        cands.push(normalize_rel(&format!("{caller_dir}/{path}.py")));
+        cands.push(normalize_rel(&format!("{caller_dir}/{path}/__init__.py")));
+    }
+    cands.push(format!("{path}.py"));
+    cands.push(format!("{path}/__init__.py"));
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        cands.push(format!("{parent}.py"));
+        cands.push(format!("{parent}/__init__.py"));
+    }
+    cands.into_iter().find(|c| known_files.contains(c))
 }
 
 fn resolve_import_target_in_workspace(
@@ -488,240 +611,25 @@ fn resolve_import_target_in_workspace(
 ) -> Option<String> {
     let cleaned = raw_target
         .trim()
-        .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>' || c == ';')
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ';'))
         .replace('\\', "/");
     if cleaned.is_empty() {
         return None;
     }
-    let caller_dir = caller_rel
-        .rsplit_once('/')
-        .map(|(d, _)| d)
-        .unwrap_or("");
-    let caller_is_mod = caller_rel.ends_with("/mod.rs")
-        || caller_rel == "mod.rs"
-        || caller_rel.ends_with("/lib.rs")
-        || caller_rel == "lib.rs"
-        || caller_rel.ends_with("/main.rs")
-        || caller_rel == "main.rs";
-    let caller_stem = caller_rel
-        .rsplit_once('/')
-        .map(|(_, f)| f)
-        .unwrap_or(caller_rel)
-        .strip_suffix(".rs")
-        .unwrap_or("");
-
-    let mut cands = Vec::new();
+    let caller_dir = caller_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     match lang {
-        Lang::C | Lang::Cpp => {
-            if !caller_dir.is_empty() {
-                cands.push(normalize_rel(&format!("{caller_dir}/{cleaned}")));
-            }
-            cands.push(normalize_rel(&cleaned));
-            let suffix = format!("/{cleaned}");
-            if let Some(found) = known_files
-                .iter()
-                .find(|f| f.as_str() == cleaned || f.ends_with(&suffix))
-            {
-                return Some(found.clone());
-            }
-        }
-        Lang::Rust => {
-            let trimmed = cleaned
-                .trim_start_matches("pub ")
-                .trim_start_matches("use ")
-                .trim_start_matches("mod ")
-                .trim_end_matches("::*")
-                .trim_end_matches("::");
-            let crate_src_prefix = match caller_crate_dir {
-                Some(d) if !d.is_empty() => format!("{d}/src"),
-                _ => "src".to_string(),
-            };
-            if let Some(rest) = trimmed.strip_prefix("crate::") {
-                let path = rest.replace("::", "/");
-                cands.push(normalize_rel(&format!("{crate_src_prefix}/{path}.rs")));
-                cands.push(normalize_rel(&format!("{crate_src_prefix}/{path}/mod.rs")));
-                if crate_src_prefix != "src" {
-                    cands.push(format!("src/{path}.rs"));
-                    cands.push(format!("src/{path}/mod.rs"));
-                }
-                cands.push(format!("{path}.rs"));
-                cands.push(format!("{path}/mod.rs"));
-                if let Some((parent, _)) = path.rsplit_once('/') {
-                    cands.push(normalize_rel(&format!("{crate_src_prefix}/{parent}.rs")));
-                    cands.push(normalize_rel(&format!("{crate_src_prefix}/{parent}/mod.rs")));
-                    if crate_src_prefix != "src" {
-                        cands.push(format!("src/{parent}.rs"));
-                        cands.push(format!("src/{parent}/mod.rs"));
-                    }
-                    cands.push(format!("{parent}.rs"));
-                    cands.push(format!("{parent}/mod.rs"));
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("super::") {
-                let base_dir = if caller_is_mod {
-                    caller_dir.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
-                } else {
-                    caller_dir
-                };
-                let path = rest.replace("::", "/");
-                let prefix = if base_dir.is_empty() {
-                    String::new()
-                } else {
-                    format!("{base_dir}/")
-                };
-                cands.push(normalize_rel(&format!("{prefix}{path}.rs")));
-                cands.push(normalize_rel(&format!("{prefix}{path}/mod.rs")));
-                if let Some((parent, _)) = path.rsplit_once('/') {
-                    cands.push(normalize_rel(&format!("{prefix}{parent}.rs")));
-                    cands.push(normalize_rel(&format!("{prefix}{parent}/mod.rs")));
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("self::") {
-                let path = rest.replace("::", "/");
-                let base = if caller_is_mod || caller_stem.is_empty() {
-                    caller_dir.to_string()
-                } else if caller_dir.is_empty() {
-                    caller_stem.to_string()
-                } else {
-                    format!("{caller_dir}/{caller_stem}")
-                };
-                let prefix = if base.is_empty() {
-                    String::new()
-                } else {
-                    format!("{base}/")
-                };
-                cands.push(normalize_rel(&format!("{prefix}{path}.rs")));
-                cands.push(normalize_rel(&format!("{prefix}{path}/mod.rs")));
-            } else if let Some((first_seg, rest)) = trimmed.split_once("::") {
-                let norm_crate = first_seg.replace('-', "_");
-                if let Some(info) = crate_by_name.get(&norm_crate) {
-                    let path = rest.replace("::", "/");
-                    let src_root = if info.dir.is_empty() {
-                        "src".to_string()
-                    } else {
-                        format!("{}/src", info.dir)
-                    };
-                    cands.push(normalize_rel(&format!("{src_root}/{path}.rs")));
-                    cands.push(normalize_rel(&format!("{src_root}/{path}/mod.rs")));
-                    if let Some((parent, _)) = path.rsplit_once('/') {
-                        cands.push(normalize_rel(&format!("{src_root}/{parent}.rs")));
-                        cands.push(normalize_rel(&format!("{src_root}/{parent}/mod.rs")));
-                    }
-                    if let Some(found) = cands.iter().find(|c| known_files.contains(*c)) {
-                        return Some(found.clone());
-                    }
-                    return Some(info.entry.clone());
-                }
-            } else if is_use_like && crate_by_name.contains_key(&trimmed.replace('-', "_")) {
-                if let Some(info) = crate_by_name.get(&trimmed.replace('-', "_")) {
-                    return Some(info.entry.clone());
-                }
-            } else if !trimmed.contains("::") {
-                let base = if caller_is_mod || caller_stem.is_empty() {
-                    caller_dir.to_string()
-                } else if caller_dir.is_empty() {
-                    caller_stem.to_string()
-                } else {
-                    format!("{caller_dir}/{caller_stem}")
-                };
-                if !base.is_empty() {
-                    cands.push(normalize_rel(&format!("{base}/{trimmed}.rs")));
-                    cands.push(normalize_rel(&format!("{base}/{trimmed}/mod.rs")));
-                }
-                if !caller_dir.is_empty() {
-                    cands.push(normalize_rel(&format!("{caller_dir}/{trimmed}.rs")));
-                    cands.push(normalize_rel(&format!("{caller_dir}/{trimmed}/mod.rs")));
-                }
-                cands.push(normalize_rel(&format!("{crate_src_prefix}/{trimmed}.rs")));
-                cands.push(normalize_rel(&format!("{crate_src_prefix}/{trimmed}/mod.rs")));
-                cands.push(format!("src/{trimmed}.rs"));
-                cands.push(format!("src/{trimmed}/mod.rs"));
-            }
-        }
-        Lang::Python => {
-            let path = cleaned.trim_start_matches('.').replace('.', "/");
-            if !caller_dir.is_empty() && cleaned.starts_with('.') {
-                cands.push(normalize_rel(&format!("{caller_dir}/{path}.py")));
-                cands.push(normalize_rel(&format!("{caller_dir}/{path}/__init__.py")));
-            }
-            cands.push(format!("{path}.py"));
-            cands.push(format!("{path}/__init__.py"));
-            if let Some((parent, _)) = path.rsplit_once('/') {
-                cands.push(format!("{parent}.py"));
-                cands.push(format!("{parent}/__init__.py"));
-            }
-        }
+        Lang::C | Lang::Cpp => resolve_c_import(caller_dir, &cleaned, known_files),
+        Lang::Rust => resolve_rust_import(caller_rel, &cleaned, known_files, caller_crate_dir, crate_by_name, is_use_like),
+        Lang::Python => resolve_py_import(caller_dir, &cleaned, known_files),
         Lang::Bash => {
+            let mut cands = Vec::new();
             if !caller_dir.is_empty() {
                 cands.push(normalize_rel(&format!("{caller_dir}/{cleaned}")));
             }
             cands.push(normalize_rel(&cleaned));
+            cands.into_iter().find(|c| known_files.contains(c))
         }
     }
-
-    cands.into_iter().find(|c| known_files.contains(c))
-}
-
-/// 3-color iterative DFS cycle detection returning deterministically sorted unique cycles.
-pub fn find_cycles(edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
-    let mut nodes: BTreeSet<String> = edges.keys().cloned().collect();
-    for targets in edges.values() {
-        for t in targets {
-            nodes.insert(t.clone());
-        }
-    }
-
-    // 0 = white, 1 = gray, 2 = black
-    let mut color: BTreeMap<String, u8> = nodes.iter().map(|n| (n.clone(), 0)).collect();
-    let mut cycles: Vec<Vec<String>> = Vec::new();
-    let mut seen_canon: BTreeSet<String> = BTreeSet::new();
-
-    for start in &nodes {
-        if color.get(start).copied().unwrap_or(0) != 0 {
-            continue;
-        }
-        let mut stack: Vec<(String, Vec<String>, usize)> = Vec::new();
-        let mut path: Vec<String> = vec![start.clone()];
-        color.insert(start.clone(), 1);
-        let init_neighbors: Vec<String> = edges
-            .get(start)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
-        stack.push((start.clone(), init_neighbors, 0));
-
-        while let Some((node, neighbors, idx)) = stack.last_mut() {
-            if *idx >= neighbors.len() {
-                color.insert(node.clone(), 2);
-                stack.pop();
-                path.pop();
-                continue;
-            }
-            let nxt = neighbors[*idx].clone();
-            *idx += 1;
-            match color.get(&nxt).copied().unwrap_or(0) {
-                0 => {
-                    color.insert(nxt.clone(), 1);
-                    path.push(nxt.clone());
-                    let sub_n: Vec<String> = edges
-                        .get(&nxt)
-                        .map(|s| s.iter().cloned().collect())
-                        .unwrap_or_default();
-                    stack.push((nxt, sub_n, 0));
-                }
-                1 => {
-                    if let Some(pos) = path.iter().position(|p| p == &nxt) {
-                        let raw_cycle = path[pos..].to_vec();
-                        let canon = canonicalize_cycle(&raw_cycle);
-                        if seen_canon.insert(canon) {
-                            let mut closed = raw_cycle;
-                            closed.push(nxt);
-                            cycles.push(closed);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    cycles
 }
 
 fn canonicalize_cycle(cycle: &[String]) -> String {
@@ -741,97 +649,350 @@ fn canonicalize_cycle(cycle: &[String]) -> String {
     best
 }
 
-struct EdgeRef<'a> {
-    rel: &'a str,
-    line: usize,
-    raw_target: &'a str,
-    resolved: Option<&'a str>,
+fn record_back_edge_cycle(
+    path: &[String],
+    nxt: &str,
+    seen_canon: &mut BTreeSet<String>,
+    cycles: &mut Vec<Vec<String>>,
+) {
+    let Some(pos) = path.iter().position(|p| p == nxt) else {
+        return;
+    };
+    let raw_cycle = path[pos..].to_vec();
+    if seen_canon.insert(canonicalize_cycle(&raw_cycle)) {
+        let mut closed = raw_cycle;
+        closed.push(nxt.to_string());
+        cycles.push(closed);
+    }
+}
+
+fn dfs_from_node(
+    start: &str,
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    color: &mut BTreeMap<String, u8>,
+    seen_canon: &mut BTreeSet<String>,
+    cycles: &mut Vec<Vec<String>>,
+) {
+    let neighbors_of = |n: &str| -> Vec<String> {
+        edges.get(n).map(|s| s.iter().cloned().collect()).unwrap_or_default()
+    };
+    let mut path = vec![start.to_string()];
+    let mut stack = vec![(start.to_string(), neighbors_of(start), 0usize)];
+    color.insert(start.to_string(), 1);
+    while let Some((node, neighbors, idx)) = stack.last_mut() {
+        if *idx >= neighbors.len() {
+            color.insert(node.clone(), 2);
+            stack.pop();
+            path.pop();
+            continue;
+        }
+        let nxt = neighbors[*idx].clone();
+        *idx += 1;
+        match color.get(&nxt).copied().unwrap_or(0) {
+            0 => {
+                color.insert(nxt.clone(), 1);
+                path.push(nxt.clone());
+                let sub = neighbors_of(&nxt);
+                stack.push((nxt, sub, 0));
+            }
+            1 => record_back_edge_cycle(&path, &nxt, seen_canon, cycles),
+            _ => {}
+        }
+    }
+}
+
+/// 3-color iterative DFS cycle detection returning deterministically sorted unique cycles.
+pub fn find_cycles(edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+    let mut nodes: BTreeSet<String> = edges.keys().cloned().collect();
+    for targets in edges.values() {
+        nodes.extend(targets.iter().cloned());
+    }
+    let mut color: BTreeMap<String, u8> = nodes.iter().map(|n| (n.clone(), 0)).collect();
+    let mut cycles = Vec::new();
+    let mut seen_canon = BTreeSet::new();
+    for start in &nodes {
+        if color.get(start).copied().unwrap_or(0) == 0 {
+            dfs_from_node(start, edges, &mut color, &mut seen_canon, &mut cycles);
+        }
+    }
+    cycles
+}
+
+fn check_layer_edge(
+    edge: &EdgeRef<'_>,
+    caller: LayerAssign<'_>,
+    callee: LayerAssign<'_>,
+    violations: &mut Vec<DagViolation>,
+) {
+    let (caller_layer, caller_pat) = caller;
+    let (callee_layer, callee_pat) = callee;
+    let target_rel = edge.resolved.unwrap_or("");
+    if caller_layer.spec.name != callee_layer.spec.name {
+        if caller_layer.spec.rank < callee_layer.spec.rank {
+            violations.push(DagViolation {
+                rule: "layer_rank".to_string(),
+                from: caller_layer.spec.name.clone(),
+                to: callee_layer.spec.name.clone(),
+                file: format!("{}:{}", edge.rel, edge.line),
+                line: edge.line,
+                detail: format!(
+                    "rank({})={} < rank({})={} importing '{}'",
+                    caller_layer.spec.name,
+                    caller_layer.spec.rank,
+                    callee_layer.spec.name,
+                    callee_layer.spec.rank,
+                    target_rel
+                ),
+            });
+        }
+        return;
+    }
+    if !caller_layer.spec.peer_isolation {
+        return;
+    }
+    let p_from = peer_id_for_file(edge.rel, caller_pat);
+    let p_to = peer_id_for_file(target_rel, callee_pat);
+    if p_from != p_to {
+        violations.push(DagViolation {
+            rule: "peer_isolation".to_string(),
+            from: p_from,
+            to: p_to,
+            file: format!("{}:{}", edge.rel, edge.line),
+            line: edge.line,
+            detail: format!(
+                "peer_isolation violated inside layer '{}': '{}' -> '{}'",
+                caller_layer.spec.name, edge.rel, target_rel
+            ),
+        });
+    }
 }
 
 fn record_edge(
     edge: EdgeRef<'_>,
-    caller_assign: Option<(&CompiledLayer<'_>, &str)>,
-    assignments: &BTreeMap<String, (&CompiledLayer<'_>, &str)>,
+    caller_assign: Option<LayerAssign<'_>>,
+    assignments: &BTreeMap<String, LayerAssign<'_>>,
     graph: &mut BTreeMap<String, BTreeSet<String>>,
     violations: &mut Vec<DagViolation>,
 ) {
-    let EdgeRef {
-        rel,
-        line,
-        raw_target,
-        resolved,
-    } = edge;
-    let norm_raw = raw_target.replace('\\', "/").replace("::", "/");
-    if let Some((caller_layer, caller_pat)) = caller_assign {
-        let forbidden_raw = caller_layer.forbid_includes.is_match(raw_target)
-            || caller_layer.forbid_includes.is_match(&norm_raw);
-        let forbidden_res = resolved
-            .map(|r| caller_layer.forbid_includes.is_match(r))
-            .unwrap_or(false);
-        if forbidden_raw || forbidden_res {
-            violations.push(DagViolation {
-                rule: "forbid_include".to_string(),
+    if let Some(target_rel) = edge.resolved {
+        if target_rel != edge.rel {
+            graph.entry(edge.rel.to_string()).or_default().insert(target_rel.to_string());
+        }
+    }
+    let Some(caller) = caller_assign else {
+        return;
+    };
+    let norm_raw = edge.raw_target.replace('\\', "/").replace("::", "/");
+    let forbid_raw = caller.0.forbid_includes.is_match(edge.raw_target)
+        || caller.0.forbid_includes.is_match(&norm_raw);
+    let forbid_res = edge
+        .resolved
+        .map(|r| caller.0.forbid_includes.is_match(r))
+        .unwrap_or(false);
+    if forbid_raw || forbid_res {
+        violations.push(DagViolation {
+            rule: "forbid_include".to_string(),
+            from: caller.0.spec.name.clone(),
+            to: edge.resolved.unwrap_or(edge.raw_target).to_string(),
+            file: format!("{}:{}", edge.rel, edge.line),
+            line: edge.line,
+            detail: format!("layer '{}' forbids import '{}'", caller.0.spec.name, edge.raw_target),
+        });
+    }
+    let Some(target_rel) = edge.resolved.filter(|&r| r != edge.rel) else {
+        return;
+    };
+    if let Some(callee) = assignments.get(target_rel).copied() {
+        check_layer_edge(&edge, caller, callee, violations);
+    }
+}
+
+fn collect_source_files(repo: &Path) -> Vec<(String, PathBuf, Lang)> {
+    let mut files = Vec::new();
+    let mut builder = WalkBuilder::new(repo);
+    builder.filter_entry(is_skipped_walk_dir);
+    for entry in builder.build().flatten() {
+        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(lang) = Lang::from_path(path) else {
+            continue;
+        };
+        if let Ok(rel) = path.strip_prefix(repo) {
+            files.push((normalize_rel(&rel.to_string_lossy()), path.to_path_buf(), lang));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn report_unlayered_files(
+    files: &[(String, PathBuf, Lang)],
+    assignments: &BTreeMap<String, LayerAssign<'_>>,
+    violations: &mut Vec<DagViolation>,
+) {
+    for (rel, _, _) in files {
+        let in_src = rel.starts_with("src/") || rel.contains("/src/");
+        if !in_src || assignments.contains_key(rel) {
+            continue;
+        }
+        violations.push(DagViolation {
+            rule: "unlayered_file".to_string(),
+            from: rel.clone(),
+            to: "<none>".to_string(),
+            file: rel.clone(),
+            line: 0,
+            detail: format!(
+                "source file '{rel}' under src/ matches no declared [[layers]] glob (set allow_unlayered = true to exempt)"
+            ),
+        });
+    }
+}
+
+struct DagScanCtx<'a> {
+    known_files: &'a BTreeSet<String>,
+    sorted_crate_dirs: &'a [String],
+    crate_by_name: &'a BTreeMap<String, CargoCrateInfo>,
+    assignments: &'a BTreeMap<String, LayerAssign<'a>>,
+    graph: BTreeMap<String, BTreeSet<String>>,
+    violations: Vec<DagViolation>,
+    edges_checked: usize,
+}
+
+fn scan_source_file(rel: &str, abs_path: &Path, lang: Lang, ctx: &mut DagScanCtx<'_>) {
+    let Ok(source) = fs::read_to_string(abs_path) else {
+        return;
+    };
+    let parsed = cst::parse_source(rel, lang, &source);
+    let caller_assign = ctx.assignments.get(rel).copied();
+    let caller_crate_dir = (lang == Lang::Rust)
+        .then(|| find_caller_crate_dir(rel, ctx.sorted_crate_dirs))
+        .flatten();
+    if let Some((caller_layer, _)) = caller_assign {
+        for (line, ident) in find_forbidden_ident_hits(&parsed.identifiers, &caller_layer.spec.forbid_idents) {
+            ctx.violations.push(DagViolation {
+                rule: "forbid_ident".to_string(),
                 from: caller_layer.spec.name.clone(),
-                to: resolved.unwrap_or(raw_target).to_string(),
+                to: ident.clone(),
                 file: format!("{rel}:{line}"),
                 line,
-                detail: format!(
-                    "layer '{}' forbids import '{}'",
-                    caller_layer.spec.name, raw_target
-                ),
+                detail: format!("layer '{}' forbids identifier '{}'", caller_layer.spec.name, ident),
             });
         }
-        if let Some(target_rel) = resolved {
-            if target_rel != rel {
-                graph
-                    .entry(rel.to_string())
-                    .or_default()
-                    .insert(target_rel.to_string());
-                if let Some((callee_layer, callee_pat)) = assignments.get(target_rel).copied() {
-                    if caller_layer.spec.name != callee_layer.spec.name {
-                        if caller_layer.spec.rank < callee_layer.spec.rank {
-                            violations.push(DagViolation {
-                                rule: "layer_rank".to_string(),
-                                from: caller_layer.spec.name.clone(),
-                                to: callee_layer.spec.name.clone(),
-                                file: format!("{rel}:{line}"),
-                                line,
-                                detail: format!(
-                                    "rank({})={} < rank({})={} importing '{}'",
-                                    caller_layer.spec.name,
-                                    caller_layer.spec.rank,
-                                    callee_layer.spec.name,
-                                    callee_layer.spec.rank,
-                                    target_rel
-                                ),
-                            });
-                        }
-                    } else if caller_layer.spec.peer_isolation {
-                        let p_from = peer_id_for_file(rel, caller_pat);
-                        let p_to = peer_id_for_file(target_rel, callee_pat);
-                        if p_from != p_to {
-                            violations.push(DagViolation {
-                                rule: "peer_isolation".to_string(),
-                                from: p_from,
-                                to: p_to,
-                                file: format!("{rel}:{line}"),
-                                line,
-                                detail: format!(
-                                    "peer_isolation violated inside layer '{}': '{}' -> '{}'",
-                                    caller_layer.spec.name, rel, target_rel
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
+    }
+    for edge in &parsed.imports {
+        let raw_trim = edge.target.trim();
+        let is_use_like = lang == Lang::Rust
+            && (raw_trim.contains("::")
+                || raw_trim.contains('{')
+                || raw_trim.starts_with("use ")
+                || raw_trim.starts_with("pub use "));
+        let targets = if lang == Lang::Rust {
+            let expanded = expand_rust_use_targets(raw_trim);
+            if expanded.is_empty() { vec![edge.target.clone()] } else { expanded }
+        } else {
+            vec![edge.target.clone()]
+        };
+        for target in targets {
+            ctx.edges_checked += 1;
+            let resolved = resolve_import_target_in_workspace(
+                rel, lang, &target, ctx.known_files, caller_crate_dir, ctx.crate_by_name, is_use_like,
+            );
+            record_edge(
+                EdgeRef { rel, line: edge.line, raw_target: &target, resolved: resolved.as_deref() },
+                caller_assign,
+                ctx.assignments,
+                &mut ctx.graph,
+                &mut ctx.violations,
+            );
         }
-    } else if let Some(target_rel) = resolved {
-        if target_rel != rel {
-            graph
-                .entry(rel.to_string())
-                .or_default()
-                .insert(target_rel.to_string());
+    }
+}
+
+fn resolve_cargo_dep_target(
+    mabs_dir: &Path,
+    canon_repo_s: &str,
+    dep_key: &str,
+    dep_val: &toml::Value,
+    ws_deps: &BTreeMap<String, PathBuf>,
+    crate_by_dir: &BTreeMap<String, CargoCrateInfo>,
+) -> Option<String> {
+    let tabs = if let Some(p_str) = dep_val.get("path").and_then(|x| x.as_str()) {
+        let cand = mabs_dir.join(p_str);
+        fs::canonicalize(&cand).unwrap_or(cand)
+    } else if dep_val.get("workspace").and_then(|x| x.as_bool()) == Some(true) {
+        let lookup = dep_val.get("package").and_then(|x| x.as_str()).unwrap_or(dep_key);
+        ws_deps.get(lookup).or_else(|| ws_deps.get(dep_key)).cloned()?
+    } else {
+        return None;
+    };
+    let tabs_s = strip_win_extended_prefix(&tabs);
+    let repo_root = canon_repo_s.trim_end_matches('/');
+    let repo_pref = format!("{repo_root}/");
+    let target_dir_rel = if let Some(rest) = tabs_s.strip_prefix(&repo_pref) {
+        normalize_rel(rest)
+    } else if tabs_s == repo_root {
+        String::new()
+    } else {
+        return None;
+    };
+    let entry = crate_by_dir
+        .get(&target_dir_rel)
+        .map(|c| c.entry.clone())
+        .unwrap_or_else(|| {
+            if target_dir_rel.is_empty() {
+                "Cargo.toml".to_string()
+            } else {
+                format!("{target_dir_rel}/Cargo.toml")
+            }
+        });
+    Some(entry)
+}
+
+fn scan_cargo_manifests(
+    repo: &Path,
+    manifests: &[(String, PathBuf)],
+    crate_by_dir: &BTreeMap<String, CargoCrateInfo>,
+    ws_deps: &BTreeMap<String, PathBuf>,
+    ctx: &mut DagScanCtx<'_>,
+) {
+    let canon_repo = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let canon_repo_s = strip_win_extended_prefix(&canon_repo);
+    for (mrel, mabs) in manifests {
+        let (Ok(raw), Some(mabs_dir)) = (fs::read_to_string(mabs), mabs.parent()) else {
+            continue;
+        };
+        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+            continue;
+        };
+        let mdir = mrel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let caller_entry = crate_by_dir.get(mdir).map(|c| c.entry.as_str()).unwrap_or(mrel.as_str());
+        let caller_assign = ctx.assignments.get(mrel).or_else(|| ctx.assignments.get(caller_entry)).copied();
+        for section in ["dependencies", "build-dependencies"] {
+            let Some(deps_tbl) = val.get(section).and_then(|d| d.as_table()) else {
+                continue;
+            };
+            for (dep_key, dep_val) in deps_tbl {
+                let Some(target_rel) = resolve_cargo_dep_target(
+                    mabs_dir, &canon_repo_s, dep_key, dep_val, ws_deps, crate_by_dir,
+                ) else {
+                    continue;
+                };
+                ctx.edges_checked += 1;
+                record_edge(
+                    EdgeRef {
+                        rel: caller_entry,
+                        line: find_toml_dep_line(&raw, section, dep_key),
+                        raw_target: dep_key,
+                        resolved: Some(&target_rel),
+                    },
+                    caller_assign,
+                    ctx.assignments,
+                    &mut ctx.graph,
+                    &mut ctx.violations,
+                );
+            }
         }
     }
 }
@@ -846,50 +1007,14 @@ pub fn check_dag_with_options(
     cfg: &ArchGatesConfig,
     allow_unlayered: bool,
 ) -> Result<DagReport, String> {
-    let mut compiled = Vec::with_capacity(cfg.layers.len());
-    for spec in &cfg.layers {
-        let mut matchers = Vec::with_capacity(spec.globs.len());
-        for g in &spec.globs {
-            let norm = g.replace('\\', "/");
-            let glob = Glob::new(&norm).map_err(|e| format!("layer '{}' glob '{g}': {e}", spec.name))?;
-            matchers.push((norm, glob.compile_matcher()));
-        }
-        let forbid_includes = build_globset(&spec.forbid_includes)
-            .map_err(|e| format!("layer '{}' forbid_includes: {e}", spec.name))?;
-        compiled.push(CompiledLayer {
-            spec,
-            matchers,
-            forbid_includes,
-        });
-    }
-
+    let compiled = compile_layers(&cfg.layers)?;
     let (cargo_manifests, crate_by_name, crate_by_dir, ws_deps) = discover_cargo_crates(repo);
     let mut sorted_crate_dirs: Vec<String> = crate_by_dir.keys().cloned().collect();
     sorted_crate_dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-    let mut files: Vec<(String, PathBuf, Lang)> = Vec::new();
-    let mut builder = WalkBuilder::new(repo);
-    builder.filter_entry(|ent| {
-        let name = ent.file_name().to_string_lossy();
-        !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "venvs" | ".venv")
-    });
-    for entry in builder.build().flatten() {
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let path = entry.path();
-        let Some(lang) = Lang::from_path(path) else {
-            continue;
-        };
-        let Ok(rel) = path.strip_prefix(repo) else {
-            continue;
-        };
-        files.push((normalize_rel(&rel.to_string_lossy()), path.to_path_buf(), lang));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
+    let files = collect_source_files(repo);
     let known_files: BTreeSet<String> = files.iter().map(|(r, _, _)| r.clone()).collect();
-    let mut assignments: BTreeMap<String, (&CompiledLayer<'_>, &str)> = BTreeMap::new();
+    let mut assignments: BTreeMap<String, LayerAssign<'_>> = BTreeMap::new();
     for (rel, _, _) in &files {
         if let Some(a) = assign_layer(rel, &compiled) {
             assignments.insert(rel.clone(), a);
@@ -901,213 +1026,27 @@ pub fn check_dag_with_options(
         }
     }
 
-    let mut violations = Vec::new();
-    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut edges_checked = 0usize;
-
+    let mut ctx = DagScanCtx {
+        known_files: &known_files,
+        sorted_crate_dirs: &sorted_crate_dirs,
+        crate_by_name: &crate_by_name,
+        assignments: &assignments,
+        graph: BTreeMap::new(),
+        violations: Vec::new(),
+        edges_checked: 0,
+    };
     if !allow_unlayered {
-        for (rel, _, _) in &files {
-            if (rel.starts_with("src/") || rel.contains("/src/")) && !assignments.contains_key(rel) {
-                violations.push(DagViolation {
-                    rule: "unlayered_file".to_string(),
-                    from: rel.clone(),
-                    to: "<none>".to_string(),
-                    file: rel.clone(),
-                    line: 0,
-                    detail: format!(
-                        "source file '{rel}' under src/ matches no declared [[layers]] glob (set allow_unlayered = true to exempt)"
-                    ),
-                });
-            }
-        }
+        report_unlayered_files(&files, &assignments, &mut ctx.violations);
     }
-
     for (rel, abs_path, lang) in &files {
-        let Ok(source) = fs::read_to_string(abs_path) else {
-            continue;
-        };
-        let parsed = cst::parse_source(rel, *lang, &source);
-        let caller_assign = assignments.get(rel).copied();
-        let caller_crate_dir = if *lang == Lang::Rust {
-            find_caller_crate_dir(rel, &sorted_crate_dirs)
-        } else {
-            None
-        };
-
-        if let Some((caller_layer, _)) = caller_assign {
-            for (line, ident) in
-                find_forbidden_ident_hits(*lang, &source, &caller_layer.spec.forbid_idents)
-            {
-                violations.push(DagViolation {
-                    rule: "forbid_ident".to_string(),
-                    from: caller_layer.spec.name.clone(),
-                    to: ident.clone(),
-                    file: format!("{rel}:{line}"),
-                    line,
-                    detail: format!(
-                        "layer '{}' forbids identifier '{}'",
-                        caller_layer.spec.name, ident
-                    ),
-                });
-            }
-        }
-
-        for edge in &parsed.imports {
-            if *lang == Lang::Rust {
-                let raw_trim = edge.target.trim();
-                let is_use_like = raw_trim.contains("::")
-                    || raw_trim.contains('{')
-                    || raw_trim.starts_with("use ")
-                    || raw_trim.starts_with("pub use ");
-                let expanded = expand_rust_use_targets(raw_trim);
-                let targets = if expanded.is_empty() {
-                    vec![edge.target.clone()]
-                } else {
-                    expanded
-                };
-                for target in targets {
-                    edges_checked += 1;
-                    let resolved = resolve_import_target_in_workspace(
-                        rel,
-                        *lang,
-                        &target,
-                        &known_files,
-                        caller_crate_dir,
-                        &crate_by_name,
-                        is_use_like,
-                    );
-                    record_edge(
-                        EdgeRef {
-                            rel,
-                            line: edge.line,
-                            raw_target: &target,
-                            resolved: resolved.as_deref(),
-                        },
-                        caller_assign,
-                        &assignments,
-                        &mut graph,
-                        &mut violations,
-                    );
-                }
-            } else {
-                edges_checked += 1;
-                let resolved = resolve_import_target_in_workspace(
-                    rel,
-                    *lang,
-                    &edge.target,
-                    &known_files,
-                    None,
-                    &crate_by_name,
-                    false,
-                );
-                record_edge(
-                    EdgeRef {
-                        rel,
-                        line: edge.line,
-                        raw_target: &edge.target,
-                        resolved: resolved.as_deref(),
-                    },
-                    caller_assign,
-                    &assignments,
-                    &mut graph,
-                    &mut violations,
-                );
-            }
-        }
+        scan_source_file(rel, abs_path, *lang, &mut ctx);
     }
-
-    // Parse Cargo.toml [dependencies] / [build-dependencies] path & workspace edges.
-    let canon_repo = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
-    let canon_repo_s = strip_win_extended_prefix(&canon_repo);
-    for (mrel, mabs) in &cargo_manifests {
-        let Ok(raw) = fs::read_to_string(mabs) else {
-            continue;
-        };
-        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-            continue;
-        };
-        let mdir = mrel
-            .rsplit_once('/')
-            .map(|(d, _)| d.to_string())
-            .unwrap_or_default();
-        let mabs_dir = mabs.parent().unwrap_or(repo);
-        let caller_entry = crate_by_dir
-            .get(&mdir)
-            .map(|c| c.entry.as_str())
-            .unwrap_or(mrel.as_str());
-        let caller_assign = assignments
-            .get(mrel)
-            .or_else(|| assignments.get(caller_entry))
-            .copied();
-
-        for section in ["dependencies", "build-dependencies"] {
-            let Some(deps_tbl) = val.get(section).and_then(|d| d.as_table()) else {
-                continue;
-            };
-            for (dep_key, dep_val) in deps_tbl {
-                let target_abs = if let Some(p_str) = dep_val.get("path").and_then(|x| x.as_str()) {
-                    let cand = mabs_dir.join(p_str);
-                    Some(fs::canonicalize(&cand).unwrap_or(cand))
-                } else if dep_val.get("workspace").and_then(|x| x.as_bool()) == Some(true) {
-                    let lookup = dep_val
-                        .get("package")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(dep_key.as_str());
-                    ws_deps.get(lookup).or_else(|| ws_deps.get(dep_key)).cloned()
-                } else {
-                    None
-                };
-                let Some(tabs) = target_abs else {
-                    continue;
-                };
-                let tabs_s = strip_win_extended_prefix(&tabs);
-                let repo_pref = format!("{}/", canon_repo_s.trim_end_matches('/'));
-                let Some(target_dir_rel) = tabs_s
-                    .strip_prefix(&repo_pref)
-                    .map(normalize_rel)
-                    .or_else(|| {
-                        if tabs_s == canon_repo_s.trim_end_matches('/') {
-                            Some(String::new())
-                        } else {
-                            None
-                        }
-                    })
-                else {
-                    continue;
-                };
-                let target_rel = crate_by_dir
-                    .get(&target_dir_rel)
-                    .map(|c| c.entry.clone())
-                    .unwrap_or_else(|| {
-                        if target_dir_rel.is_empty() {
-                            "Cargo.toml".to_string()
-                        } else {
-                            format!("{target_dir_rel}/Cargo.toml")
-                        }
-                    });
-                let line = find_toml_dep_line(&raw, section, dep_key);
-                edges_checked += 1;
-                record_edge(
-                    EdgeRef {
-                        rel: caller_entry,
-                        line,
-                        raw_target: dep_key,
-                        resolved: Some(&target_rel),
-                    },
-                    caller_assign,
-                    &assignments,
-                    &mut graph,
-                    &mut violations,
-                );
-            }
-        }
-    }
-
+    scan_cargo_manifests(repo, &cargo_manifests, &crate_by_dir, &ws_deps, &mut ctx);
     if cfg.forbid_cycles {
-        for cyc in find_cycles(&graph) {
+        for cyc in find_cycles(&ctx.graph) {
             let first = cyc.first().cloned().unwrap_or_default();
             let last = cyc.get(cyc.len().saturating_sub(2)).cloned().unwrap_or_default();
-            violations.push(DagViolation {
+            ctx.violations.push(DagViolation {
                 rule: "cycle".to_string(),
                 from: first.clone(),
                 to: last,
@@ -1122,57 +1061,77 @@ pub fn check_dag_with_options(
         repo: repo.display().to_string(),
         config: config_path.display().to_string(),
         files_scanned: files.len(),
-        edges_checked,
-        violations,
+        edges_checked: ctx.edges_checked,
+        violations: ctx.violations,
     })
 }
 
-pub fn run_dag_cli(args: &[String]) -> i32 {
-    let mut repo = PathBuf::from(".");
-    let mut config_opt: Option<PathBuf> = None;
-    let mut json_out = false;
-    let mut allow_empty = false;
+struct DagCliOpts {
+    repo: PathBuf,
+    config: Option<PathBuf>,
+    json_out: bool,
+    allow_empty: bool,
+}
+
+fn parse_dag_args(args: &[String]) -> Result<DagCliOpts, String> {
+    let mut opts = DagCliOpts {
+        repo: PathBuf::from("."),
+        config: None,
+        json_out: false,
+        allow_empty: false,
+    };
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--repo" => match parse_flag_value(args, &mut i, "--repo") {
-                Ok(v) => repo = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            s if s.starts_with("--repo=") => {
-                repo = PathBuf::from(s.trim_start_matches("--repo="));
-            }
-            "--config" => match parse_flag_value(args, &mut i, "--config") {
-                Ok(v) => config_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            s if s.starts_with("--config=") => {
-                config_opt = Some(PathBuf::from(s.trim_start_matches("--config=")));
-            }
-            "--json" => json_out = true,
-            "--allow-empty" => allow_empty = true,
-            other => {
-                eprintln!("ERROR: unknown flag for dag: {other}");
-                return 2;
-            }
+        let raw = args[i].as_str();
+        let key = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw);
+        match key {
+            "--repo" => opts.repo = PathBuf::from(parse_flag_value(args, &mut i, key)?),
+            "--config" => opts.config = Some(PathBuf::from(parse_flag_value(args, &mut i, key)?)),
+            "--json" => opts.json_out = true,
+            "--allow-empty" => opts.allow_empty = true,
+            other => return Err(format!("unknown flag for dag: {other}")),
         }
         i += 1;
     }
+    Ok(opts)
+}
 
-    let config_path = config_opt.unwrap_or_else(|| repo.join("formal").join("arch_gates.toml"));
+fn print_dag_report(report: &DagReport, json_out: bool) -> Result<(), String> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(report).map_err(|e| format!("json serialization failed: {e}"))?);
+        return Ok(());
+    }
+    println!(
+        "DAG {} | files={} edges={} violations={}",
+        report.config,
+        report.files_scanned,
+        report.edges_checked,
+        report.violations.len()
+    );
+    if report.violations.is_empty() {
+        return Ok(());
+    }
+    println!("Rule           | From -> To                     | Location | Detail");
+    println!("---------------+--------------------------------+----------+-------");
+    for v in &report.violations {
+        println!("{:<14} | {} -> {} | {} | {}", v.rule, v.from, v.to, v.file, v.detail);
+    }
+    Ok(())
+}
+
+pub fn run_dag_cli(args: &[String]) -> i32 {
+    let opts = match parse_dag_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 2;
+        }
+    };
+    let config_path = opts.config.unwrap_or_else(|| opts.repo.join("formal").join("arch_gates.toml"));
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!(
-                "ERROR: missing or unreadable arch_gates config '{}': {e}",
-                config_path.display()
-            );
+            eprintln!("ERROR: missing or unreadable arch_gates config '{}': {e}", config_path.display());
             return 2;
         }
     };
@@ -1183,248 +1142,192 @@ pub fn run_dag_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let allow_unlayered = raw_val
-        .get("allow_unlayered")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let allow_unlayered = raw_val.get("allow_unlayered").and_then(|v| v.as_bool()).unwrap_or(false);
     let cfg: ArchGatesConfig = match raw_val.try_into() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "ERROR: invalid TOML in '{}': {e}",
-                config_path.display()
-            );
+            eprintln!("ERROR: invalid TOML in '{}': {e}", config_path.display());
             return 2;
         }
     };
-    let report = match check_dag_with_options(&repo, &config_path, &cfg, allow_unlayered) {
+    let report = match check_dag_with_options(&opts.repo, &config_path, &cfg, allow_unlayered) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ERROR: {e}");
             return 2;
         }
     };
-
-    if json_out {
-        match serde_json::to_string_pretty(&report) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("ERROR: json serialization failed: {e}");
-                return 2;
-            }
-        }
-    } else {
-        println!(
-            "DAG {} | files={} edges={} violations={}",
-            report.config,
-            report.files_scanned,
-            report.edges_checked,
-            report.violations.len()
-        );
-        if !report.violations.is_empty() {
-            println!("Rule           | From -> To                     | Location | Detail");
-            println!("---------------+--------------------------------+----------+-------");
-            for v in &report.violations {
-                println!(
-                    "{:<14} | {} -> {} | {} | {}",
-                    v.rule, v.from, v.to, v.file, v.detail
-                );
-            }
-        }
+    if let Err(e) = print_dag_report(&report, opts.json_out) {
+        eprintln!("ERROR: {e}");
+        return 2;
     }
-    if !allow_empty && report.edges_checked == 0 {
+    if !opts.allow_empty && report.edges_checked == 0 {
         eprintln!("ERROR: DAG check inspected 0 edges (fail-closed; pass --allow-empty to exempt)");
         return 2;
     }
-    if report.violations.is_empty() {
-        0
-    } else {
-        1
+    if report.violations.is_empty() { 0 } else { 1 }
+}
+
+// ---------- Z3 Anchors & Proofs ----------
+
+fn find_plugin_venv_file(subpath: &str, rels: &[&str]) -> Option<PathBuf> {
+    let vars = [std::env::var_os("USERPROFILE"), std::env::var_os("HOME")];
+    for var in vars.into_iter().flatten() {
+        let base = PathBuf::from(var)
+            .join(".gemini/config/plugins/formal-verification")
+            .join(subpath);
+        if let Some(found) = rels.iter().map(|r| base.join(r)).find(|c| c.is_file()) {
+            return Some(found);
+        }
     }
+    None
 }
 
 fn discover_z3_engine() -> Option<Z3Engine> {
     if let Some(p) = find_in_path(&["z3", "z3.exe"]) {
         return Some(Z3Engine::Native(p));
     }
-    let home_vars = [
-        std::env::var_os("USERPROFILE"),
-        std::env::var_os("HOME"),
-    ];
-    for var in home_vars.into_iter().flatten() {
-        let base = PathBuf::from(var)
-            .join(".gemini")
-            .join("config")
-            .join("plugins")
-            .join("formal-verification")
-            .join("venvs")
-            .join("z3");
-        for rel in [
-            "bin/z3.exe",
-            "bin/z3",
-            "Scripts/z3.exe",
-            "Lib/site-packages/z3/bin/z3.exe",
-        ] {
-            let cand = base.join(rel);
-            if cand.is_file() {
-                return Some(Z3Engine::Native(cand));
-            }
+    let rels = ["bin/z3.exe", "bin/z3", "Scripts/z3.exe", "Lib/site-packages/z3/bin/z3.exe"];
+    if let Some(p) = find_plugin_venv_file("venvs/z3", &rels) {
+        return Some(Z3Engine::Native(p));
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let out = Command::new("wsl.exe").args(["which", "z3"]).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !path.is_empty()).then_some(Z3Engine::Wsl(path))
+}
+
+struct SmtScanState<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    i: usize,
+    push_depth: usize,
+    expect_sat: bool,
+    expect_unsat: bool,
+    checks: Vec<bool>,
+}
+
+impl<'a> SmtScanState<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), i: 0, push_depth: 0, expect_sat: false, expect_unsat: false, checks: Vec::new() }
+    }
+
+    fn scan_comment(&mut self) {
+        let start = self.i;
+        while self.i < self.bytes.len() && self.bytes[self.i] != b'\n' {
+            self.i += 1;
+        }
+        let comment = String::from_utf8_lossy(&self.bytes[start..self.i]).to_ascii_lowercase();
+        if comment.contains("@expect-sat") {
+            self.expect_sat = true;
+            self.expect_unsat = false;
+        } else if comment.contains("@expect-unsat") {
+            self.expect_unsat = true;
+            self.expect_sat = false;
         }
     }
-    if cfg!(windows) {
-        if let Ok(out) = Command::new("wsl.exe").args(["which", "z3"]).output() {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(Z3Engine::Wsl(path));
+
+    fn scan_string(&mut self) {
+        self.i += 1;
+        while self.i < self.bytes.len() {
+            if self.bytes[self.i] != b'"' {
+                self.i += 1;
+                continue;
+            }
+            if self.bytes.get(self.i + 1) == Some(&b'"') {
+                self.i += 2;
+                continue;
+            }
+            self.i += 1;
+            break;
+        }
+    }
+
+    fn read_leading_uint(&self) -> usize {
+        let mut j = self.i;
+        while j < self.bytes.len() && self.bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        while j < self.bytes.len() && self.bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > start { self.src[start..j].parse::<usize>().unwrap_or(1) } else { 1 }
+    }
+
+    fn scan_inline_hint(&self) -> (bool, bool) {
+        let mut k = self.i;
+        while k < self.bytes.len() && self.bytes[k] != b'\n' {
+            if self.bytes[k] != b';' {
+                k += 1;
+                continue;
+            }
+            let c_end = self.bytes[k..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|d| k + d)
+                .unwrap_or(self.bytes.len());
+            let txt = String::from_utf8_lossy(&self.bytes[k..c_end]).to_ascii_lowercase();
+            return (txt.contains("@expect-sat"), txt.contains("@expect-unsat"));
+        }
+        (false, false)
+    }
+
+    fn scan_form_head(&mut self) {
+        self.i += 1;
+        while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+        let start = self.i;
+        while self.i < self.bytes.len()
+            && !self.bytes[self.i].is_ascii_whitespace()
+            && !matches!(self.bytes[self.i], b'(' | b')' | b';')
+        {
+            self.i += 1;
+        }
+        match &self.src[start..self.i] {
+            "push" => self.push_depth = self.push_depth.saturating_add(self.read_leading_uint()),
+            "pop" => self.push_depth = self.push_depth.saturating_sub(self.read_leading_uint()),
+            "echo" => {
+                let mut j = self.i;
+                while j < self.bytes.len() && !matches!(self.bytes[j], b')' | b'\n') {
+                    j += 1;
+                }
+                let rest = self.src[self.i..j].to_ascii_lowercase();
+                if rest.contains("@expect-sat") || rest.contains("expect-sat") || rest.contains("vacuity") || rest.contains("witness") {
+                    self.expect_sat = true;
+                    self.expect_unsat = false;
+                } else if rest.contains("@expect-unsat") || rest.contains("expect-unsat") {
+                    self.expect_unsat = true;
+                    self.expect_sat = false;
                 }
             }
+            "check-sat" | "check-sat-assuming" => {
+                let (inline_sat, inline_unsat) = self.scan_inline_hint();
+                let allow_sat = !(self.expect_unsat || inline_unsat)
+                    && (self.expect_sat || inline_sat || self.push_depth > 0);
+                self.checks.push(allow_sat);
+                self.expect_sat = false;
+                self.expect_unsat = false;
+            }
+            _ => {}
         }
     }
-    None
 }
 
 fn parse_smt2_check_expectations(smt2_src: &str) -> Vec<bool> {
-    let bytes = smt2_src.as_bytes();
-    let mut i = 0usize;
-    let mut push_depth = 0usize;
-    let mut expect_sat_hint = false;
-    let mut expect_unsat_hint = false;
-    let mut checks: Vec<bool> = Vec::new();
-
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b';' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            let comment = String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase();
-            if comment.contains("@expect-sat") {
-                expect_sat_hint = true;
-                expect_unsat_hint = false;
-            } else if comment.contains("@expect-unsat") {
-                expect_unsat_hint = true;
-                expect_sat_hint = false;
-            }
-            continue;
+    let mut s = SmtScanState::new(smt2_src);
+    while s.i < s.bytes.len() {
+        match s.bytes[s.i] {
+            b';' => s.scan_comment(),
+            b'"' => s.scan_string(),
+            b'(' => s.scan_form_head(),
+            _ => s.i += 1,
         }
-        if ch == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'(' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let tok_start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b'('
-                && bytes[i] != b')'
-                && bytes[i] != b';'
-            {
-                i += 1;
-            }
-            let head = &smt2_src[tok_start..i];
-            match head {
-                "push" => {
-                    let mut n = 1usize;
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    let num_start = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    if j > num_start {
-                        n = smt2_src[num_start..j].parse::<usize>().unwrap_or(1);
-                    }
-                    push_depth = push_depth.saturating_add(n);
-                }
-                "pop" => {
-                    let mut n = 1usize;
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    let num_start = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    if j > num_start {
-                        n = smt2_src[num_start..j].parse::<usize>().unwrap_or(1);
-                    }
-                    push_depth = push_depth.saturating_sub(n);
-                }
-                "echo" => {
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j] != b')' && bytes[j] != b'\n' {
-                        j += 1;
-                    }
-                    let rest = smt2_src[i..j].to_ascii_lowercase();
-                    if rest.contains("@expect-sat") || rest.contains("expect-sat") || rest.contains("vacuity") || rest.contains("witness") {
-                        expect_sat_hint = true;
-                        expect_unsat_hint = false;
-                    } else if rest.contains("@expect-unsat") || rest.contains("expect-unsat") {
-                        expect_unsat_hint = true;
-                        expect_sat_hint = false;
-                    }
-                }
-                "check-sat" | "check-sat-assuming" => {
-                    let mut inline_sat = false;
-                    let mut inline_unsat = false;
-                    let mut k = i;
-                    while k < bytes.len() && bytes[k] != b'\n' {
-                        if bytes[k] == b';' {
-                            let c_end = bytes[k..]
-                                .iter()
-                                .position(|&b| b == b'\n')
-                                .map(|d| k + d)
-                                .unwrap_or(bytes.len());
-                            let c_txt = String::from_utf8_lossy(&bytes[k..c_end]).to_ascii_lowercase();
-                            if c_txt.contains("@expect-sat") {
-                                inline_sat = true;
-                            } else if c_txt.contains("@expect-unsat") {
-                                inline_unsat = true;
-                            }
-                            break;
-                        }
-                        k += 1;
-                    }
-                    let allow_sat = if expect_unsat_hint || inline_unsat {
-                        false
-                    } else {
-                        expect_sat_hint || inline_sat || push_depth > 0
-                    };
-                    checks.push(allow_sat);
-                    expect_sat_hint = false;
-                    expect_unsat_hint = false;
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if ch == b')' {
-            i += 1;
-            continue;
-        }
-        i += 1;
     }
-    checks
+    s.checks
 }
 
 /// Evaluate Z3 stdout/stderr against `.smt2` non-vacuity expectations (`(push)...(pop)` / `; @expect-sat`).
@@ -1439,21 +1342,14 @@ pub fn evaluate_z3_output(
     let mut bad_lines = Vec::new();
     for line in stdout.lines().chain(stderr.lines()) {
         let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if t == "unsat" || t == "sat" || t == "unknown" {
+        if matches!(t, "unsat" | "sat" | "unknown") {
             verdicts.push(t);
         } else if t.starts_with("(error") || t.contains("ERROR") {
             bad_lines.push(t.to_string());
         }
     }
     if !exit_ok {
-        let msg = if bad_lines.is_empty() {
-            stderr.trim().to_string()
-        } else {
-            bad_lines.join("; ")
-        };
+        let msg = if bad_lines.is_empty() { stderr.trim().to_string() } else { bad_lines.join("; ") };
         return (false, "error".to_string(), msg);
     }
     if !bad_lines.is_empty() {
@@ -1465,66 +1361,30 @@ pub fn evaluate_z3_output(
     let unsat_count = verdicts.iter().filter(|&&v| v == "unsat").count();
     let sat_count = verdicts.iter().filter(|&&v| v == "sat").count();
     if unsat_count == 0 {
+        let tag = if sat_count > 0 { "sat" } else { "no_verdict" };
+        return (false, tag.to_string(), "z3 exited 0 without emitting at least one proof 'unsat'".to_string());
+    }
+    if sat_count == 0 {
+        return (true, "unsat".to_string(), format!("{unsat_count} unsat check(s)"));
+    }
+    if verdicts.len() != expected_allow_sat.len() {
         return (
             false,
-            if sat_count > 0 { "sat" } else { "no_verdict" }.to_string(),
-            "z3 exited 0 without emitting at least one proof 'unsat'".to_string(),
+            "sat".to_string(),
+            format!("unexpected sat output ({} verdict(s) vs {} parsed check-sat)", verdicts.len(), expected_allow_sat.len()),
         );
     }
-    if sat_count > 0 {
-        if verdicts.len() != expected_allow_sat.len() {
-            return (
-                false,
-                "sat".to_string(),
-                format!(
-                    "unexpected sat output ({} verdict(s) vs {} parsed check-sat)",
-                    verdicts.len(),
-                    expected_allow_sat.len()
-                ),
-            );
+    for (idx, (&v, &allow_sat)) in verdicts.iter().zip(expected_allow_sat.iter()).enumerate() {
+        if v == "sat" && !allow_sat {
+            return (false, "sat".to_string(), format!("proof check #{} returned unexpected 'sat'", idx + 1));
         }
-        for (idx, (&v, &allow_sat)) in verdicts.iter().zip(expected_allow_sat.iter()).enumerate() {
-            if v == "sat" && !allow_sat {
-                return (
-                    false,
-                    "sat".to_string(),
-                    format!("proof check #{} returned unexpected 'sat'", idx + 1),
-                );
-            }
-        }
-        return (
-            true,
-            "unsat".to_string(),
-            format!("{unsat_count} unsat check(s), {sat_count} non-vacuity sat check(s)"),
-        );
     }
-    (true, "unsat".to_string(), format!("{unsat_count} unsat check(s)"))
+    (true, "unsat".to_string(), format!("{unsat_count} unsat check(s), {sat_count} non-vacuity sat check(s)"))
 }
 
 fn discover_legacy_python() -> Option<PathBuf> {
-    let home_vars = [
-        std::env::var_os("USERPROFILE"),
-        std::env::var_os("HOME"),
-    ];
-    for var in home_vars.into_iter().flatten() {
-        let fv = PathBuf::from(var)
-            .join(".gemini")
-            .join("config")
-            .join("plugins")
-            .join("formal-verification");
-        for rel in [
-            ".venv/Scripts/python.exe",
-            ".venv/bin/python",
-            "venvs/z3/Scripts/python.exe",
-            "venvs/z3/bin/python",
-        ] {
-            let cand = fv.join(rel);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    find_in_path(&["python3", "python", "python.exe"])
+    let rels = [".venv/Scripts/python.exe", ".venv/bin/python", "venvs/z3/Scripts/python.exe", "venvs/z3/bin/python"];
+    find_plugin_venv_file("", &rels).or_else(|| find_in_path(&["python3", "python", "python.exe"]))
 }
 
 fn run_single_z3_proof(engine: &Z3Engine, smt2_path: &Path) -> (bool, String, String) {
@@ -1550,55 +1410,155 @@ fn run_single_z3_proof(engine: &Z3Engine, smt2_path: &Path) -> (bool, String, St
     (ok, verdict, detail)
 }
 
-pub fn run_z3_cli(args: &[String]) -> i32 {
-    let mut repo = PathBuf::from(".");
-    let mut config_opt: Option<PathBuf> = None;
-    let mut anchors_only = false;
-    let mut skip_legacy = false;
-    let mut json_out = false;
+struct Z3CliOpts {
+    repo: PathBuf,
+    config: Option<PathBuf>,
+    anchors_only: bool,
+    skip_legacy: bool,
+    json_out: bool,
+}
+
+fn parse_z3_args(args: &[String]) -> Result<Z3CliOpts, String> {
+    let mut opts = Z3CliOpts {
+        repo: PathBuf::from("."),
+        config: None,
+        anchors_only: false,
+        skip_legacy: false,
+        json_out: false,
+    };
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--repo" => match parse_flag_value(args, &mut i, "--repo") {
-                Ok(v) => repo = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            s if s.starts_with("--repo=") => {
-                repo = PathBuf::from(s.trim_start_matches("--repo="));
-            }
-            "--config" => match parse_flag_value(args, &mut i, "--config") {
-                Ok(v) => config_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            s if s.starts_with("--config=") => {
-                config_opt = Some(PathBuf::from(s.trim_start_matches("--config=")));
-            }
-            "--anchors-only" => anchors_only = true,
-            "--include-legacy" => skip_legacy = false,
-            "--skip-legacy" => skip_legacy = true,
-            "--json" => json_out = true,
-            other => {
-                eprintln!("ERROR: unknown flag for z3: {other}");
-                return 2;
-            }
+        let raw = args[i].as_str();
+        let key = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw);
+        match key {
+            "--repo" => opts.repo = PathBuf::from(parse_flag_value(args, &mut i, key)?),
+            "--config" => opts.config = Some(PathBuf::from(parse_flag_value(args, &mut i, key)?)),
+            "--anchors-only" => opts.anchors_only = true,
+            "--include-legacy" => opts.skip_legacy = false,
+            "--skip-legacy" => opts.skip_legacy = true,
+            "--json" => opts.json_out = true,
+            other => return Err(format!("unknown flag for z3: {other}")),
         }
         i += 1;
     }
+    Ok(opts)
+}
 
-    let config_path = config_opt.unwrap_or_else(|| repo.join("formal").join("z3_contracts.toml"));
+fn check_z3_anchor(repo: &Path, anchor: &crate::types::Z3AnchorSpec) -> Z3AnchorResult {
+    let fail = |detail: String| Z3AnchorResult {
+        symbol: anchor.symbol.clone(),
+        file: anchor.file.clone(),
+        expected: anchor.expected,
+        actual: None,
+        line: None,
+        ok: false,
+        detail,
+    };
+    let abs = repo.join(&anchor.file);
+    let Some(lang) = Lang::from_path(&abs) else {
+        return fail(format!("unsupported source language for '{}'", anchor.file));
+    };
+    let source = match fs::read_to_string(&abs) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("cannot read '{}': {e}", abs.display())),
+    };
+    match cst::extract_constant_value(lang, &source, &anchor.symbol, anchor.ifdef_branch.as_deref()) {
+        Ok(Some((line, actual))) => {
+            let ok = actual == anchor.expected;
+            let detail = if ok { "matched".to_string() } else { format!("expected {}, got {actual}", anchor.expected) };
+            Z3AnchorResult { symbol: anchor.symbol.clone(), file: anchor.file.clone(), expected: anchor.expected, actual: Some(actual), line: Some(line), ok, detail }
+        }
+        Ok(None) => fail(format!("constant '{}' not found", anchor.symbol)),
+        Err(e) => fail(e),
+    }
+}
+
+fn run_z3_proofs(repo: &Path, cfg: &Z3ContractsConfig) -> Result<Vec<Z3ProofResult>, String> {
+    let Some(engine) = discover_z3_engine() else {
+        return Err("[BLOCKED_MISSING_PREREQ]: native z3 executable not found".to_string());
+    };
+    let mut results = Vec::new();
+    for proof in &cfg.proofs {
+        let smt_path = repo.join(&proof.smt2_file);
+        if !smt_path.is_file() {
+            results.push(Z3ProofResult {
+                name: proof.name.clone(),
+                smt2_file: proof.smt2_file.clone(),
+                ok: false,
+                verdict: "missing".to_string(),
+                detail: format!("file not found: {}", smt_path.display()),
+            });
+            continue;
+        }
+        let (ok, verdict, detail) = run_single_z3_proof(&engine, &smt_path);
+        results.push(Z3ProofResult { name: proof.name.clone(), smt2_file: proof.smt2_file.clone(), ok, verdict, detail });
+    }
+    Ok(results)
+}
+
+fn run_legacy_runners(repo: &Path, runners: &[String]) -> Result<Vec<(String, bool, String)>, String> {
+    let Some(py_bin) = discover_legacy_python() else {
+        return Err("[BLOCKED_MISSING_PREREQ]: python executable not found for legacy_python_runners".to_string());
+    };
+    let mut out_rows = Vec::new();
+    for runner in runners {
+        let script = repo.join(runner);
+        if !script.is_file() {
+            out_rows.push((runner.clone(), false, format!("script not found: {}", script.display())));
+            continue;
+        }
+        match Command::new(&py_bin).arg("-B").arg(&script).current_dir(repo).output() {
+            Ok(o) => {
+                let ok = o.status.success();
+                let tail = if ok { "ok".to_string() } else { String::from_utf8_lossy(&o.stderr).trim().to_string() };
+                out_rows.push((runner.clone(), ok, tail));
+            }
+            Err(e) => out_rows.push((runner.clone(), false, format!("spawn failed: {e}"))),
+        }
+    }
+    Ok(out_rows)
+}
+
+fn print_z3_report(report: &Z3Report, json_out: bool) -> Result<(), String> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(report).map_err(|e| format!("json serialization failed: {e}"))?);
+        return Ok(());
+    }
+    for w in &report.warnings {
+        eprintln!("{w}");
+    }
+    let a_pass = report.anchors.iter().filter(|a| a.ok).count();
+    let p_pass = report.proofs.iter().filter(|p| p.ok).count();
+    let l_pass = report.legacy_runners.iter().filter(|(_, ok, _)| *ok).count();
+    println!(
+        "Z3 {} | anchors={a_pass}/{} | proofs={p_pass}/{} | legacy={l_pass}/{}",
+        report.config, report.anchors.len(), report.proofs.len(), report.legacy_runners.len()
+    );
+    for a in report.anchors.iter().filter(|a| !a.ok) {
+        println!("  [ANCHOR FAIL] {} @ {}: {}", a.symbol, a.file, a.detail);
+    }
+    for p in report.proofs.iter().filter(|p| !p.ok) {
+        println!("  [PROOF FAIL] {} ({}): {} — {}", p.name, p.smt2_file, p.verdict, p.detail);
+    }
+    for (r, _ok, detail) in report.legacy_runners.iter().filter(|(_, ok, _)| !*ok) {
+        println!("  [LEGACY FAIL] {r}: {detail}");
+    }
+    Ok(())
+}
+
+pub fn run_z3_cli(args: &[String]) -> i32 {
+    let opts = match parse_z3_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 2;
+        }
+    };
+    let config_path = opts.config.unwrap_or_else(|| opts.repo.join("formal").join("z3_contracts.toml"));
     let raw = match fs::read_to_string(&config_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!(
-                "ERROR: missing or unreadable z3_contracts config '{}': {e}",
-                config_path.display()
-            );
+            eprintln!("ERROR: missing or unreadable z3_contracts config '{}': {e}", config_path.display());
             return 2;
         }
     };
@@ -1609,205 +1569,47 @@ pub fn run_z3_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-
     let mut report = Z3Report {
-        repo: repo.display().to_string(),
+        repo: opts.repo.display().to_string(),
         config: config_path.display().to_string(),
-        anchors: Vec::new(),
+        anchors: cfg.anchors.iter().map(|a| check_z3_anchor(&opts.repo, a)).collect(),
         proofs: Vec::new(),
         legacy_runners: Vec::new(),
         warnings: Vec::new(),
     };
-
-    for anchor in &cfg.anchors {
-        let abs = repo.join(&anchor.file);
-        let Some(lang) = Lang::from_path(&abs) else {
-            report.anchors.push(Z3AnchorResult {
-                symbol: anchor.symbol.clone(),
-                file: anchor.file.clone(),
-                expected: anchor.expected,
-                actual: None,
-                line: None,
-                ok: false,
-                detail: format!("unsupported source language for '{}'", anchor.file),
-            });
-            continue;
-        };
-        let source = match fs::read_to_string(&abs) {
-            Ok(s) => s,
+    if !opts.anchors_only && !cfg.proofs.is_empty() {
+        match run_z3_proofs(&opts.repo, &cfg) {
+            Ok(p) => report.proofs = p,
             Err(e) => {
-                report.anchors.push(Z3AnchorResult {
-                    symbol: anchor.symbol.clone(),
-                    file: anchor.file.clone(),
-                    expected: anchor.expected,
-                    actual: None,
-                    line: None,
-                    ok: false,
-                    detail: format!("cannot read '{}': {e}", abs.display()),
-                });
-                continue;
-            }
-        };
-        match cst::extract_constant_value(lang, &source, &anchor.symbol, anchor.ifdef_branch.as_deref()) {
-            Ok(Some((line, actual))) => {
-                let ok = actual == anchor.expected;
-                report.anchors.push(Z3AnchorResult {
-                    symbol: anchor.symbol.clone(),
-                    file: anchor.file.clone(),
-                    expected: anchor.expected,
-                    actual: Some(actual),
-                    line: Some(line),
-                    ok,
-                    detail: if ok {
-                        "matched".to_string()
-                    } else {
-                        format!("expected {}, got {actual}", anchor.expected)
-                    },
-                });
-            }
-            Ok(None) => {
-                report.anchors.push(Z3AnchorResult {
-                    symbol: anchor.symbol.clone(),
-                    file: anchor.file.clone(),
-                    expected: anchor.expected,
-                    actual: None,
-                    line: None,
-                    ok: false,
-                    detail: format!("constant '{}' not found", anchor.symbol),
-                });
-            }
-            Err(e) => {
-                report.anchors.push(Z3AnchorResult {
-                    symbol: anchor.symbol.clone(),
-                    file: anchor.file.clone(),
-                    expected: anchor.expected,
-                    actual: None,
-                    line: None,
-                    ok: false,
-                    detail: e,
-                });
-            }
-        }
-    }
-
-    if !anchors_only && !cfg.proofs.is_empty() {
-        let Some(engine) = discover_z3_engine() else {
-            eprintln!("[BLOCKED_MISSING_PREREQ]: native z3 executable not found");
-            return 2;
-        };
-        for proof in &cfg.proofs {
-            let smt_path = repo.join(&proof.smt2_file);
-            if !smt_path.is_file() {
-                report.proofs.push(Z3ProofResult {
-                    name: proof.name.clone(),
-                    smt2_file: proof.smt2_file.clone(),
-                    ok: false,
-                    verdict: "missing".to_string(),
-                    detail: format!("file not found: {}", smt_path.display()),
-                });
-                continue;
-            }
-            let (ok, verdict, detail) = run_single_z3_proof(&engine, &smt_path);
-            report.proofs.push(Z3ProofResult {
-                name: proof.name.clone(),
-                smt2_file: proof.smt2_file.clone(),
-                ok,
-                verdict,
-                detail,
-            });
-        }
-    }
-
-    let mut partial_legacy_skip = false;
-    if !anchors_only && !cfg.legacy_python_runners.is_empty() {
-        if !skip_legacy {
-            let py = discover_legacy_python();
-            let Some(py_bin) = py else {
-                eprintln!("[BLOCKED_MISSING_PREREQ]: python executable not found for legacy_python_runners");
+                eprintln!("{e}");
                 return 2;
-            };
-            for runner in &cfg.legacy_python_runners {
-                let script = repo.join(runner);
-                if !script.is_file() {
-                    report.legacy_runners.push((
-                        runner.clone(),
-                        false,
-                        format!("script not found: {}", script.display()),
-                    ));
-                    continue;
-                }
-                match Command::new(&py_bin)
-                    .arg("-B")
-                    .arg(&script)
-                    .current_dir(&repo)
-                    .output()
-                {
-                    Ok(o) => {
-                        let ok = o.status.success();
-                        let tail = if ok {
-                            "ok".to_string()
-                        } else {
-                            String::from_utf8_lossy(&o.stderr).trim().to_string()
-                        };
-                        report.legacy_runners.push((runner.clone(), ok, tail));
-                    }
-                    Err(e) => report
-                        .legacy_runners
-                        .push((runner.clone(), false, format!("spawn failed: {e}"))),
-                }
             }
-        } else {
+        }
+    }
+    let mut partial_legacy_skip = false;
+    if !opts.anchors_only && !cfg.legacy_python_runners.is_empty() {
+        if opts.skip_legacy {
             partial_legacy_skip = true;
             report.warnings.push(format!(
                 "[PARTIAL / UNVERIFIED]: {} legacy_python_runners skipped via --skip-legacy",
                 cfg.legacy_python_runners.len()
             ));
-        }
-    }
-
-    let anchors_ok = report.anchors.iter().all(|a| a.ok);
-    let proofs_ok = report.proofs.iter().all(|p| p.ok);
-    let legacy_ok = report.legacy_runners.iter().all(|(_, ok, _)| *ok);
-    let all_ok = anchors_ok && proofs_ok && legacy_ok;
-
-    if json_out {
-        match serde_json::to_string_pretty(&report) {
-            Ok(s) => println!("{s}"),
-            Err(e) => {
-                eprintln!("ERROR: json serialization failed: {e}");
-                return 2;
+        } else {
+            match run_legacy_runners(&opts.repo, &cfg.legacy_python_runners) {
+                Ok(r) => report.legacy_runners = r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
             }
         }
-    } else {
-        for w in &report.warnings {
-            eprintln!("{w}");
-        }
-        let a_pass = report.anchors.iter().filter(|a| a.ok).count();
-        let p_pass = report.proofs.iter().filter(|p| p.ok).count();
-        let l_pass = report.legacy_runners.iter().filter(|(_, ok, _)| *ok).count();
-        println!(
-            "Z3 {} | anchors={a_pass}/{} | proofs={p_pass}/{} | legacy={l_pass}/{}",
-            report.config,
-            report.anchors.len(),
-            report.proofs.len(),
-            report.legacy_runners.len()
-        );
-        for a in report.anchors.iter().filter(|a| !a.ok) {
-            println!("  [ANCHOR FAIL] {} @ {}: {}", a.symbol, a.file, a.detail);
-        }
-        for p in report.proofs.iter().filter(|p| !p.ok) {
-            println!("  [PROOF FAIL] {} ({}): {} — {}", p.name, p.smt2_file, p.verdict, p.detail);
-        }
-        for (r, _ok, detail) in report.legacy_runners.iter().filter(|(_, ok, _)| !*ok) {
-            println!("  [LEGACY FAIL] {r}: {detail}");
-        }
     }
-
-    if partial_legacy_skip {
-        2
-    } else if all_ok {
-        0
-    } else {
-        1
+    let all_ok = report.anchors.iter().all(|a| a.ok)
+        && report.proofs.iter().all(|p| p.ok)
+        && report.legacy_runners.iter().all(|(_, ok, _)| *ok);
+    if let Err(e) = print_z3_report(&report, opts.json_out) {
+        eprintln!("ERROR: {e}");
+        return 2;
     }
+    if partial_legacy_skip { 2 } else if all_ok { 0 } else { 1 }
 }

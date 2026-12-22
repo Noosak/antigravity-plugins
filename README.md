@@ -31,8 +31,16 @@ whitelist `.gitignore`.
 - **RoPE Δ-hop decay and `.agy.toml`**: `config/coarse_routes.toml` stays
   universal and capped at 12 rules while target repositories supply local routes and
   exemptions in `.agy.toml`.
-- **Four-step anti-sycophancy loop**: Diff inspection detects lint gags, error
-  swallows, assertion weakening, and shallow splits before commit.
+- **Machine-native verification records**: Gate commands emit compact machine
+  JSON summaries and `stamp.json` receipts instead of prose tables or HTML reports.
+- **Four-step anti-sycophancy workflow**: Combine `[PREMISE_FALSIFIED]` premise
+  checks, blocking `unresolved_appeasements` stamp gating, and
+  `[CO_MUTATED_CONTRACT]` co-edit flags.
+  Reviewers consume sharded `<= 6 KB` output from `--audit-pack --shard <id>`.
+- **Declarative `.scm` rules and `.agy.toml`**: Author `scope = "loop_or_hot"`
+  rules in `config/queries/*.scm` with `config/triage_rules.toml`.
+  Target repositories override `hot_paths`, `disable_rules`, and
+  `allow_appeasements` in `.agy.toml`.
 - **Cognitive locality and focal projection**: Focus on nesting depth, state
   islands, scattered methods, and deduplicated arity instead of 800-line file caps.
   `agy-gate focus` projects 120-line, 240-line, or 400-line slices tuned to the
@@ -40,9 +48,11 @@ whitelist `.gitignore`.
 
 ## Repository Layout
 
-- `bin/agy-gate-run` and `bin/agy-gate-run.cmd`: Dual-OS launchers managing an
-  immutable `.src_hash`-keyed binary cache.
+- `bin/agy-gate-run` and `bin/agy-gate-run.cmd`: Dual-OS launchers managing a
+  `.src_hash`-keyed binary cache with prebuilt fallback from
+  `$AGY_GATE_PREBUILT_DIR` or `bin/prebuilt/`.
   Run `self-sync --update-hash` after modifying `tools/agy-gate`.
+  Missing both prebuilt and `cargo` exits `2` with `[BLOCKED_MISSING_PREREQ]`.
 - `scripts/_plugin_verifier.py`: Thin transition shim forwarding child
   `verify_plugin.py` calls to `agy-gate plugin-verify` until Stage 2 migrates
   child `.githooks/pre-commit`.
@@ -55,8 +65,8 @@ whitelist `.gitignore`.
 - `config/canaries/core_gates.toml`: Paired positive and benign near-miss controls
   checked during verification.
 - `tools/agy-gate/`: Rust source crate exposing `hook`, `triage`, `focus`, `dag`,
-  `z3`, `tlc`, `collect-tlc`, `audit-report`, `log`, `self-sync`, `plugin-verify`,
-  `plugin-sync`, and `plugin-audit`.
+  `z3`, `tlc`, `log`, `self-sync`, `plugin-verify`, `plugin-sync`, and
+  `plugin-audit`.
 
 ## Self-Maintenance Lifecycle
 
@@ -67,7 +77,7 @@ whitelist `.gitignore`.
   `SKILL.md` with `1-In, 1-Out` replacement.
 - Stage 1 keeps all 9 child submodules untouched while parent-level infrastructure
   is verified.
-- A follow-up Stage 2 roadmap adds per-plugin `agy_plugin.toml` SPI manifests and
+- Per-plugin `*/agy_plugin.toml` manifests feed SPI auto-discovery alongside
   `agy-gate plugin-audit` coupling enforcement.
 
 ## Bootstrap on a New Machine

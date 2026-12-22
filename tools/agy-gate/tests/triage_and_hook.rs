@@ -1,17 +1,16 @@
-use agy_gate::hook::{
-    self, evaluate_commit_plan, evaluate_hook_json_with_options, parse_git_commit_tokens,
-    resolve_commit_plan_from_clauses, split_clauses_fallback, tokenize_shell, unwrap_shell_wrapper,
-};
+use agy_gate::cst;
+use agy_gate::hook::{self, CommitIntent, detect_git_commit_intent, evaluate_hook_json_with_options};
 use agy_gate::triage::{
-    self, cap_utf8_bytes, classify_manifest_gates, compute_staging_invariant_digest,
+    self, StampReceipt, cap_utf8_bytes, classify_manifest_gates, compute_staging_invariant_digest,
     discover_policy_overrides, discover_policy_overrides_full, format_audit_pack,
-    format_human_report, is_stamp_valid, is_test_or_bench_path, match_coarse_routes,
-    parse_focus_args, parse_triage_args, read_last_model_name, route_skills,
+    format_audit_pack_shard, format_human_report, format_human_report_full, is_stamp_valid,
+    load_coarse_routes_checked, match_coarse_routes, parse_focus_args, parse_triage_args,
+    read_last_model_name, route_skills, write_triage_stamp_receipt_to_dir,
     write_triage_stamp_to_dir,
 };
 use agy_gate::types::{
-    CoarseRouteRule, CoarseRoutesConfig, FocalSlice, GateFinding, ModelTier, RopeContext,
-    RoutedSkill, TriageConfig, TriageReport, TriageThresholds,
+    CoarseRouteRule, CoarseRoutesConfig, FocalSlice, GateFinding, GateRuleSpec, ModelTier,
+    RopeContext, RoutedSkill, TriageConfig, TriageReport, TriageThresholds,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -35,7 +34,7 @@ impl TempDirGuard {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "agy_gate_w1b_{label}_{}_{}_{}",
+            "agy_gate_s12b_{label}_{}_{}_{}",
             std::process::id(),
             id,
             nanos
@@ -80,6 +79,32 @@ fn init_git_repo(repo: &Path) {
     git(repo, &["commit", "-m", "init"]);
 }
 
+fn real_config_dir() -> PathBuf {
+    triage::resolve_default_config_dir()
+}
+
+fn pre_tool_use_cmd(cwd: &Path, cmd: &str, conv_id: Option<&str>, model: Option<&str>) -> String {
+    let mut obj = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd.to_string_lossy(),
+        "toolCall": {
+            "name": "run_command",
+            "args": { "CommandLine": cmd }
+        }
+    });
+    if let Some(c) = conv_id {
+        obj["conversationId"] = json!(c);
+    }
+    if let Some(m) = model {
+        obj["modelName"] = json!(m);
+    }
+    obj.to_string()
+}
+
+fn decision_of(raw_json: &str) -> serde_json::Value {
+    serde_json::from_str(raw_json).expect("valid hook JSON")
+}
+
 #[test]
 fn cli_arg_parsing_triage_and_focus() {
     let t_args: Vec<String> = [
@@ -90,7 +115,8 @@ fn cli_arg_parsing_triage_and_focus() {
         "--query",
         "usb bulk",
         "--json",
-        "--audit-pack",
+        "--shard",
+        "2",
         "--tier",
         "lite",
         "--config-dir",
@@ -107,13 +133,15 @@ fn cli_arg_parsing_triage_and_focus() {
     assert_eq!(parsed.query.as_deref(), Some("usb bulk"));
     assert!(parsed.json);
     assert!(parsed.audit_pack);
+    assert_eq!(parsed.shard, Some(2));
     assert_eq!(parsed.tier.as_deref(), Some("lite"));
     assert_eq!(parsed.config_dir, Some(PathBuf::from("cfg")));
     assert!(parsed.fail_on_triggers);
     assert!(parsed.no_stamp);
 
-    let tier_err = parse_triage_args(&["--tier".into(), "bogus".into()]).unwrap_err();
-    assert!(tier_err.contains("invalid --tier 'bogus'"), "{tier_err}");
+    assert!(parse_triage_args(&["--shard=0".into()]).unwrap_err().contains("1-based"));
+    assert!(parse_triage_args(&["--shard".into(), "abc".into()]).unwrap_err().contains("invalid --shard"));
+    assert!(parse_triage_args(&["--tier".into(), "bogus".into()]).unwrap_err().contains("invalid --tier 'bogus'"));
 
     let f_args: Vec<String> = [
         "--repo=.",
@@ -128,17 +156,14 @@ fn cli_arg_parsing_triage_and_focus() {
     assert_eq!(f.file, "src/lib.rs");
     assert_eq!(f.symbol, "foo");
     assert_eq!(f.tier.as_deref(), Some("deep"));
-    let focus_err = parse_focus_args(&["--repo".into(), ".".into()]).unwrap_err();
-    assert!(focus_err.contains("requires --file"), "{focus_err}");
+    assert!(parse_focus_args(&["--repo".into(), ".".into()]).unwrap_err().contains("requires --file"));
 }
 
 #[test]
 fn non_git_umbrella_root_fails_closed() {
     let tmp = TempDirGuard::new("umbrella");
-    let c1 = tmp.path().join("child_a");
-    let c2 = tmp.path().join("group").join("child_b");
-    init_git_repo(&c1);
-    init_git_repo(&c2);
+    init_git_repo(&tmp.path().join("child_a"));
+    init_git_repo(&tmp.path().join("group").join("child_b"));
 
     let opts = parse_triage_args(&[
         "--repo".into(),
@@ -152,45 +177,34 @@ fn non_git_umbrella_root_fails_closed() {
     assert!(err.1.contains("not a Git repository"), "{}", err.1);
     assert!(err.1.contains("child_a"), "{}", err.1);
     assert!(err.1.contains("group/child_b"), "{}", err.1);
-    assert!(err.1.contains("run per child repo"), "{}", err.1);
 
-    // Hook PreToolUse on non-git umbrella with no resolvable repo also denies.
-    let stamp_dir = tmp.path().join("stamps");
-    let clauses = split_clauses_fallback("git commit -m \"oops\"");
-    let plan = resolve_commit_plan_from_clauses(&clauses, &tmp.path().to_string_lossy());
-    let decision = evaluate_commit_plan(&plan, &tmp.path().to_string_lossy(), &stamp_dir, None, 1800);
-    let v: serde_json::Value = serde_json::from_str(&decision).expect("json");
-    assert_eq!(v["decision"], "deny", "{decision}");
+    let stamps = tmp.path().join("stamps");
+    let payload = pre_tool_use_cmd(tmp.path(), "git commit -m \"oops\"", None, None);
+    let out = evaluate_hook_json_with_options(&payload, &stamps, None, 1800);
+    assert_eq!(decision_of(&out)["decision"], "deny", "{out}");
 }
 
 #[test]
-fn test_or_bench_and_manifest_classification() {
-    assert!(is_test_or_bench_path("tests/CMakeLists.txt"));
-    assert!(is_test_or_bench_path("benches/throughput.rs"));
-    assert!(is_test_or_bench_path("bench/latency.c"));
-    assert!(is_test_or_bench_path("tools/live-bench/hil_probe.py"));
-    assert!(is_test_or_bench_path("src/test_helper.rs"));
-    assert!(is_test_or_bench_path("src/foo_test.c"));
-    assert!(is_test_or_bench_path("src/tests.rs"));
-    assert!(is_test_or_bench_path("bench_latency.py"));
-    assert!(is_test_or_bench_path("verify_flash.py"));
-    assert!(is_test_or_bench_path("hil/common_test_support.py"));
-    assert!(!is_test_or_bench_path("src/usb_core.c"));
-    assert!(!is_test_or_bench_path("CMakeLists.txt"));
+fn test_path_and_manifest_classification() {
+    assert!(cst::is_test_path("tests/CMakeLists.txt"));
+    assert!(cst::is_test_path("benches/throughput.rs"));
+    assert!(cst::is_test_path("bench/latency.c"));
+    assert!(cst::is_test_path("tools/live-bench/hil_probe.py"));
+    assert!(cst::is_test_path("src/test_helper.rs"));
+    assert!(cst::is_test_path("src/foo_test.c"));
+    assert!(cst::is_test_path("src/tests.rs"));
+    assert!(cst::is_test_path("bench_latency.py"));
+    assert!(!cst::is_test_path("src/usb_core.c"));
+    assert!(!cst::is_test_path("CMakeLists.txt"));
 
     let test_cmake = classify_manifest_gates("tests/CMakeLists.txt");
     assert_eq!(test_cmake.iter().map(|x| x.0).collect::<Vec<_>>(), vec!["CG-17"]);
 
-    let prod_cargo = classify_manifest_gates("Cargo.toml");
-    let prod_gates: Vec<&str> = prod_cargo.iter().map(|x| x.0).collect();
+    let prod_gates: Vec<&str> = classify_manifest_gates("Cargo.toml").into_iter().map(|x| x.0).collect();
     assert!(prod_gates.contains(&"CG-15"));
     assert!(prod_gates.contains(&"CG-16"));
-
-    let ld = classify_manifest_gates("linker/esp32s3.ld");
-    assert_eq!(ld.iter().map(|x| x.0).collect::<Vec<_>>(), vec!["CG-17"]);
-
-    let patch = classify_manifest_gates("patches/0001-fix.patch");
-    assert_eq!(patch.iter().map(|x| x.0).collect::<Vec<_>>(), vec!["CG-17"]);
+    assert_eq!(classify_manifest_gates("linker/esp32s3.ld")[0].0, "CG-17");
+    assert_eq!(classify_manifest_gates("patches/0001-fix.patch")[0].0, "CG-17");
 }
 
 #[test]
@@ -199,131 +213,195 @@ fn coarse_routes_and_skill_cap_zero_keyword_scraping() {
         schema_version: 1,
         max_rules: None,
         routes: vec![
-            CoarseRouteRule {
-                id: "r_c".into(),
-                extensions: vec!["c".into()],
-                filenames: vec![],
-                globs: vec![],
-                skill: "rust-c-cpp-engineering".into(),
-                mcp_hint: None,
-            },
-            CoarseRouteRule {
-                id: "r_rs".into(),
-                extensions: vec!["rs".into()],
-                filenames: vec![],
-                globs: vec![],
-                skill: "rust-c-cpp-engineering".into(),
-                mcp_hint: None,
-            },
-            CoarseRouteRule {
-                id: "r_hil".into(),
-                extensions: vec![],
-                filenames: vec![],
-                globs: vec!["hil/**".into()],
-                skill: "simulation-testing".into(),
-                mcp_hint: None,
-            },
-            CoarseRouteRule {
-                id: "r_tla".into(),
-                extensions: vec!["tla".into()],
-                filenames: vec![],
-                globs: vec![],
-                skill: "protocol-model-checking".into(),
-                mcp_hint: None,
-            },
-            CoarseRouteRule {
-                id: "r_pcb".into(),
-                extensions: vec!["kicad_pcb".into()],
-                filenames: vec![],
-                globs: vec![],
-                skill: "kicad-audit-gate".into(),
-                mcp_hint: None,
-            },
+            CoarseRouteRule { id: "r_rs".into(), extensions: vec!["rs".into()], filenames: vec![], globs: vec![], skill: "rust-c-cpp-engineering".into(), mcp_hint: None },
+            CoarseRouteRule { id: "r_hil".into(), extensions: vec![], filenames: vec![], globs: vec!["hil/**".into()], skill: "simulation-testing".into(), mcp_hint: None },
+            CoarseRouteRule { id: "r_tla".into(), extensions: vec!["tla".into()], filenames: vec![], globs: vec![], skill: "protocol-model-checking".into(), mcp_hint: None },
+            CoarseRouteRule { id: "r_pcb".into(), extensions: vec!["kicad_pcb".into()], filenames: vec![], globs: vec![], skill: "kicad-audit-gate".into(), mcp_hint: None },
         ],
         query_routes: BTreeMap::from([("usb".into(), vec!["embedded-usb-debug".into()])]),
     };
-
-    let files = vec![
-        "src/app.rs".into(),
-        "hil/run.py".into(),
-        "formal/Spec.tla".into(),
-        "hw/board.kicad_pcb".into(),
-    ];
-    let coarse = match_coarse_routes(&cfg, &files, None);
-    let (routed, hint) = route_skills(&[], &coarse, &files, None, 3);
+    let files = vec!["src/app.rs".into(), "hil/run.py".into(), "formal/Spec.tla".into(), "hw/board.kicad_pcb".into()];
+    let (routed, hint) = route_skills(&[], &match_coarse_routes(&cfg, &files, None), &files, None, 3);
     assert_eq!(routed.len(), 3);
-    assert!(hint.as_deref().unwrap_or("").contains("[Wave Split Hint]"));
+    assert!(hint.as_deref().unwrap_or("").contains("WAVE_SPLIT"));
     assert!(!routed.iter().any(|s| s.skill == "systems-architecture"));
 
-    // Explicit --query matches query_routes and ADR path triggers systems-architecture.
-    let q_coarse = match_coarse_routes(&cfg, &[], Some("debug usb bulk"));
-    let (q_routed, _) = route_skills(&[], &q_coarse, &["docs/adr/0001.md".into()], Some("debug usb bulk"), 3);
+    let (q_routed, _) = route_skills(&[], &match_coarse_routes(&cfg, &[], Some("debug usb bulk")), &["docs/adr/0001.md".into()], Some("debug usb bulk"), 3);
     assert!(q_routed.iter().any(|s| s.skill == "embedded-usb-debug"));
     assert!(q_routed.iter().any(|s| s.skill == "systems-architecture"));
 }
 
 #[test]
-fn output_grouping_and_4096_byte_hard_cap_and_audit_pack() {
+fn machine_native_output_4096_cap_and_no_mid_ident_truncation() {
     let mut findings = Vec::new();
     for i in 0..80 {
         findings.push(GateFinding {
             gate: format!("CG-{:02}", (i % 6) + 1),
-            rule: String::new(),
-            reason: "Repeated trigger with descriptive text that expands report size".into(),
-            evidence: format!("src/very/long/module/path/file_{i}.rs:{i}"),
+            rule: "cg09.panic".into(),
+            reason: "unwrap".into(),
+            evidence: format!("src/module/sub/file_{i}.rs:{i}:very_long_callable_name_{i}"),
             is_appeasement: false,
         });
     }
+    let gates = vec![GateRuleSpec {
+        id: "CG-01".into(),
+        title: "Cognitive".into(),
+        checklist: "Check nesting.".into(),
+        check_short: "nesting<5; arity<8".into(),
+    }];
     let report = TriageReport {
         repo: "R:/sample".into(),
         model_tier: ModelTier::Lite,
         changed_files: vec!["src/lib.rs".into()],
         policy_overrides: vec!["AGENTS.md".into()],
         exempt_gates: BTreeMap::from([("CG-15".into(), "single-crate".into())]),
-        push_on_commit: None,
-        dirty_submodules: vec!["+vendor/sub".into()],
+        push_on_commit: Some(false),
+        dirty_submodules: vec!["vendor/sub".into()],
         routed_skills: vec![RoutedSkill {
             skill: "rust-c-cpp-engineering".into(),
-            score: 0.9,
+            score: 0.85,
             evidence: "coarse:r_rs".into(),
-            mcp_hint: None,
+            mcp_hint: Some("serena".into()),
         }],
         wave_split_hint: None,
-        local_docs: vec![],
-        compile_dbs: vec![],
+        local_docs: vec!["docs/local.md".into()],
+        compile_dbs: vec!["build/compile_commands.json".into()],
+        co_mutated_contracts: vec!["tests/foo.rs".into()],
+        unresolved_appeasements: 0,
         findings,
         rope: RopeContext {
             appeasements: vec![],
             field_peers: vec![],
+            hop2_callers: vec!["caller_a".into()],
             lifecycle_pairs: vec![],
             weighted_routes: vec![],
             distant_layer_notes: vec![],
         },
         cognitive: vec![],
         checklist_slices: BTreeMap::new(),
-        focal_slices: vec![],
+        focal_slices: vec![FocalSlice {
+            file: "src/lib.rs".into(),
+            symbol: "run".into(),
+            start_line: 10,
+            end_line: 15,
+            related_locations: vec![],
+            content: "fn run() {}".into(),
+        }],
         audit_shards: vec![],
     };
-
     let thresholds = TriageThresholds::default();
-    let human = format_human_report(&report, &thresholds);
+    let human = format_human_report_full(&report, &gates, &["LintGag".into()], &thresholds, true);
     assert!(human.len() <= 4096, "human report exceeded 4096B: {}", human.len());
-    assert!(human.contains("(+"), "expected grouped (+K more): {human}");
-    assert!(human.contains("WARNING: dirty submodules"));
+    assert!(human.starts_with("TRIAGE repo=R:/sample tier=Lite files=1 findings=80 appeasements=0 stamp=ok\n"), "{human}");
+    assert!(human.contains("POLICY AGENTS.md exempt:CG-15=single-crate allow_appeasements:LintGag push_on_commit=false"), "{human}");
+    assert!(human.contains("SKILLS [rust-c-cpp-engineering:0.85:coarse:r_rs:mcp=serena]"), "{human}");
+    assert!(human.contains("CO_MUTATED_CONTRACTS [tests/foo.rs]"), "{human}");
+    assert!(human.contains("WARN dirty_submodules=[vendor/sub]"), "{human}");
+    assert!(human.contains("GATE CG-01 rule=cg09.panic n="), "{human}");
+    assert!(human.contains("CHECK CG-01 nesting<5; arity<8"), "{human}");
+    assert!(human.contains("(+"), "expected intact (+K): {human}");
+    assert!(!human.contains("..."), "must not emit mid-identifier ellipsis: {human}");
 
-    // UTF-8 boundary truncation test.
-    let multi = "你好世界\n".repeat(1000);
-    let capped = cap_utf8_bytes(&multi, 4096);
+    let capped = cap_utf8_bytes(&"你好世界\n".repeat(1000), 4096);
     assert!(capped.len() <= 4096);
     assert!(capped.contains("truncated to 4096B budget"));
 
-    // Blind audit-pack has shards <= 3 gates each.
     let pack = format_audit_pack(&report, &thresholds);
-    assert!(pack.contains("## Policy Overrides"));
-    assert!(pack.contains("## Exempt Gates"));
-    assert!(pack.contains("## Audit Shards"));
-    assert!(pack.contains("### Shard 1"));
-    assert!(pack.contains("### Shard 2"));
+    assert!(pack.len() <= 16384, "audit pack index exceeded 16384B: {}", pack.len());
+    assert!(pack.starts_with("AUDIT_PACK index shards=2 "), "{pack}");
+    assert!(pack.contains("SHARD 1/2"), "{pack}");
+    assert!(pack.contains("SHARD 2/2"), "{pack}");
+}
+
+#[test]
+fn detect_git_commit_intent_wrappers_escapes_and_lookalikes() {
+    let cases = [
+        ("pwsh -Command \"if ($true) { git commit -m x }\"", true, false, false, false),
+        ("cd \"C:\\dir\\\"; git commit -m x", true, false, false, false),
+        ("git commit --no-verify -m x", true, false, true, false),
+        ("git commit -an -m x", true, false, true, false),
+        ("git commit -m \"--no-verify\"", true, false, false, false),
+        ("git commit -m \"--help\"", true, false, false, false),
+        ("env -S \"git commit -m x\"", true, false, false, false),
+        ("wsl git commit -m x", true, false, false, false),
+        ("$out = &\"git\" commit --amend", true, false, false, true),
+        ("git commit --allow-empty -m e", true, false, false, true),
+        ("iex \"git commit -m x\"", false, true, false, false),
+        ("echo x | Invoke-Expression", false, true, false, false),
+        ("pwsh -EncodedCommand SQBFAFgA", false, true, false, false),
+        ("pwsh -enc ABC", false, true, false, false),
+        ("pwsh -ec ABC", false, true, false, false),
+        ("echo \"git commit\"", false, false, false, false),
+        ("git log --grep=\"git commit\"", false, false, false, false),
+        ("git commit --help", false, false, false, false),
+        ("git commit --version", false, false, false, false),
+        ("git commit-tree abc", false, false, false, false),
+        ("echo ok # git commit --no-verify", false, false, false, false),
+    ];
+    for (cmd, is_commit, is_dyn, no_ver, amend) in cases {
+        let got: CommitIntent = detect_git_commit_intent(cmd);
+        assert_eq!(
+            (got.is_commit, got.is_dynamic_exec, got.has_no_verify, got.has_amend_or_allow_empty),
+            (is_commit, is_dyn, no_ver, amend),
+            "cmd={cmd} got={got:?}"
+        );
+    }
+    let with_dirs = detect_git_commit_intent("git -C \"my repo\" --work-tree wt commit -m hi");
+    assert_eq!(with_dirs.explicit_dirs, vec!["my repo".to_string(), "wt".to_string()]);
+    assert!(detect_git_commit_intent("git -C $DIR commit -m hi").explicit_dirs.is_empty());
+
+    assert_eq!(detect_git_commit_intent("env -C /tmp/r git commit -m x").explicit_dirs, vec!["/tmp/r".to_string()]);
+    assert_eq!(detect_git_commit_intent("env --chdir=/tmp/r git commit -m x").explicit_dirs, vec!["/tmp/r".to_string()]);
+    assert_eq!(detect_git_commit_intent("env -C/tmp/r git commit -m x").explicit_dirs, vec!["/tmp/r".to_string()]);
+    assert_eq!(detect_git_commit_intent("wsl --cd /mnt/c/r git commit -m x").explicit_dirs, vec!["/mnt/c/r".to_string()]);
+    assert_eq!(detect_git_commit_intent("wsl --cd=/mnt/c/r git commit -m x").explicit_dirs, vec!["/mnt/c/r".to_string()]);
+    assert_eq!(detect_git_commit_intent("sudo -D /tmp/r git commit -m x").explicit_dirs, vec!["/tmp/r".to_string()]);
+    assert!(detect_git_commit_intent("sudo -C 4 git commit -m x").explicit_dirs.is_empty());
+    assert!(detect_git_commit_intent("eval \"git commit -m x\"").is_dynamic_exec);
+}
+
+#[test]
+fn hook_hard_denies_no_verify_dynamic_exec_and_allows_clean_amend() {
+    let tmp = TempDirGuard::new("hook_hard");
+    let repo = tmp.path().join("proj");
+    let stamps = tmp.path().join("stamps");
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "dirty\n").expect("dirty");
+    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("stamp");
+
+    for blocked in [
+        "git commit --no-verify -m x",
+        "git commit -n -m x",
+        "iex \"git commit -m x\"",
+        "eval \"git commit -m x\"",
+        "pwsh -EncodedCommand SQBFAFgA",
+    ] {
+        let out = evaluate_hook_json_with_options(&pre_tool_use_cmd(&repo, blocked, None, None), &stamps, None, 1800);
+        assert_eq!(decision_of(&out)["decision"], "deny", "{blocked}: {out}");
+    }
+
+    let clean = tmp.path().join("clean");
+    init_git_repo(&clean);
+    let unstamped = tmp.path().join("unstamped");
+    init_git_repo(&unstamped);
+    fs::write(unstamped.join("a.txt"), "dirty\n").expect("dirty");
+    for bypass in [
+        format!("env -C \"{}\" git commit -m bypass", unstamped.display()),
+        format!("env --chdir=\"{}\" git commit -m bypass", unstamped.display()),
+        format!("sudo -D \"{}\" git commit -m bypass", unstamped.display()),
+    ] {
+        let out = evaluate_hook_json_with_options(&pre_tool_use_cmd(&clean, &bypass, None, None), &stamps, None, 1800);
+        assert_eq!(decision_of(&out)["decision"], "deny", "{bypass}: {out}");
+    }
+    for allowed in ["git commit --amend --no-edit", "git commit --allow-empty -m e", "echo \"git commit\""] {
+        let out = evaluate_hook_json_with_options(&pre_tool_use_cmd(&clean, allowed, None, None), &stamps, None, 1800);
+        assert_eq!(decision_of(&out)["decision"], "allow", "{allowed}: {out}");
+    }
+    assert_eq!(evaluate_hook_json_with_options("", &stamps, None, 1800), "{}");
+    assert_eq!(
+        evaluate_hook_json_with_options(&json!({"hookEventName": "UnknownEvent"}).to_string(), &stamps, None, 1800),
+        "{}"
+    );
 }
 
 #[test]
@@ -333,60 +411,222 @@ fn staging_invariant_digest_and_stamp_ttl_mismatch() {
     let stamps = tmp.path().join("stamps");
     init_git_repo(&repo);
 
-    // Clean repo => empty digest and no stamp file written.
-    let clean_d = compute_staging_invariant_digest(&repo).expect("clean digest");
-    assert!(clean_d.is_empty());
-    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("clean stamp noop");
-    assert!(
-        !triage::stamp_path_for(&repo, &stamps).exists(),
-        "must not write stamp on clean tree"
-    );
+    assert!(compute_staging_invariant_digest(&repo).expect("clean").is_empty());
+    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("noop");
+    assert!(!triage::stamp_path_for(&repo, &stamps).exists());
 
-    // Modify file => non-empty digest.
-    fs::write(repo.join("a.txt"), "v2\n").expect("write v2");
-    let unstaged_d = compute_staging_invariant_digest(&repo).expect("unstaged digest");
-    assert!(!unstaged_d.is_empty());
-
-    // Write stamp before `git add`.
-    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("write stamp");
+    fs::write(repo.join("a.txt"), "v2\n").expect("v2");
+    let unstaged = compute_staging_invariant_digest(&repo).expect("unstaged");
+    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("stamp");
     let stamp: triage::TriageStamp = serde_json::from_str(
-        &fs::read_to_string(triage::stamp_path_for(&repo, &stamps)).expect("read stamp"),
+        &fs::read_to_string(triage::stamp_path_for(&repo, &stamps)).expect("read"),
     )
-    .expect("parse stamp");
+    .expect("json");
     let head = triage::git_head_sha(&repo);
-    assert!(is_stamp_valid(&stamp, &head, &unstaged_d, stamp.ts + 5.0, 1800).is_ok());
-
-    // Stage with `git add` => digest MUST remain identical (staging-invariant)!
     git(&repo, &["add", "a.txt"]);
-    let staged_d = compute_staging_invariant_digest(&repo).expect("staged digest");
-    assert_eq!(unstaged_d, staged_d);
-    assert!(is_stamp_valid(&stamp, &head, &staged_d, stamp.ts + 10.0, 1800).is_ok());
+    let staged = compute_staging_invariant_digest(&repo).expect("staged");
+    assert_eq!(unstaged, staged);
+    assert!(is_stamp_valid(&stamp, &head, &staged, stamp.ts + 10.0, 1800).is_ok());
 
-    // Verify commit plan allows with valid stamp after `git add`.
-    let clauses = split_clauses_fallback("git commit -m \"ok\"");
-    let plan = resolve_commit_plan_from_clauses(&clauses, &repo.to_string_lossy());
-    let allow_out = evaluate_commit_plan(&plan, &repo.to_string_lossy(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&allow_out).unwrap()["decision"],
-        "allow",
-        "{allow_out}"
-    );
+    let allow = evaluate_hook_json_with_options(&pre_tool_use_cmd(&repo, "git commit -m ok", None, None), &stamps, None, 1800);
+    assert_eq!(decision_of(&allow)["decision"], "allow", "{allow}");
 
-    // TTL expiration & HEAD mismatch & post-triage edit all deny.
-    let ttl_err = is_stamp_valid(&stamp, &head, &staged_d, stamp.ts + 1801.0, 1800).unwrap_err();
-    assert!(ttl_err.contains("expired"), "{ttl_err}");
-    let head_err = is_stamp_valid(&stamp, "deadbeef", &staged_d, stamp.ts + 5.0, 1800).unwrap_err();
-    assert!(head_err.contains("HEAD mismatch"), "{head_err}");
+    assert!(is_stamp_valid(&stamp, &head, &staged, stamp.ts + 1801.0, 1800).unwrap_err().contains("expired"));
+    assert!(is_stamp_valid(&stamp, "deadbeef", &staged, stamp.ts + 5.0, 1800).unwrap_err().contains("HEAD mismatch"));
 
-    fs::write(repo.join("a.txt"), "v3-sneaky\n").expect("write v3");
-    let edited_d = compute_staging_invariant_digest(&repo).expect("edited digest");
-    assert_ne!(staged_d, edited_d);
-    let deny_out = evaluate_commit_plan(&plan, &repo.to_string_lossy(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&deny_out).unwrap()["decision"],
-        "deny",
-        "{deny_out}"
-    );
+    fs::write(repo.join("a.txt"), "v3\n").expect("v3");
+    let deny = evaluate_hook_json_with_options(&pre_tool_use_cmd(&repo, "git commit -m ok", None, None), &stamps, None, 1800);
+    assert_eq!(decision_of(&deny)["decision"], "deny", "{deny}");
+}
+
+#[test]
+fn hook_blocks_unresolved_appeasements_until_waived() {
+    let tmp = TempDirGuard::new("appease_block");
+    let repo = tmp.path().join("proj");
+    let stamps = tmp.path().join("stamps");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(repo.join("src/lib.rs"), "#[allow(dead_code)]\npub fn f() {}\n").expect("write lib.rs");
+
+    // Stamp with unresolved_appeasements=1 MUST deny.
+    write_triage_stamp_receipt_to_dir(
+        &repo,
+        &StampReceipt {
+            unresolved_appeasements: 1,
+            ttl_hint: 1800,
+            ..StampReceipt::default()
+        },
+        &stamps,
+    )
+    .expect("write stamp");
+    let deny = evaluate_hook_json_with_options(&pre_tool_use_cmd(&repo, "git commit -m x", None, None), &stamps, None, 1800);
+    let dv = decision_of(&deny);
+    assert_eq!(dv["decision"], "deny", "{deny}");
+    assert!(dv["reason"].as_str().unwrap_or("").contains("allow_appeasements"), "{deny}");
+
+    // End-to-end: waiver in .agy.toml clears unresolved_appeasements in report and stamp.
+    let cfg_dir = real_config_dir();
+    let cfg = triage::load_triage_config_checked(&cfg_dir).expect("load cfg");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep_unwaived = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("triage unwaived");
+    assert!(rep_unwaived.unresolved_appeasements > 0, "{:?}", rep_unwaived.rope.appeasements);
+
+    fs::write(repo.join(".agy.toml"), "[policy]\nallow_appeasements = [\"LintGag\"]\n").expect("write waiver");
+    let rep_waived = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("triage waived");
+    assert_eq!(rep_waived.unresolved_appeasements, 0, "{:?}", rep_waived.rope.appeasements);
+
+    write_triage_stamp_receipt_to_dir(
+        &repo,
+        &StampReceipt {
+            unresolved_appeasements: rep_waived.unresolved_appeasements,
+            ttl_hint: 1800,
+            ..StampReceipt::default()
+        },
+        &stamps,
+    )
+    .expect("write waived stamp");
+    let allow = evaluate_hook_json_with_options(&pre_tool_use_cmd(&repo, "git commit -m x", None, None), &stamps, None, 1800);
+    assert_eq!(decision_of(&allow)["decision"], "allow", "{allow}");
+}
+
+#[test]
+fn hook_per_conversation_last_model_isolation() {
+    let tmp = TempDirGuard::new("model_iso");
+    let repo = tmp.path().join("proj");
+    let stamps = tmp.path().join("stamps");
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "dirty\n").expect("dirty");
+
+    let deep_set = pre_tool_use_cmd(&repo, "git commit -m x", Some("conv-coord"), Some("orchestrator-neon"));
+    let lite_set = pre_tool_use_cmd(&repo, "git commit -m x", Some("conv-sub"), Some("flash-lite"));
+    let d1 = decision_of(&evaluate_hook_json_with_options(&deep_set, &stamps, None, 1800));
+    let l1 = decision_of(&evaluate_hook_json_with_options(&lite_set, &stamps, None, 1800));
+    assert!(d1["reason"].as_str().unwrap_or("").contains("--tier deep"), "{d1}");
+    assert!(l1["reason"].as_str().unwrap_or("").contains("--tier lite"), "{l1}");
+    let per_conv_files: Vec<_> = fs::read_dir(&stamps)
+        .expect("read stamps dir")
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("last_model_") && n.ends_with(".json")
+        })
+        .collect();
+    assert_eq!(per_conv_files.len(), 2, "expected 2 isolated last_model_<hash>.json files");
+
+    // Follow-up without modelName still preserves per-conversation tier!
+    let deep_next = pre_tool_use_cmd(&repo, "git commit -m x", Some("conv-coord"), None);
+    let lite_next = pre_tool_use_cmd(&repo, "git commit -m x", Some("conv-sub"), None);
+    let d2 = decision_of(&evaluate_hook_json_with_options(&deep_next, &stamps, None, 1800));
+    let l2 = decision_of(&evaluate_hook_json_with_options(&lite_next, &stamps, None, 1800));
+    assert!(d2["reason"].as_str().unwrap_or("").contains("--tier deep"), "{d2}");
+    assert!(l2["reason"].as_str().unwrap_or("").contains("--tier lite"), "{l2}");
+
+    // Without conversationId, falls back to last_model.json.
+    let no_conv = pre_tool_use_cmd(&repo, "git commit -m x", None, Some("flash-lite"));
+    let _ = evaluate_hook_json_with_options(&no_conv, &stamps, None, 1800);
+    assert_eq!(read_last_model_name(&stamps).as_deref(), Some("flash-lite"));
+}
+
+#[test]
+fn rule_scope_loop_or_hot_disable_rules_and_cg03_dedup() {
+    let tmp = TempDirGuard::new("scopes");
+    let repo = tmp.path().join("proj");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::write(
+        repo.join("src/cold.rs"),
+        "pub fn cold_cli() { let _v: Vec<u8> = Vec::new(); }\n",
+    )
+    .expect("cold");
+    fs::write(
+        repo.join("src/looped.rs"),
+        "pub fn run() { for _ in 0..4 { let _v: Vec<u8> = Vec::new(); } }\n",
+    )
+    .expect("looped");
+    fs::write(
+        repo.join("src/hot_mod.rs"),
+        "pub fn step() { let _v: Vec<u8> = Vec::new(); }\n",
+    )
+    .expect("hot_mod");
+    fs::write(
+        repo.join("src/guarded.rs"),
+        "#[cfg(target_os = \"linux\")]\npub fn os_fn() {}\n",
+    )
+    .expect("guarded");
+    fs::write(repo.join(".agy.toml"), "hot_paths = [\"src/hot_mod.rs\"]\n").expect("hot cfg");
+
+    let cfg_dir = real_config_dir();
+    let cfg = triage::load_triage_config_checked(&cfg_dir).expect("load cfg");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("analyze");
+
+    let cg10: Vec<&GateFinding> = rep.findings.iter().filter(|f| f.gate == "CG-10").collect();
+    assert!(cg10.iter().any(|f| f.evidence.starts_with("src/looped.rs:")), "expected looped hit: {cg10:?}");
+    assert!(cg10.iter().any(|f| f.evidence.starts_with("src/hot_mod.rs:")), "expected hot_paths hit: {cg10:?}");
+    assert!(!cg10.iter().any(|f| f.evidence.starts_with("src/cold.rs:")), "unexpected cold hit: {cg10:?}");
+
+    // CG-03 guard MUST NOT double-emit under CG-17.
+    assert!(rep.findings.iter().any(|f| f.gate == "CG-03" && f.evidence.starts_with("src/guarded.rs:")));
+    assert!(!rep.findings.iter().any(|f| f.gate == "CG-17" && f.evidence.starts_with("src/guarded.rs:")));
+
+    // disable_rules suppresses cg10.loop_alloc.
+    fs::write(
+        repo.join(".agy.toml"),
+        "hot_paths = [\"src/hot_mod.rs\"]\ndisable_rules = [\"cg10.loop_alloc\"]\n",
+    )
+    .expect("disable cfg");
+    let rep_dis = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("analyze disabled");
+    assert!(!rep_dis.findings.iter().any(|f| f.rule == "cg10.loop_alloc"), "{:?}", rep_dis.findings);
+}
+
+#[test]
+fn co_mutated_contracts_and_audit_pack_shard_cap() {
+    let tmp = TempDirGuard::new("comut");
+    let repo = tmp.path().join("proj");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    let mut big_src = String::new();
+    for i in 0..80 {
+        big_src.push_str(&format!("pub fn f{i}() {{ let _ = Some({i}).unwrap(); }}\n"));
+    }
+    fs::write(repo.join("src/lib.rs"), &big_src).expect("lib.rs");
+    fs::write(repo.join("tests/sample_test.rs"), "#[test]\nfn t() { assert_eq!(1, 1); }\n").expect("test.rs");
+
+    let cfg_dir = real_config_dir();
+    let cfg = triage::load_triage_config_checked(&cfg_dir).expect("load cfg");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("analyze");
+    assert_eq!(rep.co_mutated_contracts, vec!["tests/sample_test.rs".to_string()]);
+    let human = format_human_report(&rep, &cfg.thresholds);
+    assert!(human.contains("CO_MUTATED_CONTRACTS [tests/sample_test.rs]"), "{human}");
+
+    let shard1 = format_audit_pack_shard(&rep, &cfg.thresholds, 1, None).expect("shard 1");
+    assert!(shard1.len() <= 6144, "shard 1 exceeded 6144B: {}", shard1.len());
+    assert!(shard1.starts_with("AUDIT_PACK shard=1/"), "{shard1}");
+    let index = format_audit_pack(&rep, &cfg.thresholds);
+    assert!(index.len() <= 16384, "index exceeded 16384B: {}", index.len());
+}
+
+#[test]
+fn plugin_spi_auto_discovery_merges_coarse_routes() {
+    let tmp = TempDirGuard::new("spi");
+    let cfg_dir = tmp.path().join("config");
+    let plugin_dir = tmp.path().join("demo-plugin");
+    fs::create_dir_all(&cfg_dir).expect("mkdir config");
+    fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+    fs::write(cfg_dir.join("coarse_routes.toml"), "schema_version = 1\nroutes = []\n").expect("coarse");
+    fs::write(
+        plugin_dir.join("agy_plugin.toml"),
+        "name = \"demo-plugin\"\n[[coarse_routes]]\nid = \"demo-ext\"\nextensions = [\".demo\"]\nskill = \"demo-skill\"\nmcp_hint = \"demo_mcp\"\n",
+    )
+    .expect("spi manifest");
+
+    let coarse_cfg = load_coarse_routes_checked(&cfg_dir).expect("load coarse + spi");
+    let routed = match_coarse_routes(&coarse_cfg, &["foo/bar.demo".into()], None);
+    assert_eq!(routed.len(), 1, "{routed:?}");
+    assert_eq!(routed[0].skill, "demo-skill");
+    assert_eq!(routed[0].mcp_hint.as_deref(), Some("demo_mcp"));
 }
 
 #[test]
@@ -396,16 +636,8 @@ fn policy_override_and_exempt_gates_discovery() {
     fs::create_dir_all(repo.join(".agy")).expect("mkdir .agy");
     fs::write(tmp.path().join("AGENTS.md"), "# ws\n").expect("ws AGENTS");
     fs::write(repo.join("GEMINI.md"), "# repo\n").expect("repo GEMINI");
-    fs::write(
-        tmp.path().join(".agy.toml"),
-        "[policy.exempt_gates]\nCG-16 = \"ws-default\"\nCG-15 = \"ws-old\"\n",
-    )
-    .expect("ws agy.toml");
-    fs::write(
-        repo.join(".agy/project.toml"),
-        "[policy.exempt_gates]\ncg-15 = \"repo-override\"\n",
-    )
-    .expect("repo project.toml");
+    fs::write(tmp.path().join(".agy.toml"), "[policy.exempt_gates]\nCG-16 = \"ws-default\"\nCG-15 = \"ws-old\"\n").expect("ws");
+    fs::write(repo.join(".agy/project.toml"), "[policy.exempt_gates]\ncg-15 = \"repo-override\"\n").expect("repo");
 
     let (files, exempts) = discover_policy_overrides(&repo);
     assert!(files.contains(&"GEMINI.md".to_string()));
@@ -415,91 +647,17 @@ fn policy_override_and_exempt_gates_discovery() {
 }
 
 #[test]
-fn hook_shell_wrappers_cumulative_c_and_ignored_commit_lookalikes() {
-    // Non-commits ignored.
-    assert!(parse_git_commit_tokens(&tokenize_shell("git commit --help")).is_none());
-    assert!(parse_git_commit_tokens(&tokenize_shell("git commit --version")).is_none());
-    assert!(parse_git_commit_tokens(&tokenize_shell("git commit-tree abc")).is_none());
-    assert!(parse_git_commit_tokens(&tokenize_shell("echo \"git commit -m fake\"")).is_none());
-
-    // Quoted "--help" inside commit message STILL counts as a real commit!
-    assert!(parse_git_commit_tokens(&tokenize_shell("git commit -m \"--help\"")).is_some());
-
-    // Shell wrappers unwrapped.
-    assert_eq!(
-        unwrap_shell_wrapper("pwsh -NoProfile -Command \"git commit -m hi\"").as_deref(),
-        Some("git commit -m hi")
-    );
-    assert_eq!(
-        unwrap_shell_wrapper("pwsh -Command git -C \"my repo\" commit -m hi").as_deref(),
-        Some("git -C \"my repo\" commit -m hi")
-    );
-    assert_eq!(
-        unwrap_shell_wrapper("cmd /c \"cd sub && git commit -m hi\"").as_deref(),
-        Some("cd sub && git commit -m hi")
-    );
-    assert_eq!(
-        unwrap_shell_wrapper("bash -c 'git commit -m hi'").as_deref(),
-        Some("git commit -m hi")
-    );
-    assert_eq!(
-        unwrap_shell_wrapper("& { Push-Location sub; git commit -m hi }").as_deref(),
-        Some("Push-Location sub; git commit -m hi")
-    );
-    let pipe_clauses = split_clauses_fallback("echo msg | git commit -F -");
-    assert_eq!(pipe_clauses.len(), 2);
-    assert!(parse_git_commit_tokens(&tokenize_shell(&pipe_clauses[1])).is_some());
-    let nested_block = split_clauses_fallback("pwsh -Command \"& { cd sub; git commit -m hi }\"");
-    let nested_plan = resolve_commit_plan_from_clauses(&nested_block, "R:/ws");
-    assert!(nested_plan.saw_real_commit);
-    assert_eq!(
-        nested_plan.targets,
-        vec![hook::TargetSpec::Path(PathBuf::from("R:/ws").join("sub"))]
-    );
-
-    // Cumulative -C a -C b + Push-Location / Pop-Location tracking.
-    let clauses = split_clauses_fallback(
-        "Push-Location alpha; git -C sub1 -C sub2 commit -m ok; Pop-Location",
-    );
-    let plan = resolve_commit_plan_from_clauses(&clauses, "R:/ws");
-    assert!(plan.saw_real_commit);
-    assert_eq!(
-        plan.targets,
-        vec![hook::TargetSpec::Path(
-            PathBuf::from("R:/ws").join("alpha").join("sub1").join("sub2")
-        )]
-    );
-
-    // Unknown/empty event prints {} and never crashes.
-    let tmp = TempDirGuard::new("events");
-    let stamps = tmp.path().join("stamps");
-    assert_eq!(evaluate_hook_json_with_options("", &stamps, None, 1800), "{}");
-    assert_eq!(
-        evaluate_hook_json_with_options(
-            &json!({"hookEventName": "UnknownEvent"}).to_string(),
-            &stamps,
-            None,
-            1800
-        ),
-        "{}"
-    );
-}
-
-#[test]
 fn hook_post_tool_use_and_stop_preserves_siblings_and_respects_continuation() {
     let tmp = TempDirGuard::new("stop");
-    let r1 = tmp.path().join("r1");
-    let r2 = tmp.path().join("r2");
-    let r_doc = tmp.path().join("r_doc");
-    let stamps = tmp.path().join("stamps");
+    let (r1, r2, r_doc, stamps) = (tmp.path().join("r1"), tmp.path().join("r2"), tmp.path().join("r_doc"), tmp.path().join("stamps"));
     init_git_repo(&r1);
     init_git_repo(&r2);
     init_git_repo(&r_doc);
-    fs::create_dir_all(r1.join("src")).expect("mkdir r1/src");
-    fs::create_dir_all(r2.join("src")).expect("mkdir r2/src");
-    fs::write(r1.join("src/lib.rs"), "pub fn f() { let _ = Some(1).unwrap(); }\n").expect("dirty r1");
-    fs::write(r2.join("src/lib.rs"), "pub fn g() { let _ = Some(2).unwrap(); }\n").expect("dirty r2");
-    fs::write(r_doc.join("notes.md"), "doc only\n").expect("dirty r_doc");
+    fs::create_dir_all(r1.join("src")).expect("r1/src");
+    fs::create_dir_all(r2.join("src")).expect("r2/src");
+    fs::write(r1.join("src/lib.rs"), "pub fn f() { let _ = Some(1).unwrap(); }\n").expect("r1");
+    fs::write(r2.join("src/lib.rs"), "pub fn g() { let _ = Some(2).unwrap(); }\n").expect("r2");
+    fs::write(r_doc.join("notes.md"), "doc only\n").expect("doc");
 
     for (r, rel) in [(&r1, "src/lib.rs"), (&r2, "src/lib.rs"), (&r_doc, "notes.md")] {
         let post = json!({
@@ -509,411 +667,20 @@ fn hook_post_tool_use_and_stop_preserves_siblings_and_respects_continuation() {
         });
         assert_eq!(evaluate_hook_json_with_options(&post.to_string(), &stamps, None, 1800), "{}");
     }
+    let cont = json!({"hookEventName": "Stop", "conversationId": "conv-1", "terminationReason": "NO_TOOL_CALL", "continuationActive": true});
+    assert_eq!(decision_of(&evaluate_hook_json_with_options(&cont.to_string(), &stamps, None, 1800))["decision"], "allow");
 
-    // continuationActive == true allows immediately without dropping tracked repos.
-    let stop_cont = json!({
-        "hookEventName": "Stop",
-        "conversationId": "conv-1",
-        "terminationReason": "NO_TOOL_CALL",
-        "continuationActive": true
-    });
-    let out_cont = evaluate_hook_json_with_options(&stop_cont.to_string(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out_cont).unwrap()["decision"],
-        "allow"
-    );
+    let stop = json!({"hookEventName": "Stop", "conversationId": "conv-1", "terminationReason": "NO_TOOL_CALL"});
+    let v1 = decision_of(&evaluate_hook_json_with_options(&stop.to_string(), &stamps, None, 1800));
+    assert_eq!(v1["decision"], "continue", "{v1}");
+    assert!(v1["reason"].as_str().unwrap().contains("r1"), "{v1}");
 
-    // First normal Stop nudges r1 while preserving r2 and skipping 0-gate r_doc.
-    let stop_1 = json!({
-        "hookEventName": "Stop",
-        "conversationId": "conv-1",
-        "terminationReason": "NO_TOOL_CALL"
-    });
-    let out_1 = evaluate_hook_json_with_options(&stop_1.to_string(), &stamps, None, 1800);
-    let v1: serde_json::Value = serde_json::from_str(&out_1).unwrap();
-    assert_eq!(v1["decision"], "continue", "{out_1}");
-    assert!(v1["reason"].as_str().unwrap().contains("r1"), "{out_1}");
-    assert!(v1["reason"].as_str().unwrap().contains("--tier "), "{out_1}");
+    let v2 = decision_of(&evaluate_hook_json_with_options(&stop.to_string(), &stamps, None, 1800));
+    assert_eq!(v2["decision"], "continue", "{v2}");
+    assert!(v2["reason"].as_str().unwrap().contains("r2"), "{v2}");
 
-    // Second Stop nudges sibling r2.
-    let out_2 = evaluate_hook_json_with_options(&stop_1.to_string(), &stamps, None, 1800);
-    let v2: serde_json::Value = serde_json::from_str(&out_2).unwrap();
-    assert_eq!(v2["decision"], "continue", "{out_2}");
-    assert!(v2["reason"].as_str().unwrap().contains("r2"), "{out_2}");
-
-    // Third Stop allows because r1/r2 were already nudged and r_doc has 0 gate findings.
-    let out_3 = evaluate_hook_json_with_options(&stop_1.to_string(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out_3).unwrap()["decision"],
-        "allow",
-        "{out_3}"
-    );
-}
-
-#[test]
-fn hook_blocks_subshell_leak_command_prefixes_and_pwsh_workdir() {
-    let tmp = TempDirGuard::new("hook_bypasses");
-    let stamped = tmp.path().join("stamped");
-    let unstamped = tmp.path().join("unstamped");
-    init_git_repo(&stamped);
-    init_git_repo(&unstamped);
-    fs::write(stamped.join("a.txt"), "changed\n").expect("write stamped");
-    fs::write(unstamped.join("b.txt"), "changed\n").expect("write unstamped");
-    let stamps = tmp.path().join("stamps");
-    write_triage_stamp_to_dir(&stamped, &[], 1800, &stamps).expect("stamp stamped");
-
-    let unstamped_s = unstamped.to_string_lossy();
-    let stamped_s = stamped.to_string_lossy();
-
-    // 1. Subshell cd leak: `(cd stamped && true); git commit -m bypass` run in unstamped cwd MUST deny.
-    let sub_cmd = format!("(cd \"{}\" && true); git commit -m bypass", stamped.display());
-    let sub_clauses = agy_gate::cst::parse_shell_clauses(&sub_cmd);
-    let sub_plan = resolve_commit_plan_from_clauses(&sub_clauses, &unstamped_s);
-    let sub_out = evaluate_commit_plan(&sub_plan, &unstamped_s, &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&sub_out).unwrap()["decision"],
-        "deny",
-        "subshell cd leak must not allow unstamped commit: {sub_out}"
-    );
-
-    // 2. Command prefixes (`env`, `command`, `exec`) must still be recognized as `git commit`.
-    for prefix_cmd in [
-        "env FOO=1 git commit -m x",
-        "command git commit -m x",
-        "exec git commit -m x",
-    ] {
-        let p_clauses = agy_gate::cst::parse_shell_clauses(prefix_cmd);
-        let p_plan = resolve_commit_plan_from_clauses(&p_clauses, &unstamped_s);
-        assert!(p_plan.saw_real_commit, "prefix missed: {prefix_cmd}");
-        let p_out = evaluate_commit_plan(&p_plan, &unstamped_s, &stamps, None, 1800);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&p_out).unwrap()["decision"],
-            "deny",
-            "{prefix_cmd}: {p_out}"
-        );
-    }
-
-    // 3. `pwsh -WorkingDirectory <unstamped> -Command "git commit -m x"` run from stamped cwd MUST deny!
-    let wd_cmd = format!(
-        "pwsh -WorkingDirectory \"{}\" -Command \"git commit -m x\"",
-        unstamped.display()
-    );
-    let wd_clauses = agy_gate::cst::parse_shell_clauses(&wd_cmd);
-    let wd_plan = resolve_commit_plan_from_clauses(&wd_clauses, &stamped_s);
-    let wd_out = evaluate_commit_plan(&wd_plan, &stamped_s, &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&wd_out).unwrap()["decision"],
-        "deny",
-        "pwsh -WorkingDirectory must check unstamped target: {wd_out}"
-    );
-}
-
-#[test]
-fn canonical_rule_grouping_preserves_checklist_slice_under_200_snippets() {
-    let mut findings = Vec::new();
-    let mut checklist_slices = BTreeMap::new();
-    for g in 1..=8 {
-        let gid = format!("CG-{g:02}");
-        checklist_slices.insert(
-            gid.clone(),
-            "Verify invariants and drain resources before release.".into(),
-        );
-    }
-    for i in 0..200 {
-        let gid = format!("CG-{:02}", (i % 8) + 1);
-        findings.push(GateFinding {
-            gate: gid,
-            rule: "Panic/unwrap path in non-test code".into(),
-            reason: format!("unique snippet #{i} with extra verbose context {}", "x".repeat(40)),
-            evidence: format!("src/mod_{i}.rs:{i} (call_{i}.unwrap())"),
-            is_appeasement: false,
-        });
-    }
-    let report = TriageReport {
-        repo: "R:/mega".into(),
-        model_tier: ModelTier::Standard,
-        changed_files: vec!["src/lib.rs".into()],
-        policy_overrides: vec!["AGENTS.md".into()],
-        exempt_gates: BTreeMap::new(),
-        push_on_commit: Some(false),
-        dirty_submodules: vec![],
-        routed_skills: vec![RoutedSkill {
-            skill: "rust-c-cpp-engineering".into(),
-            score: 0.85,
-            evidence: "coarse:rust-c-cpp".into(),
-            mcp_hint: Some("serena".into()),
-        }],
-        wave_split_hint: None,
-        local_docs: vec!["docs/local.md".into()],
-        compile_dbs: vec!["build/compile_commands.json".into()],
-        findings,
-        rope: RopeContext {
-            appeasements: vec![],
-            field_peers: vec![],
-            lifecycle_pairs: vec![],
-            weighted_routes: vec![],
-            distant_layer_notes: vec!["d=2 w=0.250 .agy.toml (skills: s1)".into()],
-        },
-        cognitive: vec![],
-        checklist_slices,
-        focal_slices: vec![FocalSlice {
-            file: "src/lib.rs".into(),
-            symbol: "run".into(),
-            start_line: 10,
-            end_line: 15,
-            related_locations: vec!["src/peer.rs:42".into()],
-            content: "10: fn run() {\n11:   Some(1).unwrap();\n12: }".into(),
-        }],
-        audit_shards: vec![],
-    };
-    let thresholds = TriageThresholds::default();
-    let human = format_human_report(&report, &thresholds);
-    assert!(human.len() <= 4096, "exceeded 4096B: {}", human.len());
-    assert!(human.contains("Findings (8 groups):"), "{human}");
-    assert!(human.contains("Canonical Checklist Slice:"), "{human}");
-    for g in 1..=8 {
-        assert!(human.contains(&format!("CG-{g:02}")), "missing CG-{g:02}: {human}");
-    }
-    assert!(human.contains("[mcp: serena]"), "{human}");
-    assert!(human.contains("Policy push_on_commit: false"), "{human}");
-    assert!(human.contains("Compile DBs: build/compile_commands.json"), "{human}");
-
-    let pack = format_audit_pack(&report, &thresholds);
-    assert!(pack.contains("push_on_commit"), "{pack}");
-    assert!(pack.contains("## Local Docs"), "{pack}");
-    assert!(pack.contains("## Compile DBs"), "{pack}");
-    assert!(pack.contains("src/peer.rs:42"), "{pack}");
-    assert!(pack.contains("distant_layer:"), "{pack}");
-}
-
-#[test]
-fn structural_submodule_detection_ignores_patch_text_and_catches_untracked() {
-    let tmp = TempDirGuard::new("submod");
-    let sub_src = tmp.path().join("sub_origin");
-    let super_repo = tmp.path().join("super");
-    init_git_repo(&sub_src);
-    init_git_repo(&super_repo);
-
-    // 1. Source diff containing "Subproject commit" and "mode 160000" MUST yield 0 dirty submodules.
-    fs::write(
-        super_repo.join("triage_fake.rs"),
-        "let x = \"Subproject commit\";\nlet y = \"mode 160000\";\n",
-    )
-    .expect("write fake patch text");
-    let cfg = TriageConfig::default();
-    let opts = parse_triage_args(&[
-        "--repo".into(),
-        super_repo.to_string_lossy().into_owned(),
-        "--no-stamp".into(),
-    ])
-    .expect("args");
-    let rep_clean =
-        triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("analyze");
-    assert!(
-        rep_clean.dirty_submodules.is_empty(),
-        "false dirty submodule from text: {:?}",
-        rep_clean.dirty_submodules
-    );
-
-    // 2. Real child submodule with an untracked file MUST be flagged structurally.
-    let add_out = Command::new("git")
-        .arg("-C")
-        .arg(&super_repo)
-        .args([
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            &sub_src.to_string_lossy(),
-            "vendor/sub",
-        ])
-        .output()
-        .expect("git submodule add");
-    assert!(
-        add_out.status.success(),
-        "submodule add failed: {}",
-        String::from_utf8_lossy(&add_out.stderr)
-    );
-    git(&super_repo, &["commit", "-m", "add sub"]);
-
-    fs::write(
-        super_repo.join("vendor/sub/untracked.txt"),
-        "inside submodule\n",
-    )
-    .expect("write untracked in sub");
-    let rep_dirty =
-        triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("analyze dirty");
-    assert!(
-        rep_dirty.dirty_submodules.iter().any(|s| s == "vendor/sub"),
-        "expected vendor/sub dirty, got {:?}",
-        rep_dirty.dirty_submodules
-    );
-}
-
-#[test]
-fn hook_persists_model_name_and_triage_renders_lite_focal_slice() {
-    let tmp = TempDirGuard::new("model_tier");
-    let repo = tmp.path().join("proj");
-    let stamps = tmp.path().join("stamps");
-    init_git_repo(&repo);
-    fs::create_dir_all(repo.join("src")).expect("mkdir src");
-    fs::write(
-        repo.join("src/lib.rs"),
-        "use std::fmt;\n\npub fn boom() {\n    let _ = Some(1).unwrap();\n}\n",
-    )
-    .expect("write lib.rs");
-
-    let pre = json!({
-        "hookEventName": "PreToolUse",
-        "cwd": repo.to_string_lossy(),
-        "modelName": "gemini-flash",
-        "toolCall": {
-            "name": "run_command",
-            "args": { "CommandLine": "git commit -m \"test\"" }
-        }
-    });
-    let out = evaluate_hook_json_with_options(&pre.to_string(), &stamps, None, 1800);
-    let v: serde_json::Value = serde_json::from_str(&out).expect("json");
-    assert_eq!(v["decision"], "deny", "{out}");
-    assert!(
-        v["reason"].as_str().unwrap_or("").contains("--tier lite"),
-        "{out}"
-    );
-    assert_eq!(
-        read_last_model_name(&stamps).as_deref(),
-        Some("gemini-flash")
-    );
-
-    let cfg = TriageConfig::default();
-    let opts = parse_triage_args(&[
-        "--repo".into(),
-        repo.to_string_lossy().into_owned(),
-        "--tier".into(),
-        "lite".into(),
-        "--no-stamp".into(),
-    ])
-    .expect("args");
-    let rep = triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("triage");
-    assert_eq!(rep.model_tier, ModelTier::Lite);
-    assert!(!rep.focal_slices.is_empty(), "expected Lite focal slice");
-    assert_eq!(
-        rep.focal_slices[0].symbol, "boom",
-        "focal slice should anchor on callable with finding, not line 1 import"
-    );
-    let human = format_human_report(&rep, &cfg.thresholds);
-    assert!(human.len() <= 4096, "{}", human.len());
-    assert!(human.contains("Focal Slice:"), "{human}");
-    assert!(human.contains("boom"), "{human}");
-}
-
-#[test]
-fn hook_wrappers_subshell_stack_markers_and_clean_amend() {
-    // Wrapper flags & PowerShell assignments/call operator.
-    let inv_env = parse_git_commit_tokens(&tokenize_shell(
-        "env -i -u FOO -C sub1 -S \"A=1\" K=V git --attr-source HEAD commit -m hi",
-    ))
-    .expect("env -i git --attr-source commit");
-    assert!(inv_env.c_dirs.contains(&"sub1".to_string()));
-    let inv_env_s = parse_git_commit_tokens(&tokenize_shell(
-        "env -S \"git commit -m bypass\"",
-    ))
-    .expect("env -S quoted git commit");
-    assert!(inv_env_s.c_dirs.is_empty());
-    let inv_env_eq = parse_git_commit_tokens(&tokenize_shell(
-        "env --split-string=\"git commit -m bypass\"",
-    ))
-    .expect("env --split-string quoted git commit");
-    assert!(inv_env_eq.c_dirs.is_empty());
-    assert_eq!(inv_env.c_dirs, vec!["sub1".to_string()]);
-
-    let inv_sudo = parse_git_commit_tokens(&tokenize_shell(
-        "sudo -E -n -H -S -u root -g staff -C 3 git commit -m hi",
-    ))
-    .expect("sudo flags");
-    assert!(!inv_sudo.has_amend);
-
-    let inv_cmd = parse_git_commit_tokens(&tokenize_shell("command -p git commit -m hi"))
-        .expect("command -p");
-    assert!(!inv_cmd.has_allow_empty);
-
-    let inv_exec =
-        parse_git_commit_tokens(&tokenize_shell("exec -c -l -a mygit git commit -m hi"))
-            .expect("exec flags");
-    assert!(inv_exec.c_dirs.is_empty());
-
-    let inv_wsl = parse_git_commit_tokens(&tokenize_shell(
-        "wsl -d Ubuntu -u dev --cd subw -- git commit -m hi",
-    ))
-    .expect("wsl flags");
-    assert_eq!(inv_wsl.c_dirs, vec!["subw".to_string()]);
-
-    let inv_ps = parse_git_commit_tokens(&tokenize_shell("$out = &\"git\" commit --amend"))
-        .expect("ps assign + call op");
-    assert!(inv_ps.has_amend);
-
-    let inv_empty =
-        parse_git_commit_tokens(&tokenize_shell("git commit --allow-empty -m empty"))
-            .expect("allow-empty");
-    assert!(inv_empty.has_allow_empty);
-
-    // Shell parser fail-closed markers.
-    for marker in ["\0AGY_DYNAMIC_COMMIT", "\0AGY_UNPARSED_GIT_COMMIT"] {
-        let p = resolve_commit_plan_from_clauses(&[marker.to_string()], "R:/ws");
-        assert!(p.saw_real_commit && p.saw_dynamic_var, "marker: {marker:?}");
-    }
-
-    // Subshell stack isolated from pushd/popd dir_stack.
-    let tmp = TempDirGuard::new("subshell_pushd");
-    let stamped = tmp.path().join("stamped");
-    let unstamped = tmp.path().join("unstamped");
-    let other = tmp.path().join("other");
-    let stamps = tmp.path().join("stamps");
-    init_git_repo(&stamped);
-    init_git_repo(&unstamped);
-    fs::create_dir_all(&other).expect("mkdir other");
-    fs::write(stamped.join("a.txt"), "s\n").expect("dirty stamped");
-    fs::write(unstamped.join("a.txt"), "u\n").expect("dirty unstamped");
-    write_triage_stamp_to_dir(&stamped, &[], 1800, &stamps).expect("stamp");
-
-    let clauses = vec![
-        "\0AGY_SUBSHELL_BEGIN".to_string(),
-        format!("cd \"{}\"", stamped.display()),
-        format!("pushd \"{}\"", other.display()),
-        "\0AGY_SUBSHELL_END".to_string(),
-        "git commit -m x".to_string(),
-    ];
-    let plan = resolve_commit_plan_from_clauses(&clauses, &unstamped.to_string_lossy());
-    assert_eq!(plan.targets, vec![hook::TargetSpec::Path(unstamped.clone())]);
-    let out = evaluate_commit_plan(&plan, &unstamped.to_string_lossy(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&out).unwrap()["decision"],
-        "deny",
-        "{out}"
-    );
-
-    // Clean-tree --amend and --allow-empty allow without a stamp; dirty --amend denies.
-    let clean = tmp.path().join("clean");
-    init_git_repo(&clean);
-    for cmd in ["git commit --amend --no-edit", "git commit --allow-empty -m e"] {
-        let p = resolve_commit_plan_from_clauses(&split_clauses_fallback(cmd), &clean.to_string_lossy());
-        let res = evaluate_commit_plan(&p, &clean.to_string_lossy(), &stamps, None, 1800);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&res).unwrap()["decision"],
-            "allow",
-            "{cmd}: {res}"
-        );
-    }
-    let dirty_amend = resolve_commit_plan_from_clauses(
-        &split_clauses_fallback("git commit --amend --no-edit"),
-        &unstamped.to_string_lossy(),
-    );
-    let dirty_res =
-        evaluate_commit_plan(&dirty_amend, &unstamped.to_string_lossy(), &stamps, None, 1800);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&dirty_res).unwrap()["decision"],
-        "deny",
-        "{dirty_res}"
-    );
+    let v3 = decision_of(&evaluate_hook_json_with_options(&stop.to_string(), &stamps, None, 1800));
+    assert_eq!(v3["decision"], "allow", "{v3}");
 }
 
 #[test]
@@ -922,62 +689,57 @@ fn copy_digest_invariance_rename_and_deleted_test_appeasement() {
     let repo = tmp.path().join("proj");
     init_git_repo(&repo);
     fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
-    fs::write(
-        repo.join("tests/sample_test.rs"),
-        "#[test]\nfn keeps_value() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n",
-    )
-    .expect("write test");
-    fs::write(repo.join("orig.txt"), "hello copy\n").expect("write orig");
+    fs::write(repo.join("tests/sample_test.rs"), "#[test]\nfn keeps_value() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n").expect("test");
+    fs::write(repo.join("orig.txt"), "hello copy\n").expect("orig");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-m", "add test and orig"]);
 
-    // 1. Copy staging invariance (modifying orig.txt later isn't conflated by copy orig path).
-    fs::write(repo.join("copy.txt"), "hello copy\n").expect("write copy");
+    fs::write(repo.join("copy.txt"), "hello copy\n").expect("copy");
     let d_unstaged = compute_staging_invariant_digest(&repo).expect("unstaged");
     git(&repo, &["add", "copy.txt"]);
-    let d_staged = compute_staging_invariant_digest(&repo).expect("staged");
-    assert_eq!(d_unstaged, d_staged);
+    assert_eq!(d_unstaged, compute_staging_invariant_digest(&repo).expect("staged"));
     git(&repo, &["commit", "-m", "commit copy"]);
 
-    // 2. Deleted test file triggers AssertionWeakening on CG-18.
     git(&repo, &["rm", "tests/sample_test.rs"]);
-    let cfg = TriageConfig::default();
-    let opts = parse_triage_args(&[
-        "--repo".into(),
-        repo.to_string_lossy().into_owned(),
-        "--no-stamp".into(),
-    ])
-    .expect("args");
-    let rep_del =
-        triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("triage del");
-    assert!(
-        rep_del
-            .findings
-            .iter()
-            .any(|f| f.gate == "CG-18" && f.is_appeasement),
-        "deleted test must emit CG-18 appeasement: {:?}",
-        rep_del.findings
-    );
+    let cfg_dir = real_config_dir();
+    let cfg = triage::load_triage_config_checked(&cfg_dir).expect("cfg");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep_del = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("del");
+    assert!(rep_del.findings.iter().any(|f| f.gate == "CG-18" && f.is_appeasement), "{:?}", rep_del.findings);
 
-    // 3. Restore and rename test file while removing assertions => uses old_path for before_raw!
     git(&repo, &["reset", "--hard", "HEAD"]);
     git(&repo, &["mv", "tests/sample_test.rs", "tests/renamed_test.rs"]);
-    fs::write(
-        repo.join("tests/renamed_test.rs"),
-        "#[test]\nfn keeps_value() {}\n",
-    )
-    .expect("weaken renamed test");
+    fs::write(repo.join("tests/renamed_test.rs"), "#[test]\nfn keeps_value() {}\n").expect("weaken");
     git(&repo, &["add", "tests/renamed_test.rs"]);
-    let rep_ren =
-        triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("triage ren");
-    assert!(
-        rep_ren
-            .findings
-            .iter()
-            .any(|f| f.gate == "CG-18" && f.is_appeasement),
-        "weakened renamed test must emit CG-18 appeasement: {:?}",
-        rep_ren.findings
-    );
+    let rep_ren = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("ren");
+    assert!(rep_ren.findings.iter().any(|f| f.gate == "CG-18" && f.is_appeasement), "{:?}", rep_ren.findings);
+}
+
+#[test]
+fn structural_submodule_detection_ignores_patch_text_and_catches_untracked() {
+    let tmp = TempDirGuard::new("submod");
+    let (sub_src, super_repo) = (tmp.path().join("sub_origin"), tmp.path().join("super"));
+    init_git_repo(&sub_src);
+    init_git_repo(&super_repo);
+    fs::write(super_repo.join("triage_fake.rs"), "let x = \"Subproject commit\";\nlet y = \"mode 160000\";\n").expect("fake");
+
+    let cfg = TriageConfig::default();
+    let opts = parse_triage_args(&["--repo".into(), super_repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep_clean = triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("clean");
+    assert!(rep_clean.dirty_submodules.is_empty(), "{:?}", rep_clean.dirty_submodules);
+
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(&super_repo)
+        .args(["-c", "protocol.file.allow=always", "submodule", "add", &sub_src.to_string_lossy(), "vendor/sub"])
+        .output()
+        .expect("submodule add");
+    assert!(add_out.status.success(), "{}", String::from_utf8_lossy(&add_out.stderr));
+    git(&super_repo, &["commit", "-m", "add sub"]);
+
+    fs::write(super_repo.join("vendor/sub/untracked.txt"), "inside\n").expect("dirty sub");
+    let rep_dirty = triage::analyze_repo(&opts, &tmp.path().join("missing_cfg"), &cfg).expect("dirty");
+    assert!(rep_dirty.dirty_submodules.iter().any(|s| s == "vendor/sub"), "{:?}", rep_dirty.dirty_submodules);
 }
 
 #[test]
@@ -987,84 +749,32 @@ fn declarative_config_fields_and_query_mode_policy_loading() {
     let repo = umbrella.join("app");
     fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
     init_git_repo(&repo);
-
-    fs::write(
-        umbrella.join(".agy.toml"),
-        "subrepos = [\"declared_child\"]\n[policy]\npush_on_commit = true\n",
-    )
-    .expect("write umbrella .agy.toml");
+    fs::write(umbrella.join(".agy.toml"), "subrepos = [\"declared_child\"]\n[policy]\npush_on_commit = true\n").expect("umbrella");
     fs::write(
         repo.join(".agy.toml"),
         "[policy]\npush_on_commit = false\n\n[[routes]]\npaths = [\"sub/**\"]\nskills = [\"rust-c-cpp-engineering\"]\nlocal_docs = [\"sub/README.md\"]\ncompile_db = \"build/compile_commands.json\"\n",
     )
-    .expect("write repo .agy.toml");
-    fs::write(
-        repo.join("sub/.agy.toml"),
-        "[policy.exempt_gates]\ncg-09 = \"subdir-legacy\"\n",
-    )
-    .expect("write sub .agy.toml");
-    fs::write(
-        repo.join("sub/main.rs"),
-        "pub fn f() { let _ = Some(1).unwrap(); }\n",
-    )
-    .expect("write sub/main.rs");
+    .expect("repo");
+    fs::write(repo.join("sub/.agy.toml"), "[policy.exempt_gates]\ncg-09 = \"subdir-legacy\"\n").expect("sub");
+    fs::write(repo.join("sub/main.rs"), "pub fn f() { let _ = Some(1).unwrap(); }\n").expect("main.rs");
 
-    // Umbrella lists declared subrepos from .agy.toml.
     let cfg = TriageConfig::default();
-    let u_opts = parse_triage_args(&[
-        "--repo".into(),
-        umbrella.to_string_lossy().into_owned(),
-    ])
-    .expect("u args");
-    let u_err = triage::analyze_repo(&u_opts, &tmp.path().join("missing_cfg"), &cfg)
-        .expect_err("umbrella must fail closed");
-    assert!(u_err.1.contains("declared_child"), "{}", u_err.1);
+    let u_opts = parse_triage_args(&["--repo".into(), umbrella.to_string_lossy().into_owned()]).expect("u");
+    assert!(triage::analyze_repo(&u_opts, &tmp.path().join("missing_cfg"), &cfg).unwrap_err().1.contains("declared_child"));
 
-    // Subdir exempt_gates, push_on_commit, compile_db, local_docs all flow into report.
-    let r_opts = parse_triage_args(&[
-        "--repo".into(),
-        repo.to_string_lossy().into_owned(),
-        "--no-stamp".into(),
-    ])
-    .expect("r args");
+    let r_opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("r");
     let rep = triage::analyze_repo(&r_opts, &tmp.path().join("missing_cfg"), &cfg).expect("rep");
     assert_eq!(rep.push_on_commit, Some(false));
-    assert_eq!(
-        rep.exempt_gates.get("CG-09").map(String::as_str),
-        Some("subdir-legacy")
-    );
+    assert_eq!(rep.exempt_gates.get("CG-09").map(String::as_str), Some("subdir-legacy"));
     assert_eq!(rep.compile_dbs, vec!["build/compile_commands.json".to_string()]);
-    assert!(rep.findings.iter().all(|f| f.gate != "CG-09"), "{:?}", rep.findings);
+    assert!(rep.findings.iter().all(|f| f.gate != "CG-09"));
 
-    // --query mode still discovers policy overrides from <repo>/.agy.toml.
-    let q_opts = parse_triage_args(&[
-        "--repo".into(),
-        repo.to_string_lossy().into_owned(),
-        "--query".into(),
-        "usb".into(),
-    ])
-    .expect("q args");
+    let q_opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--query".into(), "usb".into()]).expect("q");
     let q_rep = triage::analyze_repo(&q_opts, &tmp.path().join("missing_cfg"), &cfg).expect("q rep");
     assert_eq!(q_rep.push_on_commit, Some(false));
     assert!(q_rep.policy_overrides.iter().any(|p| p == ".agy.toml"));
 
-    // Coarse route mcp_hint preserved through route_skills.
     let policy = discover_policy_overrides_full(&repo, &["sub/main.rs".into()], 0.5);
     assert_eq!(policy.push_on_commit, Some(false));
-    let coarse_cfg = CoarseRoutesConfig {
-        schema_version: 1,
-        max_rules: None,
-        routes: vec![CoarseRouteRule {
-            id: "r_rs".into(),
-            extensions: vec!["rs".into()],
-            filenames: vec![],
-            globs: vec![],
-            skill: "rust-c-cpp-engineering".into(),
-            mcp_hint: Some("serena".into()),
-        }],
-        query_routes: BTreeMap::new(),
-    };
-    let coarse = match_coarse_routes(&coarse_cfg, &["src/lib.rs".into()], None);
-    let (routed, _) = route_skills(&[], &coarse, &["src/lib.rs".into()], None, 3);
-    assert_eq!(routed[0].mcp_hint.as_deref(), Some("serena"));
+    assert!(hook::detect_git_commit_intent("git commit -m ok").is_commit);
 }

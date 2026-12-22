@@ -68,7 +68,10 @@ impl ModelTier {
             return Self::Standard;
         };
         let lower = raw.to_ascii_lowercase();
-        if lower.contains("flash") || lower.contains("lite") || lower.contains("mini") {
+        let is_mini_token = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "mini");
+        if lower.contains("flash") || lower.contains("lite") || is_mini_token {
             Self::Lite
         } else if lower.contains("pro")
             || lower.contains("neon")
@@ -123,6 +126,10 @@ pub struct CallableNode {
     pub is_static: bool,
     pub is_inline: bool,
     pub is_test: bool,
+    #[serde(default)]
+    pub is_pub: bool,
+    #[serde(default)]
+    pub has_hot_attr: bool,
     pub touched_fields: Vec<String>,
     pub calls: Vec<String>,
 }
@@ -143,6 +150,8 @@ pub struct StateTypeNode {
 pub struct FieldAccess {
     pub field: String,
     pub receiver: Option<String>,
+    #[serde(default)]
+    pub receiver_type: Option<String>,
     pub is_write: bool,
     pub line: usize,
     pub enclosing_callable: Option<String>,
@@ -164,6 +173,36 @@ pub struct ConditionalGuard {
     pub is_compiler_capability_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleScope {
+    #[default]
+    NonTest,
+    LoopOrHot,
+    TestOnly,
+    Any,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeRuleSpec {
+    pub id: String,
+    pub gate: String,
+    pub title: String,
+    #[serde(default)]
+    pub scope: RuleScope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScmRuleHit {
+    pub rule_id: String,
+    pub gate: String,
+    pub title: String,
+    pub line: usize,
+    pub snippet: String,
+    #[serde(default)]
+    pub in_loop_or_hot: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedFile {
     pub path: String,
@@ -181,21 +220,16 @@ pub struct ParsedFile {
     #[serde(default)]
     pub eq_assertion_count: usize,
     pub test_fn_count: usize,
-    pub cg07_dirty_hits: Vec<(usize, String)>,
-    pub cg06_abort_hits: Vec<(usize, String)>,
-    pub cg10_spawn_hits: Vec<(usize, String)>,
-    pub cg10_alloc_hits: Vec<(usize, String)>,
-    pub cg11_wall_clock_hits: Vec<(usize, String)>,
-    pub cg13_short_timeout_hits: Vec<(usize, String)>,
-    pub cg09_panic_hits: Vec<(usize, String)>,
-    pub cg18_sleep_hits: Vec<(usize, String)>,
-    pub cg18_bare_err_asserts: Vec<(usize, String)>,
+    #[serde(default)]
+    pub loop_ranges: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub identifiers: Vec<(usize, String)>,
+    #[serde(default)]
+    pub rule_hits: Vec<ScmRuleHit>,
     #[serde(default)]
     pub hil_open_hits: Vec<(usize, String)>,
     #[serde(default)]
     pub hil_lock_hits: Vec<(usize, String)>,
-    #[serde(default)]
-    pub scm_gate_hits: Vec<(String, String, usize, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,9 +287,13 @@ pub struct LifecyclePairHint {
 pub struct CoupledPeer {
     pub file: String,
     pub callable: String,
+    #[serde(default)]
+    pub owner_type: String,
     pub field: String,
     pub line: usize,
     pub is_write: bool,
+    #[serde(default = "default_rope_gamma")]
+    pub weight: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +310,8 @@ pub struct WeightedRoute {
 pub struct RopeContext {
     pub appeasements: Vec<AppeasementDelta>,
     pub field_peers: Vec<CoupledPeer>,
+    #[serde(default)]
+    pub hop2_callers: Vec<String>,
     pub lifecycle_pairs: Vec<LifecyclePairHint>,
     pub weighted_routes: Vec<WeightedRoute>,
     pub distant_layer_notes: Vec<String>,
@@ -294,12 +334,18 @@ pub struct LocalPolicyOverrides {
     pub push_on_commit: Option<bool>,
     #[serde(default)]
     pub exempt_gates: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allow_appeasements: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalAgyConfig {
     #[serde(default)]
     pub subrepos: Vec<String>,
+    #[serde(default)]
+    pub hot_paths: Vec<String>,
+    #[serde(default)]
+    pub disable_rules: Vec<String>,
     #[serde(default)]
     pub routes: Vec<LocalRouteEntry>,
     #[serde(default)]
@@ -409,6 +455,8 @@ pub struct GateRuleSpec {
     pub id: String,
     pub title: String,
     pub checklist: String,
+    #[serde(default)]
+    pub check_short: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -420,11 +468,19 @@ pub struct TriageConfig {
     #[serde(default)]
     pub gates: Vec<GateRuleSpec>,
     #[serde(default)]
+    pub rules: Vec<DeclarativeRuleSpec>,
+    #[serde(default)]
     pub banned_project_tokens: Vec<String>,
     #[serde(default)]
     pub compiler_capability_macros: Vec<String>,
     #[serde(default)]
     pub boilerplate_symbols: Vec<String>,
+    #[serde(default)]
+    pub backend_tokens: Vec<String>,
+    #[serde(default)]
+    pub backend_parent_dirs: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_pairs: Vec<[String; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +536,10 @@ pub struct TriageReport {
     pub local_docs: Vec<String>,
     #[serde(default)]
     pub compile_dbs: Vec<String>,
+    #[serde(default)]
+    pub co_mutated_contracts: Vec<String>,
+    #[serde(default)]
+    pub unresolved_appeasements: usize,
     pub findings: Vec<GateFinding>,
     pub rope: RopeContext,
     pub cognitive: Vec<CognitiveReport>,

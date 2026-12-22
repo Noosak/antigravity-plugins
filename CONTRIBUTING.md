@@ -29,8 +29,15 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
   and capped at 12 rules.
   Put repository-specific routes, local docs, and exemptions inside each target
   repository's `.agy.toml`.
-- **Anti-sycophancy checks**: Reject diff patterns that hide defects through lint
-  gags, dropped errors, weakened assertions, or shallow single-caller splits.
+- **Machine-native verification records**: Keep gate output as compact machine
+  JSON summaries and `stamp.json` receipts instead of prose tables or HTML reports.
+- **Four-step anti-sycophancy workflow**: Pair `[PREMISE_FALSIFIED]` premise checks
+  with blocking `unresolved_appeasements` stamp gating and `[CO_MUTATED_CONTRACT]`
+  co-edit flags.
+  Pass sharded `<= 6 KB` context via `--audit-pack --shard <id>`.
+- **Declarative `.scm` rules and `.agy.toml`**: Support `scope = "loop_or_hot"`
+  rules in `config/queries/*.scm` and tune target repos via `.agy.toml`
+  (`hot_paths`, `disable_rules`, and `allow_appeasements`).
 - **Cognitive locality**: Evaluate per-callable nesting depth, state islands,
   scattered type methods, and deduplicated high-arity functions rather than rigid
   800-line or 1200-line file caps.
@@ -39,23 +46,26 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
 
 ## Self-Maintenance Rules
 
-- **Launcher cache**: Invoke `bin/agy-gate-run` (or `bin/agy-gate-run.cmd` on
-  Windows) so compiled binaries are cached by `.src_hash` without stale builds.
+- **Launcher cache and prebuilt fallback**: Invoke `bin/agy-gate-run` (or
+  `bin/agy-gate-run.cmd` on Windows) so binaries resolve by `.src_hash`.
+  Launchers check `$AGY_GATE_PREBUILT_DIR` and `bin/prebuilt/` before calling
+  `cargo build --release --locked`.
+  Missing both prebuilt and `cargo` exits `2` with `[BLOCKED_MISSING_PREREQ]`.
   Use `self-sync --update-hash` after editing `tools/agy-gate` so `.src_hash`
   advances only after build and install succeed.
 - **Paired canaries**: Every detector or router change must add a positive trigger
   and a benign near-miss control to `config/canaries/core_gates.toml`.
   Run `bin/agy-gate-run plugin-verify --superproject` to validate all
-  `config/queries/*.scm` files and paired controls.
+  `config/queries/*.scm` captures and paired controls.
 - **Transition verifier shim**: Keep `scripts/_plugin_verifier.py` strictly as a
   thin forwarding shim until Stage 2 migrates child `.githooks/pre-commit`.
 - **Four-way intake valve**: Route new post-mortem lessons into
   `workspace .agy.toml`, `queries/*.scm` plus paired `canaries/*.toml`,
   `kb_providers.json`, or `SKILL.md` guidance.
   Use `1-In, 1-Out` replacement instead of piling extra clauses onto bullets.
-- **Plugin SPI roadmap**: Per-plugin `agy_plugin.toml` manifests and
-  `agy-gate plugin-audit` checks roll out after Stage 1 lands at the superproject
-  root.
+- **Plugin SPI auto-discovery**: Per-plugin `*/agy_plugin.toml` manifests feed
+  SPI auto-discovery and `agy-gate plugin-audit` coupling checks after Stage 1
+  lands at the superproject root.
 
 ## Style and Hygiene
 

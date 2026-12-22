@@ -17,11 +17,25 @@ case "$(uname -s)" in
 esac
 case "$(uname -m)" in aarch64|arm64) ARCH="arm64" ;; *) ARCH="x64" ;; esac
 CACHE="$HOME/.gemini/cache/agy-gate"
+EXE_NAME="agy-gate-$OS-$ARCH-$HASH$EXT"
 BIN="$CACHE/$OS-$ARCH/agy-gate-$HASH$EXT"
 if [ ! -f "$BIN" ] || { [ -z "$EXT" ] && [ ! -x "$BIN" ]; }; then
   mkdir -p "$CACHE/$OS-$ARCH"
-  cargo build --release --locked --manifest-path "$ROOT/tools/agy-gate/Cargo.toml" --target-dir "$CACHE/build-$OS-$ARCH"
-  cp "$CACHE/build-$OS-$ARCH/release/agy-gate$EXT" "$BIN.tmp.$$"
+  PREBUILT=""
+  if [ -n "${AGY_GATE_PREBUILT_DIR:-}" ] && [ -f "$AGY_GATE_PREBUILT_DIR/$EXE_NAME" ]; then
+    PREBUILT="$AGY_GATE_PREBUILT_DIR/$EXE_NAME"
+  elif [ -f "$ROOT/bin/prebuilt/$EXE_NAME" ]; then
+    PREBUILT="$ROOT/bin/prebuilt/$EXE_NAME"
+  fi
+  if [ -n "$PREBUILT" ]; then
+    cp "$PREBUILT" "$BIN.tmp.$$"
+  elif command -v cargo >/dev/null 2>&1; then
+    cargo build --release --locked --manifest-path "$ROOT/tools/agy-gate/Cargo.toml" --target-dir "$CACHE/build-$OS-$ARCH"
+    cp "$CACHE/build-$OS-$ARCH/release/agy-gate$EXT" "$BIN.tmp.$$"
+  else
+    echo "ERROR: [BLOCKED_MISSING_PREREQ] agy-gate binary missing and cargo/C toolchain unavailable" >&2
+    exit 2
+  fi
   [ -z "$EXT" ] && chmod +x "$BIN.tmp.$$"
   mv -f "$BIN.tmp.$$" "$BIN"
   "$BIN" self-sync --gc-only >/dev/null 2>&1 || true
