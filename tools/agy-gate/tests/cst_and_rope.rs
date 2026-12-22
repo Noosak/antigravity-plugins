@@ -1,17 +1,20 @@
 use agy_gate::cst::{
     analyze_cognitive, build_centered_window, build_focal_slice, compile_scm_query,
     detect_cg02_duplicates, detect_cg02_duplicates_with_config, extract_constant_value,
-    is_duplicate_symbol_pair, is_sibling_backend_peer, is_sibling_backend_peer_with_config,
-    is_test_path, parse_source, parse_source_with_config, QueryPack,
+    is_duplicate_symbol_pair, is_registered_or_builtin_gate, is_sibling_backend_peer,
+    is_sibling_backend_peer_with_config, is_test_path, parse_source, parse_source_lightweight,
+    parse_source_with_config, resolve_file_lang, QueryPack,
 };
 use agy_gate::graph_rope::{
-    build_rope_context, detect_appeasements, detect_formal_contract_weakening,
+    build_rope_context, build_rope_context_with_config, detect_appeasements,
+    detect_formal_contract_weakening, detect_formal_contract_weakening_with_config,
     detect_shallow_split_appeasement, detect_shallow_split_appeasement_with_arity,
-    discover_ancestor_configs, find_coupled_field_peers, find_lifecycle_pairs,
-    match_weighted_routes,
+    discover_ancestor_configs, find_coupled_field_peers, find_lifecycle_pairs, is_contract_file,
+    is_tlc_cfg_contract, match_weighted_routes,
 };
 use agy_gate::types::{
-    AppeasementKind, Lang, ModelTier, SymbolScope, TriageConfig, TriageThresholds,
+    AppeasementKind, DeclarativeRuleSpec, Lang, ModelTier, RuleScope, SymbolScope, TriageConfig,
+    TriageThresholds,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -46,6 +49,18 @@ fn rule_snippets<'a>(
         .iter()
         .filter(|h| h.rule_id == rule_id)
         .map(|h| h.snippet.as_str())
+        .collect()
+}
+
+fn rule_hits_for<'a>(
+    parsed: &'a agy_gate::types::ParsedFile,
+    rule_id: &str,
+) -> Vec<(usize, &'a str)> {
+    parsed
+        .rule_hits
+        .iter()
+        .filter(|h| h.rule_id == rule_id)
+        .map(|h| (h.line, h.snippet.as_str()))
         .collect()
 }
 
@@ -181,8 +196,9 @@ int do_work(int unused_param, bool clear_select1_if_dirty) {
 }
 "#;
     let parsed = parse_source_with_config("src/flags.c", Lang::C, src, Some(&cfg), Some(&pack));
-    assert_eq!(parsed.error_swallows.len(), 1, "swallows={:?}", parsed.error_swallows);
-    assert!(parsed.error_swallows[0].1.contains("helper_call"));
+    let swallows = rule_hits_for(&parsed, "cg09.error_swallow");
+    assert_eq!(swallows.len(), 1, "swallows={swallows:?}");
+    assert!(swallows[0].1.contains("helper_call"));
 
     let dirty_lines = rule_snippets(&parsed, "cg07.unversioned_dirty");
     assert!(dirty_lines.iter().any(|s| s.contains("frame_dirty")), "dirty={dirty_lines:?}");
@@ -326,7 +342,8 @@ void task_entry(void *arg) {
 }
 "#;
     let parsed = parse_source_with_config("src/rtos.c", Lang::C, src, Some(&cfg), Some(&pack));
-    assert_eq!(parsed.lint_gags.len(), 2, "gags={:?}", parsed.lint_gags);
+    let gags = rule_hits_for(&parsed, "cg09.lint_gag");
+    assert_eq!(gags.len(), 2, "gags={gags:?}");
     assert_eq!(rule_snippets(&parsed, "cg10.loop_alloc").len(), 1);
     assert_eq!(rule_snippets(&parsed, "cg10.unbounded_spawn").len(), 1);
     assert_eq!(rule_snippets(&parsed, "cg11.wall_clock").len(), 1);
@@ -447,7 +464,7 @@ def test_basic():
     let init_a = pa.callables.iter().find(|c| c.name == "__init__").unwrap();
     assert_eq!(init_a.scope, SymbolScope::ClassMethod);
     assert_eq!(init_a.param_count, 1);
-    assert_eq!(pa.error_swallows.len(), 1);
+    assert_eq!(rule_hits_for(&pa, "cg09.error_swallow").len(), 1);
     assert_eq!(rule_snippets(&pa, "cg18.sleep_sync").len(), 1);
     assert_eq!(pb.test_fn_count, 1);
     assert_eq!(pb.assertion_count, 1);
@@ -554,11 +571,12 @@ fn cleanup(mut child: Child, p: &Path, d: &Path) {
     // Bound .unwrap_or_default() and .ok() are NOT error_swallows; discarded ones ARE.
     let rs_swallow = "fn sample(opt: Option<String>, res: Result<u32, u32>) -> u32 {\n    let s = opt.unwrap_or_default();\n    let v = res.ok();\n    res.ok();\n    let _ = res.ok();\n    let _ = (s, v);\n    0\n}\n";
     let sw = parse_source_with_config("src/sw.rs", Lang::Rust, rs_swallow, Some(&cfg), Some(&pack));
-    assert!(!sw.error_swallows.iter().any(|(_, s)| s.contains("unwrap_or_default")), "sw={:?}", sw.error_swallows);
-    assert!(!sw.error_swallows.iter().any(|(l, _)| *l == 3), "bound res.ok() must not flag: {:?}", sw.error_swallows);
-    assert!(sw.error_swallows.iter().any(|(l, _)| *l == 4), "bare res.ok(); must flag: {:?}", sw.error_swallows);
-    assert!(sw.error_swallows.iter().any(|(l, _)| *l == 5), "let _ = res.ok(); must flag: {:?}", sw.error_swallows);
-    assert_eq!(sw.error_swallows.len(), 2, "expected no duplicate hit on line 5: {:?}", sw.error_swallows);
+    let sw_hits = rule_hits_for(&sw, "cg09.error_swallow");
+    assert!(!sw_hits.iter().any(|(_, s)| s.contains("unwrap_or_default")), "sw={sw_hits:?}");
+    assert!(!sw_hits.iter().any(|(l, _)| *l == 3), "bound res.ok() must not flag: {sw_hits:?}");
+    assert!(sw_hits.iter().any(|(l, _)| *l == 4), "bare res.ok(); must flag: {sw_hits:?}");
+    assert!(sw_hits.iter().any(|(l, _)| *l == 5), "let _ = res.ok(); must flag: {sw_hits:?}");
+    assert_eq!(sw_hits.len(), 2, "expected no duplicate hit on line 5: {sw_hits:?}");
 
     let bef_t = "#[test]\nfn t1() { assert_eq!(1, 1); }\n";
     let aft_t = "#[test]\nfn t1() { assert!(Ok::<(), ()>(()).is_ok()); }\n";
@@ -725,16 +743,18 @@ fn query_pack_load_and_validate_and_hil_and_custom_gate() {
     // HIL comments ignored, test/hil code captured.
     let py_src = "# serial.Serial('/dev/ttyUSB0')\n# hil_probe_lock\ndef test_flash_hw():\n    with open(hil_probe_lock):\n        ser = serial.Serial('/dev/ttyUSB0')\n        usb.core.find(idVendor=0x1234)\n        hid.device()\n        esptool.main()\n        subprocess.run(\"openocd -f board.cfg\", shell=True)\n        return ser\n";
     let py_parsed = parse_source_with_config("tests/test_hil.py", Lang::Python, py_src, Some(&cfg), Some(&pack));
-    assert!(!py_parsed.hil_open_hits.iter().any(|(l, _)| *l == 1));
-    assert!(!py_parsed.hil_lock_hits.iter().any(|(l, _)| *l == 2));
-    assert!(py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("serial.Serial")));
-    assert!(py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("openocd -f board.cfg")));
-    assert!(py_parsed.hil_lock_hits.iter().any(|(_, s)| s.contains("hil_probe_lock")));
+    let py_open = rule_hits_for(&py_parsed, "cg18.hil_open");
+    let py_lock = rule_hits_for(&py_parsed, "cg18.hil_lock");
+    assert!(!py_open.iter().any(|(l, _)| *l == 1));
+    assert!(!py_lock.iter().any(|(l, _)| *l == 2));
+    assert!(py_open.iter().any(|(_, s)| s.contains("serial.Serial")));
+    assert!(py_open.iter().any(|(_, s)| s.contains("openocd -f board.cfg")));
+    assert!(py_lock.iter().any(|(_, s)| s.contains("hil_probe_lock")));
 
     let sh_src = "# openocd -f board.cfg\n# target_bench_lock\nopenocd -f board.cfg\nLOCK=/tmp/target_bench_lock\nsleep 1\n";
     let sh_parsed = parse_source_with_config("hil/run.sh", Lang::Bash, sh_src, Some(&cfg), Some(&pack));
-    assert!(sh_parsed.hil_open_hits.iter().any(|(l, s)| *l == 3 && s.contains("openocd")));
-    assert!(sh_parsed.hil_lock_hits.iter().any(|(l, s)| *l == 4 && s.contains("target_bench_lock")));
+    assert!(rule_hits_for(&sh_parsed, "cg18.hil_open").iter().any(|(l, s)| *l == 3 && s.contains("openocd")));
+    assert!(rule_hits_for(&sh_parsed, "cg18.hil_lock").iter().any(|(l, s)| *l == 4 && s.contains("target_bench_lock")));
     assert_eq!(rule_snippets(&sh_parsed, "cg18.sleep_sync").len(), 1);
 
     // Hot-reload custom @gate.cg10.blocking_fs rule passes load_and_validate.
@@ -900,14 +920,14 @@ fn sample(opt: Option<String>, res: Result<u32, u32>) -> u32 {
 }
 "#;
     let sw_parsed = parse_source_with_config("src/sw.rs", Lang::Rust, rs_swallow, Some(&cfg), Some(&pack));
+    let sw_hits = rule_hits_for(&sw_parsed, "cg09.error_swallow");
     assert!(
-        !sw_parsed.error_swallows.iter().any(|(_, s)| s.contains("unwrap_or_default")),
-        "bound unwrap_or_default() must not flag: {:?}",
-        sw_parsed.error_swallows
+        !sw_hits.iter().any(|(_, s)| s.contains("unwrap_or_default")),
+        "bound unwrap_or_default() must not flag: {sw_hits:?}"
     );
-    assert!(!sw_parsed.error_swallows.iter().any(|(l, _)| *l == 4), "bound res.ok() must not flag: {:?}", sw_parsed.error_swallows);
-    assert!(sw_parsed.error_swallows.iter().any(|(l, _)| *l == 5));
-    assert!(sw_parsed.error_swallows.iter().any(|(l, _)| *l == 6));
+    assert!(!sw_hits.iter().any(|(l, _)| *l == 4), "bound res.ok() must not flag: {sw_hits:?}");
+    assert!(sw_hits.iter().any(|(l, _)| *l == 5));
+    assert!(sw_hits.iter().any(|(l, _)| *l == 6));
 
     // build_centered_window centers cleanly around target line.
     let lines = (1..=20).map(|i| format!("line_{i}")).collect::<Vec<_>>().join("\n");
@@ -928,4 +948,282 @@ fn sample(opt: Option<String>, res: Result<u32, u32>) -> u32 {
     assert_eq!(slice.start_line, 1);
     assert!(slice.content.trim_end().ends_with('}'));
     assert!(slice.content.lines().count() <= ModelTier::Lite.focal_max_lines());
+}
+
+#[test]
+fn wave1a_registered_gates_merged_queries_and_rule_metadata() {
+    let empty = BTreeSet::new();
+    assert!(is_registered_or_builtin_gate("CG-01", &empty));
+    assert!(is_registered_or_builtin_gate("CG-18", &empty));
+    assert!(!is_registered_or_builtin_gate("CG-19", &empty));
+    assert!(!is_registered_or_builtin_gate("cg-1", &empty));
+    assert!(!is_registered_or_builtin_gate("PCB-00", &empty));
+    assert!(!is_registered_or_builtin_gate("PCB-01", &empty));
+
+    let valid: BTreeSet<String> = ["PCB-01", "ZEP-01"].into_iter().map(String::from).collect();
+    assert!(is_registered_or_builtin_gate("PCB-01", &valid));
+    assert!(is_registered_or_builtin_gate("ZEP-01", &valid));
+    assert!(!is_registered_or_builtin_gate("PCB-00", &valid));
+    assert!(!is_registered_or_builtin_gate("cg-1", &valid));
+    assert!(!is_registered_or_builtin_gate("CG-01", &valid));
+
+    let (cfg, live_pack) = load_live_config();
+    let d1 = common::make_temp_dir("w1a", "merge_d1");
+    let d2 = common::make_temp_dir("w1a", "merge_d2");
+    fs::write(
+        d1.join("rust.scm"),
+        "((call_expression function: (_) @_f) @gate.PCB-01.pin_drv (#match? @_f \"set_pin\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        d2.join("rust.scm"),
+        "((call_expression function: (_) @_z) @gate.zep01.irq_api (#match? @_z \"irq_unlock\"))\n",
+    )
+    .unwrap();
+    let merged = QueryPack::load_merged_from_dirs(&[d1.clone(), d2.clone()], &cfg.rules, &valid)
+        .expect("merged plugin queries with PCB-01/ZEP-01 must compile");
+    let rs_src = "fn run() { set_pin(); irq_unlock(); }\n";
+    let p = parse_source_with_config("src/hw.rs", Lang::Rust, rs_src, Some(&cfg), Some(&merged));
+    assert!(p.rule_hits.iter().any(|h| h.gate == "PCB-01" && h.snippet.contains("set_pin")));
+    assert!(p.rule_hits.iter().any(|h| h.gate == "ZEP-01" && h.snippet.contains("irq_unlock")));
+
+    // Invalid query in second dir reports its exact file path and row.
+    fs::write(d2.join("rust.scm"), "\n\n(not_a_node @x)\n").unwrap();
+    let err = QueryPack::load_merged_from_dirs(&[d1.clone(), d2.clone()], &cfg.rules, &valid)
+        .err()
+        .expect("bad merged query must fail closed");
+    assert!(err.contains("rust.scm") && err.contains("row 3"), "err={err}");
+    let _ = fs::remove_dir_all(&d1);
+    let _ = fs::remove_dir_all(&d2);
+
+    // requires_absent_rule, helper_only, and appeasement metadata populated on ScmRuleHit.
+    let py_src = "def test_hil():\n    with open(hil_probe_lock):\n        return serial.Serial('/dev/ttyUSB0')\n";
+    let py_p = parse_source_with_config("tests/test_hil.py", Lang::Python, py_src, Some(&cfg), Some(&live_pack));
+    let open_hit = py_p.rule_hits.iter().find(|h| h.rule_id == "cg18.hil_open").unwrap();
+    let lock_hit = py_p.rule_hits.iter().find(|h| h.rule_id == "cg18.hil_lock").unwrap();
+    assert_eq!(open_hit.requires_absent_rule.as_deref(), Some("cg18.hil_lock"));
+    assert!(!open_hit.helper_only);
+    assert!(lock_hit.helper_only);
+
+    let rs_app = "#[allow(dead_code)]\nfn f() { let _ = f(); }\n";
+    let rs_p = parse_source_with_config("src/app.rs", Lang::Rust, rs_app, Some(&cfg), Some(&live_pack));
+    assert!(rs_p.rule_hits.iter().any(|h| h.rule_id == "cg09.lint_gag" && h.appeasement == Some(AppeasementKind::LintGag)));
+    assert!(rs_p.rule_hits.iter().any(|h| h.rule_id == "cg09.error_swallow" && h.appeasement == Some(AppeasementKind::ErrorSwallow)));
+}
+
+#[test]
+fn wave1a_arg_int_range_and_enclosing_capture_combinators() {
+    let (cfg, pack) = load_live_config();
+    let c_src = r#"
+void waiter(void) {
+    xQueueReceive(q, buf, pdMS_TO_TICKS(0x10 + 10));
+    xSemaphoreTake(s, pdMS_TO_TICKS(250));
+    xSemaphoreTake(s, pdMS_TO_TICKS(251));
+}
+void non_waiter(void) {
+    int ticks = pdMS_TO_TICKS(50);
+    (void)ticks;
+}
+"#;
+    let cp = parse_source_with_config("src/wait.c", Lang::C, c_src, Some(&cfg), Some(&pack));
+    let c_hits: Vec<_> = cp.rule_hits.iter().filter(|h| h.rule_id == "cg13.short_poll_wait").collect();
+    assert_eq!(c_hits.len(), 2, "expected only lines 3 and 4 in waiter(): {c_hits:?}");
+    assert!(c_hits.iter().any(|h| h.line == 3));
+    assert!(c_hits.iter().any(|h| h.line == 4));
+
+    let rs_src = r#"
+use std::time::Duration;
+fn wait_rs() {
+    let _a = Duration::from_millis(0x32);
+    let _b = Duration::from_millis(251);
+    let _c = Duration::from_millis(0);
+}
+"#;
+    let rp = parse_source_with_config("src/wait.rs", Lang::Rust, rs_src, Some(&cfg), Some(&pack));
+    let r_hits: Vec<_> = rp.rule_hits.iter().filter(|h| h.rule_id == "cg13.short_poll_wait").collect();
+    assert_eq!(r_hits.len(), 1, "expected only 0x32=50ms hit: {r_hits:?}");
+    assert_eq!(r_hits[0].line, 4);
+}
+
+#[test]
+fn wave1a_tier2_resolve_comment_stripping_pattern_and_lightweight() {
+    let (mut cfg, pack) = load_live_config();
+    assert_eq!(resolve_file_lang(std::path::Path::new("drivers/Kconfig"), &cfg.languages), Some((Lang::Text, "kconfig".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("Kconfig.debug"), &cfg.languages), Some((Lang::Text, "kconfig".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("app/CMakeLists.txt"), &cfg.languages), Some((Lang::Text, "cmake".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("boards/app.overlay"), &cfg.languages), Some((Lang::Text, "devicetree".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("proofs/Safety.lean"), &cfg.languages), Some((Lang::Text, "lean".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("pcb/main.kicad_dru"), &cfg.languages), Some((Lang::Text, "kicad_dru".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("sim/filter.cir"), &cfg.languages), Some((Lang::Text, "spice".into())));
+    assert_eq!(resolve_file_lang(std::path::Path::new("src/main.rs"), &cfg.languages), Some((Lang::Rust, "rust".into())));
+
+    cfg.rules.push(DeclarativeRuleSpec {
+        id: "kconfig.default_n".into(),
+        gate: "CG-14".into(),
+        title: "Disabled feature default".into(),
+        scope: RuleScope::NonTest,
+        pattern: Some(r"\bFEATURE_FOO\b".into()),
+        langs: vec!["kconfig".into()],
+        include_comments: false,
+        helper_only: false,
+        requires_absent_rule: None,
+        arg_int_range: None,
+        requires_enclosing_capture: None,
+        appeasement: None,
+    });
+    cfg.rules.push(DeclarativeRuleSpec {
+        id: "rust.forbidden_tag".into(),
+        gate: "CG-09".into(),
+        title: "Forbidden marker in Rust".into(),
+        scope: RuleScope::NonTest,
+        pattern: Some(r"\bBANNED_MARKER\b".into()),
+        langs: vec!["rust".into()],
+        include_comments: false,
+        helper_only: false,
+        requires_absent_rule: None,
+        arg_int_range: None,
+        requires_enclosing_capture: None,
+        appeasement: None,
+    });
+
+    let kcfg = "# FEATURE_FOO in comment\nconfig FEATURE_FOO\n    bool \"FEATURE_BAR\"\n";
+    let kp = parse_source_with_config("drivers/Kconfig", Lang::Text, kcfg, Some(&cfg), Some(&pack));
+    assert_eq!(kp.lang_id, "kconfig");
+    assert!(!kp.identifiers.iter().any(|(l, id)| *l == 1 && id == "FEATURE_FOO"));
+    assert!(kp.identifiers.iter().any(|(l, id)| *l == 2 && id == "FEATURE_FOO"));
+    let khits = rule_snippets(&kp, "kconfig.default_n");
+    assert_eq!(khits.len(), 1, "comment hit must be stripped: {:?}", kp.rule_hits);
+    assert_eq!(kp.rule_hits.iter().find(|h| h.rule_id == "kconfig.default_n").unwrap().line, 2);
+
+    let dts = "/* DTS_FAKE_BLK */\n// DTS_FAKE_LINE\n/ {\n    real_node = \"ok // keep\";\n};\n";
+    let dp = parse_source_with_config("boards/x.dts", Lang::Text, dts, Some(&cfg), Some(&pack));
+    assert_eq!(dp.lang_id, "devicetree");
+    assert!(!dp.identifiers.iter().any(|(_, id)| id.starts_with("DTS_FAKE")));
+    assert!(dp.identifiers.iter().any(|(l, id)| *l == 4 && id == "real_node"));
+    assert!(!dp.identifiers.iter().any(|(l, id)| *l == 4 && id == "keep"));
+
+    let rs_src = "// BANNED_MARKER\nfn real() { let BANNED_MARKER = 1; let _ = BANNED_MARKER; }\n";
+    let rs_full = parse_source_with_config("src/p.rs", Lang::Rust, rs_src, Some(&cfg), Some(&pack));
+    assert!(rs_full.rule_hits.iter().any(|h| h.rule_id == "rust.forbidden_tag" && h.line == 2));
+    assert!(!rs_full.rule_hits.iter().any(|h| h.rule_id == "rust.forbidden_tag" && h.line == 1));
+    let rs_lite = parse_source_lightweight("src/p.rs", Lang::Rust, rs_src, Some(&cfg));
+    assert!(!rs_lite.callables.is_empty());
+    assert!(rs_lite.identifiers.is_empty(), "lightweight must skip collect_identifiers");
+    assert!(rs_lite.rule_hits.is_empty(), "lightweight must skip rules");
+}
+
+#[test]
+fn wave1a_cfg_disambiguation_contract_grammars_and_rope_parity() {
+    let (cfg, pack) = load_live_config();
+    // .cfg disambiguation.
+    assert!(!is_tlc_cfg_contract("setup.cfg", Some("[metadata]\nname = demo\n")));
+    assert!(!is_tlc_cfg_contract("openocd/board.cfg", Some("source [find target.cfg]\n# INVARIANT fake\n")));
+    assert!(!is_tlc_cfg_contract("haproxy.cfg", Some("global\n    maxconn 128\n")));
+    assert!(is_tlc_cfg_contract("formal/Model.cfg", None));
+    assert!(is_tlc_cfg_contract("specs/Model.cfg", None));
+    assert!(is_tlc_cfg_contract("tla/Model.cfg", None));
+    assert!(is_tlc_cfg_contract("other/m.cfg", Some("SPECIFICATION Spec\nINVARIANT Safe\n")));
+    assert!(!is_contract_file("setup.cfg", Some("[metadata]\nname = demo\n"), &cfg.contract_grammars));
+    assert!(is_contract_file("formal/Model.cfg", None, &cfg.contract_grammars));
+    assert!(is_contract_file("proof/Safe.lean", None, &cfg.contract_grammars));
+    assert!(is_contract_file("pcb/main.kicad_dru", None, &cfg.contract_grammars));
+    assert!(is_contract_file("sim/amp.cir", None, &cfg.contract_grammars));
+    assert!(detect_formal_contract_weakening_with_config(
+        "openocd/board.cfg",
+        Some("adapter speed 4000\n"),
+        Some("adapter speed 1000\n"),
+        &cfg.contract_grammars,
+    )
+    .is_empty());
+
+    // Lean 4: nested comment sorry ignored, real sorry added & deleted theorem flagged.
+    let lean_bef = "/- /- sorry -/ -/\n-- admit\ntheorem safe : True := trivial\n";
+    let lean_aft = "theorem safe : True := by\n  sorry\n";
+    let d_lean_sorry = detect_formal_contract_weakening_with_config("proof/Safe.lean", Some(lean_bef), Some(lean_aft), &cfg.contract_grammars);
+    assert!(d_lean_sorry.iter().any(|d| d.detail.contains("sorry/admit")), "d={d_lean_sorry:?}");
+    let d_lean_del = detect_formal_contract_weakening_with_config("proof/Safe.lean", Some(lean_bef), None, &cfg.contract_grammars);
+    assert!(d_lean_del.iter().any(|d| d.detail.contains("theorem/lemma")), "d={d_lean_del:?}");
+
+    // Kani & CBMC grammars.
+    let kani_bef = "#[kani::proof]\nfn check() { kani::assume(true); }\n";
+    let kani_aft = "// #[kani::proof]\nfn check() { kani::assume(true); kani::assume(false); }\n";
+    let d_kani = detect_formal_contract_weakening_with_config("src/k.rs", Some(kani_bef), Some(kani_aft), &cfg.contract_grammars);
+    assert!(d_kani.iter().any(|d| d.detail.contains("kani::proof")), "d={d_kani:?}");
+    assert!(d_kani.iter().any(|d| d.detail.contains("kani::assume")), "d={d_kani:?}");
+    let kani_lit_aft = "fn demo() -> &'static str { r#\"fn d() { kani::assume(x > 0); }\"# }\n";
+    let d_kani_lit = detect_formal_contract_weakening_with_config(
+        "tests/k_lit.rs",
+        Some("fn demo() -> &'static str { \"\" }\n"),
+        Some(kani_lit_aft),
+        &cfg.contract_grammars,
+    );
+    assert!(d_kani_lit.is_empty(), "raw string literal must not trigger kani_rs: {d_kani_lit:?}");
+    let d_cbmc = detect_formal_contract_weakening_with_config(
+        "src/k.c",
+        Some("void f(void) { __CPROVER_assume(1); }\n"),
+        Some("void f(void) { __CPROVER_assume(1); __CPROVER_assume(2); }\n"),
+        &cfg.contract_grammars,
+    );
+    assert!(d_cbmc.iter().any(|d| d.detail.contains("__CPROVER_assume")), "d={d_cbmc:?}");
+
+    // KiCad DRC & SPICE .meas (mid-line '*' multiplication must not break line parsing).
+    let dru_bef = "# (rule \"commented\")\n(rule \"clearance\" (constraint clearance (min 0.2mm)))\n";
+    let dru_aft = "(version 1)\n";
+    let d_dru = detect_formal_contract_weakening_with_config("pcb/a.kicad_dru", Some(dru_bef), Some(dru_aft), &cfg.contract_grammars);
+    assert_eq!(d_dru.len(), 1, "d={d_dru:?}");
+    assert!(d_dru[0].detail.contains("DRC rule"));
+
+    let spice_bef = "* .meas commented\n.meas tran pwr AVG v(1)*i(1)\n.measure tran vmax MAX v(1)\n";
+    let spice_aft = "* header\n.meas tran pwr AVG v(1)*i(1)\n";
+    let d_spice = detect_formal_contract_weakening_with_config("sim/a.cir", Some(spice_bef), Some(spice_aft), &cfg.contract_grammars);
+    assert_eq!(d_spice.len(), 1, "d={d_spice:?}");
+    assert!(d_spice[0].detail.contains("2 -> 1"), "d={d_spice:?}");
+
+    // O(M+P) build_rope_context_with_config parity with find_coupled_field_peers + Rust test weakening coexisting with kani_rs.
+    let root = common::make_temp_dir("w1a", "rope_parity");
+    let src_a = "struct Engine { epoch_gen: u64, tick_seq: u32 }\nfn bump_a(e: &mut Engine) { e.epoch_gen = 1; }\n";
+    let src_b = "fn bump_b(e: &mut Engine) { e.tick_seq = 2; }\n";
+    let nb1_src = "fn read_epoch(e: &Engine) -> u64 { e.epoch_gen }\n";
+    let nb2_src = "fn read_tick(e: &Engine) -> u32 { e.tick_seq }\n";
+    let pa = parse_source_with_config("src/a.rs", Lang::Rust, src_a, Some(&cfg), Some(&pack));
+    let pb = parse_source_with_config("src/b.rs", Lang::Rust, src_b, Some(&cfg), Some(&pack));
+    let nb1 = parse_source_with_config("src/nb1.rs", Lang::Rust, nb1_src, Some(&cfg), Some(&pack));
+    let nb2 = parse_source_with_config("src/nb2.rs", Lang::Rust, nb2_src, Some(&cfg), Some(&pack));
+    let add_a: BTreeSet<usize> = [2].into_iter().collect();
+    let add_b: BTreeSet<usize> = [1].into_iter().collect();
+    let neighbors = vec![nb1, nb2];
+    let mut expected_keys: BTreeSet<_> = find_coupled_field_peers(&pa, &add_a, &neighbors)
+        .into_iter()
+        .chain(find_coupled_field_peers(&pb, &add_b, &neighbors))
+        .map(|p| (p.file, p.callable, p.owner_type, p.field))
+        .collect();
+    // pb alone doesn't declare Engine, so check pa parity directly and verify hoisted index resolves pb too!
+    let bef_t = "#[test]\nfn t() { assert_eq!(1, 1); }\n";
+    let aft_t = "#[test]\nfn t() { assert!(Ok::<(), ()>(()).is_ok()); }\n";
+    let btp = parse_source_with_config("tests/t.rs", Lang::Rust, bef_t, Some(&cfg), Some(&pack));
+    let atp = parse_source_with_config("tests/t.rs", Lang::Rust, aft_t, Some(&cfg), Some(&pack));
+    let ctx = build_rope_context_with_config(
+        &root,
+        &[
+            (None, pa, None, src_a.into(), add_a),
+            (None, pb, None, src_b.into(), add_b),
+            (Some(btp), atp, Some(bef_t.into()), aft_t.into(), BTreeSet::new()),
+        ],
+        &[],
+        &neighbors,
+        &cfg,
+    );
+    let actual_keys: BTreeSet<_> = ctx
+        .field_peers
+        .iter()
+        .map(|p| (p.file.clone(), p.callable.clone(), p.owner_type.clone(), p.field.clone()))
+        .collect();
+    expected_keys.insert(("src/nb2.rs".into(), "read_tick".into(), "Engine".into(), "tick_seq".into()));
+    assert_eq!(actual_keys, expected_keys);
+    assert!(
+        ctx.appeasements.iter().any(|a| a.kind == AppeasementKind::AssertionWeakening && a.file == "tests/t.rs"),
+        "Rust test weakening must still run alongside kani_rs contract grammar: {:?}",
+        ctx.appeasements
+    );
+    let _ = fs::remove_dir_all(&root);
 }

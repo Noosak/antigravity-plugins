@@ -1,18 +1,22 @@
+use crate::config_spi;
 use crate::cst;
 use crate::hook;
 use crate::triage::clean_git_cmd;
 use crate::types::{
-    CoarseRoutesConfig, CouplingAuditReport, Lang, PluginSpiManifest, SubmoduleCouplingFinding,
-    TriageConfig,
+    AppeasementKind, CoarseRoutesConfig, CouplingAuditReport, Lang, LocalAgyConfig,
+    PluginSpiManifest, PluginVerifierSpec, SubmoduleCouplingFinding, TriageConfig,
+    is_well_formed_gate_id, validate_schema_version,
 };
+use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +28,12 @@ const LF_REQUIRED_EXTS: &[&str] = &[
     "rs", "c", "h", "cpp", "hpp", "scm", "gitignore",
 ];
 const LF_REQUIRED_NAMES: &[&str] = &["LICENSE", ".gitignore", ".gitmodules", "pre-commit", "agy-gate-run"];
+const SKIP_PLUGIN_META_DIRS: &[&str] = &["config", "tools", "scripts", "bin"];
+const SKIP_WALK_DIRS: &[&str] = &[".git", "target", "node_modules", "venvs", ".venv", "__pycache__"];
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
+const LOCK_WIN_PERM_RETRY_WINDOW: Duration = Duration::from_millis(750);
+const BINARY_CACHE_KEEP_COUNT: usize = 8;
+static LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn parse_flag_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     if let Some(rest) = args.get(*idx).and_then(|raw| raw.strip_prefix(&format!("{flag}="))) {
@@ -82,14 +92,16 @@ pub fn compute_crate_src_hash(crate_dir: &Path) -> Result<String, String> {
     Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
-fn platform_cache_dir_name() -> &'static str {
+fn platform_cache_dir_name() -> String {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => "win-x64",
-        ("windows", "aarch64") => "win-arm64",
-        ("macos", "aarch64") => "macos-arm64",
-        ("macos", "x86_64") => "macos-x64",
-        ("linux", "aarch64") => "linux-arm64",
-        _ => "linux-x64",
+        ("windows", "x86_64") => "win-x64".to_string(),
+        ("windows", "x86") => "win-x86".to_string(),
+        ("windows", "aarch64") => "win-arm64".to_string(),
+        ("macos", "aarch64") => "macos-arm64".to_string(),
+        ("macos", "x86_64") => "macos-x64".to_string(),
+        ("linux", "aarch64") => "linux-arm64".to_string(),
+        ("linux", "x86_64") => "linux-x64".to_string(),
+        (os, arch) => format!("{os}-{arch}"),
     }
 }
 
@@ -128,7 +140,7 @@ fn collect_cached_bins(dir: &Path) -> Vec<(SystemTime, String, PathBuf)> {
 fn gc_old_binaries(dir: &Path, keep_exe_name: &str) {
     let mut kept = 0usize;
     for (_, name, p) in collect_cached_bins(dir) {
-        if (!keep_exe_name.is_empty() && name == keep_exe_name) || kept < 2 {
+        if (!keep_exe_name.is_empty() && name == keep_exe_name) || kept < BINARY_CACHE_KEEP_COUNT {
             kept += 1;
             continue;
         }
@@ -182,7 +194,7 @@ fn maybe_update_hash(crate_dir: &Path, hash: &str, update_hash: bool) -> Result<
 
 pub fn self_sync_crate(root: &Path, cache_root: &Path, update_hash: bool, gc_only: bool) -> i32 {
     let plat = platform_cache_dir_name();
-    let bin_dir = cache_root.join(plat);
+    let bin_dir = cache_root.join(&plat);
     if gc_only {
         if bin_dir.is_dir() {
             let keep = std::env::current_exe()
@@ -515,6 +527,11 @@ fn eval_hook_commit_canary(tbl: &toml::map::Map<String, toml::Value>, code: &str
             return false;
         }
     }
+    if let Some(exp_dir) = tbl.get("expect_explicit_dir").and_then(|v| v.as_str()) {
+        if !intent.explicit_dirs.iter().any(|d| d == exp_dir) {
+            return false;
+        }
+    }
     true
 }
 
@@ -565,6 +582,19 @@ fn eval_rule_hit_canary(
     })
 }
 
+fn has_unlocked_hil_hit(parsed: &crate::types::ParsedFile) -> bool {
+    let has_open = parsed.rule_hits.iter().any(|h| h.rule_id == "cg18.hil_open");
+    let has_lock = parsed.rule_hits.iter().any(|h| h.rule_id == "cg18.hil_lock");
+    has_open && !has_lock
+}
+
+fn has_cg09_or_swallow_hit(parsed: &crate::types::ParsedFile) -> bool {
+    parsed
+        .rule_hits
+        .iter()
+        .any(|h| h.gate == "CG-09" || h.appeasement == Some(AppeasementKind::ErrorSwallow))
+}
+
 fn eval_rich_canary(
     tbl: &toml::map::Map<String, toml::Value>,
     lang: Lang,
@@ -588,7 +618,13 @@ fn eval_rich_canary(
     if category == "formal_weakening" {
         let before_raw = tbl.get("before").and_then(|v| v.as_str()).unwrap_or("");
         let after_raw = tbl.get("after").and_then(|v| v.as_str()).unwrap_or("");
-        return Ok(!crate::graph_rope::detect_formal_contract_weakening(filename, Some(before_raw), Some(after_raw)).is_empty());
+        return Ok(!crate::graph_rope::detect_formal_contract_weakening_with_config(
+            filename,
+            Some(before_raw),
+            Some(after_raw),
+            &triage_cfg.contract_grammars,
+        )
+        .is_empty());
     }
     if kind == "diff" || category == "appeasement" {
         return Ok(eval_diff_canary(tbl, filename, lang, triage_cfg, queries));
@@ -614,16 +650,14 @@ fn eval_rich_canary(
         "error_handling" | "cfg_visibility" => {
             let has_cfg = category != "cfg_visibility"
                 || parsed.guards.iter().any(|g| g.raw_text.contains("direct-diagnostics"));
-            let has_err = !parsed.error_swallows.is_empty()
-                || parsed.rule_hits.iter().any(|h| h.gate == "CG-09");
-            Ok(has_cfg && has_err)
+            Ok(has_cfg && has_cg09_or_swallow_hit(&parsed))
         }
         "atomic_dirty" => Ok(parsed.rule_hits.iter().any(|h| h.gate == "CG-07")),
         "cg13_timeout" => Ok(parsed.rule_hits.iter().any(|h| h.gate == "CG-13")),
         "loop_alloc" => Ok(parsed.rule_hits.iter().any(|h| h.gate == "CG-10" && h.in_loop_or_hot)),
         "rule_hit" => Ok(eval_rule_hit_canary(tbl, &parsed)),
         "guard_isolation" => Ok(parsed.guards.iter().any(|g| !g.is_header_include_guard && !g.is_compiler_capability_only)),
-        "hil_isolation" => Ok(!parsed.hil_open_hits.is_empty() && parsed.hil_lock_hits.is_empty()),
+        "hil_isolation" => Ok(has_unlocked_hil_hit(&parsed)),
         other => Err(format!("unknown canary category '{other}'")),
     }
 }
@@ -654,17 +688,13 @@ fn eval_canary_case(
         "cg01_arity" => Ok(!cst::analyze_cognitive(&parsed, &triage_cfg.thresholds).high_arity_callables.is_empty()),
         "cg03_guard" => Ok(parsed.guards.iter().any(|g| !g.is_header_include_guard && !g.is_compiler_capability_only)),
         "cg07_dirty" => Ok(parsed.rule_hits.iter().any(|h| h.gate == "CG-07")),
-        "cg09_swallow" => Ok(!parsed.error_swallows.is_empty() || parsed.rule_hits.iter().any(|h| h.gate == "CG-09")),
+        "cg09_swallow" => Ok(has_cg09_or_swallow_hit(&parsed)),
         "loop_alloc" => Ok(parsed.rule_hits.iter().any(|h| h.gate == "CG-10" && h.in_loop_or_hot)),
         "cg17_guard" => Ok(parsed.rule_hits.iter().any(|h| matches!(h.gate.as_str(), "CG-13" | "CG-18")) || !parsed.guards.is_empty()),
-        "appeasement" => Ok(!parsed.lint_gags.is_empty() || !parsed.error_swallows.is_empty()),
-        "hil_lock" => Ok(!parsed.hil_open_hits.is_empty() && parsed.hil_lock_hits.is_empty()),
+        "appeasement" => Ok(parsed.rule_hits.iter().any(|h| h.appeasement.is_some())),
+        "hil_lock" => Ok(has_unlocked_hil_hit(&parsed)),
         other => Err(format!("unknown canary detector '{other}'")),
     }
-}
-
-fn is_valid_gate_id(gate: &str) -> bool {
-    cst::is_valid_gate_id(gate)
 }
 
 fn resolve_canary_lang(lang_s: &str, category: Option<&str>) -> Option<Lang> {
@@ -672,9 +702,9 @@ fn resolve_canary_lang(lang_s: &str, category: Option<&str>) -> Option<Lang> {
         return Some(l);
     }
     if category == Some("formal_weakening")
-        && matches!(lang_s.to_ascii_lowercase().as_str(), "tla" | "cfg" | "smt2")
+        && matches!(lang_s.to_ascii_lowercase().as_str(), "tla" | "cfg" | "smt2" | "lean")
     {
-        return Some(Lang::Bash);
+        return Some(Lang::Text);
     }
     None
 }
@@ -684,6 +714,7 @@ struct CanaryCheckCtx<'a> {
     file_detector: &'a str,
     triage_cfg: &'a TriageConfig,
     queries: &'a cst::QueryPack,
+    valid_gates: &'a BTreeSet<String>,
 }
 
 fn check_single_canary_item(
@@ -698,6 +729,7 @@ fn check_single_canary_item(
         file_detector,
         triage_cfg,
         queries,
+        valid_gates,
     } = *ctx;
     let Some(tbl) = item.as_table() else {
         errs.push(format!("{}: cases[{idx}] must be a table", path.display()));
@@ -707,8 +739,12 @@ fn check_single_canary_item(
     let category = tbl.get("category").and_then(|v| v.as_str());
     let detector = tbl.get("detector").and_then(|v| v.as_str()).unwrap_or(file_detector);
     match tbl.get("gate").and_then(|v| v.as_str()) {
-        Some(gate) if !is_valid_gate_id(gate) => errs.push(format!("{}: canary '{id}' has invalid gate '{gate}' (expected CG-01..CG-18)", path.display())),
-        None if category.is_some() => errs.push(format!("{}: canary '{id}' missing required gate field (CG-01..CG-18)", path.display())),
+        Some(gate) if !cst::is_registered_or_builtin_gate(gate, valid_gates) => {
+            errs.push(format!("{}: canary '{id}' has invalid gate '{gate}'", path.display()));
+        }
+        None if category.is_some() => {
+            errs.push(format!("{}: canary '{id}' missing required gate field", path.display()));
+        }
         _ => {}
     }
     let lang_s = tbl.get("lang").and_then(|v| v.as_str()).unwrap_or("rust");
@@ -716,7 +752,14 @@ fn check_single_canary_item(
         errs.push(format!("{}: case '{id}' unknown lang '{lang_s}'", path.display()));
         return 0;
     };
-    let ext = match lang { Lang::Rust => "rs", Lang::C => "c", Lang::Cpp => "cpp", Lang::Python => "py", Lang::Bash => "sh" };
+    let ext = match lang {
+        Lang::Rust => "rs",
+        Lang::C => "c",
+        Lang::Cpp => "cpp",
+        Lang::Python => "py",
+        Lang::Bash => "sh",
+        Lang::Text => "txt",
+    };
     let file_hint = format!("canary.{ext}");
     let code = tbl.get("code").or_else(|| tbl.get("source")).or_else(|| tbl.get("command")).and_then(|v| v.as_str()).unwrap_or("");
     let expect_hit = tbl.get("expect_hit").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -761,9 +804,17 @@ fn verify_canary_file(
     default_detector: &str,
     triage_cfg: &TriageConfig,
     queries: &cst::QueryPack,
+    valid_gates: &BTreeSet<String>,
 ) -> Result<usize, Vec<String>> {
     let raw = fs::read_to_string(path).map_err(|e| vec![format!("{}: unreadable: {e}", path.display())])?;
     let val: toml::Value = toml::from_str(&raw).map_err(|e| vec![format!("{}: invalid TOML: {e}", path.display())])?;
+    if let Some(sv_val) = val.get("schema_version") {
+        let sv = sv_val
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| vec![format!("{}: schema_version must be a positive integer", path.display())])?;
+        validate_schema_version(sv, &path.display().to_string()).map_err(|e| vec![e])?;
+    }
     let file_detector = val.get("detector").and_then(|v| v.as_str()).unwrap_or(default_detector);
     let Some(items) = val.get("cases").or_else(|| val.get("canaries")).and_then(|v| v.as_array()) else {
         return Err(vec![format!("{}: missing [[cases]] array", path.display())]);
@@ -781,6 +832,7 @@ fn verify_canary_file(
                 file_detector,
                 triage_cfg,
                 queries,
+                valid_gates,
             },
             item,
             idx,
@@ -823,8 +875,7 @@ fn walk_files_fallback(dir: &Path, sub_names: &BTreeSet<String>, root: &Path, ou
             continue;
         }
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let skip = matches!(name, ".git" | "target" | "node_modules" | "venvs" | ".venv" | "__pycache__")
-            || (dir == root && sub_names.contains(name));
+        let skip = SKIP_WALK_DIRS.contains(&name) || (dir == root && sub_names.contains(name));
         if !skip {
             walk_files_fallback(&p, sub_names, root, out);
         }
@@ -839,21 +890,25 @@ fn is_allowed_path_example(rel: &str) -> bool {
 }
 
 fn superproject_tracked_files(root: &Path, sub_names: &BTreeSet<String>) -> Vec<PathBuf> {
-    let out = clean_git_cmd(root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let mut files = Vec::new();
-            for chunk in o.stdout.split(|&b| b == 0).filter(|c| !c.is_empty()) {
-                let rel = String::from_utf8_lossy(chunk).replace('\\', "/");
-                let top = rel.split('/').next().unwrap_or("");
-                if sub_names.contains(top) || top == "venvs" || top == ".venv" {
-                    continue;
-                }
-                let p = root.join(&rel);
-                if p.is_file() { files.push(p); }
-            }
+    if root.join(".git").exists() {
+        let out = clean_git_cmd(root)
+            .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+            .output();
+        if let Some(o) = out.ok().filter(|o| o.status.success()) {
+            let mut files: Vec<PathBuf> = o
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|c| !c.is_empty())
+                .filter_map(|chunk| {
+                    let rel = String::from_utf8_lossy(chunk).replace('\\', "/");
+                    let top = rel.split('/').next().unwrap_or("");
+                    if sub_names.contains(top) || top == "venvs" || top == ".venv" {
+                        return None;
+                    }
+                    let p = root.join(&rel);
+                    p.is_file().then_some(p)
+                })
+                .collect();
             files.sort();
             return files;
         }
@@ -873,6 +928,17 @@ fn validate_kb_providers_json(path: &Path, label: &str, errors: &mut Vec<String>
         Ok(v) => v,
         Err(e) => { errors.push(format!("invalid {label}: {e}")); return; }
     };
+    if let Some(sv_val) = val.get("schema_version") {
+        let sv = sv_val.as_u64().and_then(|n| u32::try_from(n).ok());
+        match sv {
+            Some(v) => {
+                if let Err(e) = validate_schema_version(v, label) {
+                    errors.push(e);
+                }
+            }
+            None => errors.push(format!("{label}: schema_version must be a positive integer")),
+        }
+    }
     let providers = match val.as_array().or_else(|| val.get("providers").and_then(|v| v.as_array())) {
         Some(arr) => arr,
         None => { errors.push(format!("{label}: expected top-level array or object with 'providers' array")); return; }
@@ -1010,7 +1076,112 @@ fn verify_crate_hash(root: &Path, superproject: bool, errors: &mut Vec<String>) 
     }
 }
 
-fn load_verify_configs(root: &Path, superproject: bool, errors: &mut Vec<String>) -> TriageConfig {
+fn is_scannable_plugin_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !SKIP_PLUGIN_META_DIRS.contains(&name)
+        && !SKIP_WALK_DIRS.contains(&name)
+}
+
+fn resolve_plugin_subdir(
+    plugin_dir: &Path,
+    rel: &str,
+    field: &str,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let rel_path = Path::new(rel);
+    let escapes = rel.is_empty()
+        || rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+    if escapes {
+        errors.push(format!("{label}: invalid {field} path '{rel}' (must stay relative inside plugin dir)"));
+        return None;
+    }
+    let joined = plugin_dir.join(rel_path);
+    if !joined.is_dir() {
+        errors.push(format!("{label}: {field} directory missing at '{}'", joined.display()));
+        return None;
+    }
+    Some(joined)
+}
+
+fn parse_spi_manifest_file(
+    path: &Path,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Option<PluginSpiManifest> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!("unreadable {label}: {e}"));
+            return None;
+        }
+    };
+    let manifest: PluginSpiManifest = match toml::from_str(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("invalid {label}: {e}"));
+            return None;
+        }
+    };
+    if let Err(e) = validate_schema_version(manifest.schema_version, label) {
+        errors.push(e);
+    }
+    Some(manifest)
+}
+
+fn discover_plugin_manifests(
+    root: &Path,
+    superproject: bool,
+    errors: &mut Vec<String>,
+) -> Vec<(String, PathBuf, PluginSpiManifest)> {
+    let mut found = Vec::new();
+    if !superproject {
+        let p = root.join("agy_plugin.toml");
+        if p.is_file() {
+            if let Some(m) = parse_spi_manifest_file(&p, "agy_plugin.toml", errors) {
+                let name = if m.name.is_empty() {
+                    root.file_name().and_then(|s| s.to_str()).unwrap_or("plugin").to_string()
+                } else {
+                    m.name.clone()
+                };
+                found.push((name, root.to_path_buf(), m));
+            }
+        }
+        return found;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_scannable_plugin_dir_name(name) {
+            continue;
+        }
+        let manifest_path = dir.join("agy_plugin.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let label = format!("{name}/agy_plugin.toml");
+        if let Some(m) = parse_spi_manifest_file(&manifest_path, &label, errors) {
+            found.push((name.to_string(), dir, m));
+        }
+    }
+    found
+}
+
+fn load_verify_configs(
+    root: &Path,
+    superproject: bool,
+    errors: &mut Vec<String>,
+) -> (TriageConfig, Option<CoarseRoutesConfig>) {
     let mut triage_cfg = TriageConfig::default();
     let local_triage = root.join("config").join("triage_rules.toml");
     let triage_path = if local_triage.is_file() {
@@ -1021,33 +1192,133 @@ fn load_verify_configs(root: &Path, superproject: bool, errors: &mut Vec<String>
         None
     };
     if let Some(tp) = triage_path {
-        match fs::read_to_string(&tp).and_then(|s| toml::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
-            Ok(c) => triage_cfg = c,
-            Err(e) => errors.push(format!("invalid {}: {e}", tp.display())),
+        let label = tp.display().to_string();
+        match fs::read_to_string(&tp)
+            .map_err(|e| format!("unreadable {label}: {e}"))
+            .and_then(|s| toml::from_str::<TriageConfig>(&s).map_err(|e| format!("invalid {label}: {e}")))
+        {
+            Ok(c) => {
+                if let Err(e) = validate_schema_version(c.schema_version, &label) {
+                    errors.push(e);
+                }
+                triage_cfg = c;
+            }
+            Err(e) => errors.push(e),
         }
     }
+    let mut routes_cfg = None;
     let routes_path = root.join("config").join("coarse_routes.toml");
     if routes_path.is_file() {
         match fs::read_to_string(&routes_path) {
             Ok(s) => match toml::from_str::<CoarseRoutesConfig>(&s) {
-                Ok(rcfg) if rcfg.routes.len() > rcfg.max_rules.unwrap_or(12) => {
-                    errors.push(format!("config/coarse_routes.toml has {} routes (> max {})", rcfg.routes.len(), rcfg.max_rules.unwrap_or(12)));
+                Ok(rcfg) => {
+                    if let Err(e) = validate_schema_version(rcfg.schema_version, "config/coarse_routes.toml") {
+                        errors.push(e);
+                    }
+                    let max_r = rcfg.max_rules.unwrap_or(12);
+                    if rcfg.routes.len() > max_r {
+                        errors.push(format!("config/coarse_routes.toml has {} routes (> max {max_r})", rcfg.routes.len()));
+                    }
+                    routes_cfg = Some(rcfg);
                 }
-                Ok(_) => {}
                 Err(e) => errors.push(format!("invalid config/coarse_routes.toml: {e}")),
             },
             Err(e) => errors.push(format!("unreadable config/coarse_routes.toml: {e}")),
         }
     }
-    triage_cfg
+    (triage_cfg, routes_cfg)
 }
 
-fn compile_and_load_queries(queries_dir: &Path, triage_cfg: &TriageConfig, errors: &mut Vec<String>) -> (usize, cst::QueryPack) {
-    if !queries_dir.is_dir() {
-        return (0, cst::QueryPack::empty());
+struct MergedVerifyCtx {
+    triage_cfg: TriageConfig,
+    valid_gates: BTreeSet<String>,
+    query_dirs: Vec<PathBuf>,
+    canary_dirs: Vec<PathBuf>,
+    merged_route_count: usize,
+    core_max_rules: usize,
+}
+
+fn merge_verify_spi_state(
+    root: &Path,
+    superproject: bool,
+    mut triage_cfg: TriageConfig,
+    routes_cfg: Option<CoarseRoutesConfig>,
+    manifests: &[(String, PathBuf, PluginSpiManifest)],
+    errors: &mut Vec<String>,
+) -> MergedVerifyCtx {
+    let mut valid_gates: BTreeSet<String> = triage_cfg.gates.iter().map(|g| g.id.clone()).collect();
+    let mut route_owners: BTreeMap<String, String> = BTreeMap::new();
+    let core_max_rules = routes_cfg.as_ref().and_then(|r| r.max_rules).unwrap_or(12);
+    if let Some(rcfg) = &routes_cfg {
+        for r in &rcfg.routes {
+            if let Some(prev) = route_owners.insert(r.id.clone(), "config/coarse_routes.toml".to_string()) {
+                errors.push(format!("duplicate coarse_route id '{}' in config/coarse_routes.toml (already in {prev})", r.id));
+            }
+        }
     }
+    let mut query_dirs = Vec::new();
+    let core_queries = root.join("config/queries");
+    if core_queries.is_dir() {
+        query_dirs.push(core_queries);
+    } else if !superproject {
+        if let Some(parent_q) = root.parent().map(|p| p.join("config/queries")).filter(|p| p.is_dir()) {
+            query_dirs.push(parent_q);
+        }
+    }
+    let mut canary_dirs = Vec::new();
+    let core_canaries = root.join("config/canaries");
+    if core_canaries.is_dir() {
+        canary_dirs.push(core_canaries);
+    }
+    for (name, dir, m) in manifests {
+        let label = if superproject { format!("{name}/agy_plugin.toml") } else { "agy_plugin.toml".to_string() };
+        for g in &m.gates {
+            if !is_well_formed_gate_id(&g.id) {
+                errors.push(format!("{label}: malformed gate id '{}' (expected e.g. PCB-01)", g.id));
+            } else {
+                valid_gates.insert(g.id.clone());
+            }
+        }
+        triage_cfg.rules.extend(m.rules.iter().cloned());
+        triage_cfg.languages.extend(m.languages.iter().cloned());
+        triage_cfg.contract_grammars.extend(m.contract_grammars.iter().cloned());
+        for r in &m.coarse_routes {
+            if let Some(prev) = route_owners.insert(r.id.clone(), label.clone()) {
+                errors.push(format!("duplicate coarse_route id '{}' in {label} (already in {prev})", r.id));
+            }
+        }
+        if let Some(qd) = m.queries_dir.as_deref() {
+            if let Some(p) = resolve_plugin_subdir(dir, qd, "queries_dir", &label, errors) {
+                query_dirs.push(p);
+            }
+        }
+        if let Some(cd) = m.canaries_dir.as_deref() {
+            if let Some(p) = resolve_plugin_subdir(dir, cd, "canaries_dir", &label, errors) {
+                canary_dirs.push(p);
+            }
+        }
+    }
+    MergedVerifyCtx {
+        triage_cfg,
+        valid_gates,
+        query_dirs,
+        canary_dirs,
+        merged_route_count: route_owners.len(),
+        core_max_rules,
+    }
+}
+
+fn compile_and_load_queries_merged(
+    query_dirs: &[PathBuf],
+    triage_cfg: &TriageConfig,
+    valid_gates: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> (usize, cst::QueryPack) {
     let mut compiled = 0usize;
-    if let Ok(entries) = fs::read_dir(queries_dir) {
+    for qdir in query_dirs {
+        let Ok(entries) = fs::read_dir(qdir) else {
+            continue;
+        };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -1069,17 +1340,23 @@ fn compile_and_load_queries(queries_dir: &Path, triage_cfg: &TriageConfig, error
             }
         }
     }
-    let pack = match cst::QueryPack::load_and_validate(queries_dir, &triage_cfg.rules) {
+    let pack = match cst::QueryPack::load_merged_from_dirs(query_dirs, &triage_cfg.rules, valid_gates) {
         Ok(p) => p,
         Err(e) => {
-            errors.push(format!("failed validating QueryPack in '{}': {e}", queries_dir.display()));
+            errors.push(format!("failed validating merged QueryPack: {e}"));
             cst::QueryPack::empty()
         }
     };
     (compiled, pack)
 }
 
-fn verify_canaries_dir(canaries_dir: &Path, triage_cfg: &TriageConfig, query_pack: &cst::QueryPack, errors: &mut Vec<String>) -> usize {
+fn verify_canaries_dir(
+    canaries_dir: &Path,
+    triage_cfg: &TriageConfig,
+    query_pack: &cst::QueryPack,
+    valid_gates: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> usize {
     let Ok(entries) = fs::read_dir(canaries_dir) else {
         return 0;
     };
@@ -1092,7 +1369,7 @@ fn verify_canaries_dir(canaries_dir: &Path, triage_cfg: &TriageConfig, query_pac
     let mut checked = 0usize;
     for cp in paths {
         let stem = cp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        match verify_canary_file(&cp, stem, triage_cfg, query_pack) {
+        match verify_canary_file(&cp, stem, triage_cfg, query_pack, valid_gates) {
             Ok(n) => checked += n,
             Err(es) => errors.extend(es),
         }
@@ -1101,6 +1378,9 @@ fn verify_canaries_dir(canaries_dir: &Path, triage_cfg: &TriageConfig, query_pac
 }
 
 fn check_forbidden_mcp_configs(root: &Path, errors: &mut Vec<String>) {
+    if !root.join(".git").exists() {
+        return;
+    }
     let Ok(o) = clean_git_cmd(root).args(["ls-files", "--", "*mcp_config.json"]).output() else {
         return;
     };
@@ -1245,6 +1525,9 @@ fn run_plugin_python_tests(opts: &VerifyOpts, errors: &mut Vec<String>) {
 }
 
 fn run_superproject_cargo_test(root: &Path, errors: &mut Vec<String>) {
+    if !root.join(".git").exists() {
+        return;
+    }
     let dirty = clean_git_cmd(root)
         .args(["status", "--porcelain", "--", "tools/agy-gate"])
         .output()
@@ -1288,11 +1571,21 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
     }
     let mut errors = Vec::new();
     verify_crate_hash(&opts.root, opts.superproject, &mut errors);
-    let triage_cfg = load_verify_configs(&opts.root, opts.superproject, &mut errors);
-    let (queries_compiled, query_pack) = compile_and_load_queries(&opts.root.join("config/queries"), &triage_cfg, &mut errors);
-    let canaries_checked = verify_canaries_dir(&opts.root.join("config/canaries"), &triage_cfg, &query_pack, &mut errors);
+    let (base_triage, routes_cfg) = load_verify_configs(&opts.root, opts.superproject, &mut errors);
+    let manifests = discover_plugin_manifests(&opts.root, opts.superproject, &mut errors);
+    let merged = merge_verify_spi_state(&opts.root, opts.superproject, base_triage, routes_cfg, &manifests, &mut errors);
+    let (queries_compiled, query_pack) = compile_and_load_queries_merged(
+        &merged.query_dirs,
+        &merged.triage_cfg,
+        &merged.valid_gates,
+        &mut errors,
+    );
+    let mut canaries_checked = 0usize;
+    for cdir in &merged.canary_dirs {
+        canaries_checked += verify_canaries_dir(cdir, &merged.triage_cfg, &query_pack, &merged.valid_gates, &mut errors);
+    }
     check_forbidden_mcp_configs(&opts.root, &mut errors);
-    verify_tracked_hygiene(&opts.root, &triage_cfg, &mut errors);
+    verify_tracked_hygiene(&opts.root, &merged.triage_cfg, &mut errors);
     if !opts.superproject {
         verify_child_plugin_layout(&opts, &mut errors);
     }
@@ -1302,6 +1595,14 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
             validate_kb_providers_json(&p, rel, &mut errors);
         }
     }
+    if opts.superproject {
+        for (name, dir, _) in &manifests {
+            let p = dir.join("kb_providers.json");
+            if p.is_file() && name != "global-skill-router" {
+                validate_kb_providers_json(&p, &format!("{name}/kb_providers.json"), &mut errors);
+            }
+        }
+    }
     if !opts.superproject && !opts.skip_tests {
         run_plugin_python_tests(&opts, &mut errors);
     }
@@ -1309,7 +1610,12 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
         run_superproject_cargo_test(&opts.root, &mut errors);
     }
     if errors.is_empty() {
-        println!("PLUGIN VERIFY PASSED | queries={queries_compiled} | canaries={canaries_checked} | errors=0");
+        let route_note = if merged.merged_route_count > merged.core_max_rules {
+            format!(" | routes={} (core_max_rules={})", merged.merged_route_count, merged.core_max_rules)
+        } else {
+            format!(" | routes={}", merged.merged_route_count)
+        };
+        println!("PLUGIN VERIFY PASSED | queries={queries_compiled} | canaries={canaries_checked} | plugins={}{route_note} | errors=0", manifests.len());
         return 0;
     }
     eprintln!("PLUGIN VERIFY FAILED ({} error(s)):", errors.len());
@@ -1780,10 +2086,36 @@ fn scan_submodule_file(
     }
 }
 
-pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
+fn discover_audit_plugin_names(root: &Path) -> Result<Vec<String>, String> {
+    let mut names = BTreeSet::new();
     let gm_path = root.join(".gitmodules");
-    let gm_text = fs::read_to_string(&gm_path).map_err(|e| format!("cannot read '{}': {e}", gm_path.display()))?;
-    let sub_names: Vec<String> = parse_gitmodules(&gm_text).into_keys().collect();
+    let has_gm = gm_path.is_file();
+    if has_gm {
+        let gm_text = fs::read_to_string(&gm_path)
+            .map_err(|e| format!("cannot read '{}': {e}", gm_path.display()))?;
+        names.extend(parse_gitmodules(&gm_text).into_keys());
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if !p.is_dir() || !p.join("agy_plugin.toml").is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if is_scannable_plugin_dir_name(name) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if !has_gm && names.is_empty() {
+        return Err(format!("cannot read '{}' and no */agy_plugin.toml found", gm_path.display()));
+    }
+    Ok(names.into_iter().collect())
+}
+
+pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
+    let sub_names = discover_audit_plugin_names(root)?;
     let name_pats: Vec<(String, Regex)> = sub_names
         .iter()
         .filter_map(|n| Regex::new(&format!(r"\b{}\b", regex::escape(n))).ok().map(|r| (n.clone(), r)))
@@ -1892,40 +2224,89 @@ fn utc_iso8601_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", sod / 3_600, (sod % 3_600) / 60, sod % 60)
 }
 
+fn next_lock_nonce() -> u64 {
+    let n = LOCK_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    n.wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(nanos ^ (std::process::id() as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn holder_pid_is_dead(lock_path: &Path, age: Duration) -> bool {
+    if age < Duration::from_millis(50) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Some(pid) = text.lines().next().and_then(|l| l.trim().parse::<u32>().ok()) else {
+        return false;
+    };
+    pid > 0 && !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn holder_pid_is_dead(_lock_path: &Path, _age: Duration) -> bool {
+    false
+}
+
 fn try_remove_stale_lock(lock_path: &Path, stale_after: Duration) -> bool {
     let Ok(mtime) = fs::metadata(lock_path).and_then(|m| m.modified()) else {
         return false;
     };
-    if SystemTime::now().duration_since(mtime).map(|age| age > stale_after).unwrap_or(false) {
-        let _ = fs::remove_file(lock_path);
+    let age = SystemTime::now().duration_since(mtime).unwrap_or(Duration::ZERO);
+    if age <= stale_after && !holder_pid_is_dead(lock_path, age) {
+        return false;
+    }
+    let claim = lock_path.with_extension(format!("stale.{}.{}", std::process::id(), next_lock_nonce()));
+    if fs::rename(lock_path, &claim).is_ok() {
+        let _ = fs::remove_file(&claim);
         return true;
     }
     false
 }
 
-struct LockFileGuard(PathBuf);
+fn is_retryable_lock_err(err: &std::io::Error, elapsed: Duration, timeout: Duration) -> bool {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    cfg!(windows)
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && elapsed < LOCK_WIN_PERM_RETRY_WINDOW.min(timeout)
+}
+
+pub fn acquire_file_lock(lock_path: &Path, timeout: Duration) -> Result<LockFileGuard, String> {
+    LockFileGuard::acquire_with_timeout(lock_path, timeout)
+}
+
+pub struct LockFileGuard(PathBuf);
 
 impl LockFileGuard {
     fn acquire(lock_path: &Path) -> Result<Self, String> {
+        Self::acquire_with_timeout(lock_path, Duration::from_secs(30))
+    }
+
+    fn acquire_with_timeout(lock_path: &Path, timeout: Duration) -> Result<Self, String> {
         let start = Instant::now();
-        let timeout = Duration::from_secs(30);
-        let stale_after = Duration::from_secs(60);
-        let mut backoff_ms = 5u64;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(lock_path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
                     return Ok(Self(lock_path.to_path_buf()));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if try_remove_stale_lock(lock_path, stale_after) {
+                Err(e) if is_retryable_lock_err(&e, start.elapsed(), timeout) => {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && try_remove_stale_lock(lock_path, LOCK_STALE_AFTER)
+                    {
                         continue;
                     }
                     if start.elapsed() >= timeout {
                         return Err(format!("timed out acquiring log lock '{}'", lock_path.display()));
                     }
-                    thread::sleep(Duration::from_millis(backoff_ms));
-                    backoff_ms = (backoff_ms + 2).min(20);
+                    thread::sleep(Duration::from_millis(5 + (next_lock_nonce() % 16)));
                 }
                 Err(e) => return Err(format!("failed creating lock file '{}': {e}", lock_path.display())),
             }
@@ -1937,6 +2318,196 @@ impl Drop for LockFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+struct VerifyCmdOpts {
+    repo: PathBuf,
+    config_dir: Option<PathBuf>,
+    run_all: bool,
+    ids: Vec<String>,
+}
+
+fn parse_verify_cmd_args(args: &[String]) -> Result<VerifyCmdOpts, String> {
+    let mut opts = VerifyCmdOpts {
+        repo: PathBuf::from("."),
+        config_dir: None,
+        run_all: false,
+        ids: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let key = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw);
+        match key {
+            "--repo" => opts.repo = PathBuf::from(parse_flag_val(args, &mut i, key)?),
+            "--config-dir" => opts.config_dir = Some(PathBuf::from(parse_flag_val(args, &mut i, key)?)),
+            "--all" => opts.run_all = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown flag for verify: {flag}")),
+            id => opts.ids.push(id.to_string()),
+        }
+        i += 1;
+    }
+    if !opts.run_all && opts.ids.is_empty() {
+        return Err("usage: agy-gate verify [<id>|--all] [--repo <dir>] [--config-dir <dir>]".to_string());
+    }
+    Ok(opts)
+}
+
+fn load_local_verifiers(repo: &Path) -> Result<(bool, Vec<PluginVerifierSpec>), String> {
+    let mut has_any = false;
+    let mut out = Vec::new();
+    for rel in [".agy.toml", ".agy/project.toml"] {
+        let path = repo.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        has_any = true;
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("unreadable '{}': {e}", path.display()))?;
+        let cfg: LocalAgyConfig = toml::from_str(&raw)
+            .map_err(|e| format!("invalid '{}': {e}", path.display()))?;
+        validate_schema_version(cfg.schema_version, &path.display().to_string())?;
+        out.extend(cfg.verifiers);
+    }
+    Ok((has_any, out))
+}
+
+fn collect_merged_verifiers(
+    cfg_dir: &Path,
+    repo: &Path,
+) -> Result<(bool, BTreeMap<String, PluginVerifierSpec>), String> {
+    let mut has_cfg = false;
+    let mut map = BTreeMap::new();
+    if cfg_dir.is_dir() {
+        let bundle = config_spi::load_workspace_bundle(cfg_dir)?;
+        has_cfg = true;
+        for v in bundle.verifiers {
+            map.insert(v.id.clone(), v);
+        }
+    }
+    let (has_local, local_vs) = load_local_verifiers(repo)?;
+    has_cfg |= has_local;
+    for v in local_vs {
+        map.insert(v.id.clone(), v);
+    }
+    Ok((has_cfg, map))
+}
+
+fn verifier_matches_repo_files(spec: &PluginVerifierSpec, repo_rels: &[String]) -> Result<bool, String> {
+    if spec.contract_globs.is_empty() {
+        return Ok(true);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pat in &spec.contract_globs {
+        let glob = Glob::new(pat)
+            .map_err(|e| format!("verifier '{}' invalid glob '{pat}': {e}", spec.id))?;
+        builder.add(glob);
+    }
+    let gs = builder
+        .build()
+        .map_err(|e| format!("verifier '{}' glob build failed: {e}", spec.id))?;
+    Ok(repo_rels.iter().any(|rel| gs.is_match(rel)))
+}
+
+fn select_verifiers(
+    opts: &VerifyCmdOpts,
+    all: &BTreeMap<String, PluginVerifierSpec>,
+) -> Result<Vec<PluginVerifierSpec>, String> {
+    if !opts.ids.is_empty() {
+        let mut selected = Vec::with_capacity(opts.ids.len());
+        for id in &opts.ids {
+            let spec = all
+                .get(id)
+                .ok_or_else(|| format!("unknown verifier id '{id}'"))?;
+            selected.push(spec.clone());
+        }
+        return Ok(selected);
+    }
+    let files = superproject_tracked_files(&opts.repo, &BTreeSet::new());
+    let repo_rels: Vec<String> = files
+        .iter()
+        .map(|p| p.strip_prefix(&opts.repo).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
+    let mut selected = Vec::new();
+    for spec in all.values() {
+        if verifier_matches_repo_files(spec, &repo_rels)? {
+            selected.push(spec.clone());
+        }
+    }
+    Ok(selected)
+}
+
+fn run_single_verifier(repo: &Path, spec: &PluginVerifierSpec) -> bool {
+    let start = Instant::now();
+    let limit = Duration::from_secs(spec.timeout_secs.max(1));
+    let mut child = match Command::new(&spec.cmd).args(&spec.args).current_dir(repo).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let elapsed = start.elapsed().as_millis();
+            eprintln!("ERROR: verifier '{}' failed spawning '{}': {e}", spec.id, spec.cmd);
+            println!("VERIFY id={} status=FAIL ms={elapsed} exit=-1", spec.id);
+            return false;
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let elapsed = start.elapsed().as_millis();
+                let code = st.code().unwrap_or(-1);
+                let label = if st.success() { "PASS" } else { "FAIL" };
+                println!("VERIFY id={} status={label} ms={elapsed} exit={code}", spec.id);
+                return st.success();
+            }
+            Ok(None) => {
+                if start.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let elapsed = start.elapsed().as_millis();
+                    println!("VERIFY id={} status=TIMEOUT ms={elapsed} exit=-1", spec.id);
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let elapsed = start.elapsed().as_millis();
+                eprintln!("ERROR: verifier '{}' wait failed: {e}", spec.id);
+                println!("VERIFY id={} status=FAIL ms={elapsed} exit=-1", spec.id);
+                return false;
+            }
+        }
+    }
+}
+
+pub fn run_verify_cli(args: &[String]) -> i32 {
+    let opts = match parse_verify_cmd_args(args) {
+        Ok(o) => o,
+        Err(e) => { eprintln!("ERROR: {e}"); return 2; }
+    };
+    let cfg_dir = opts
+        .config_dir
+        .clone()
+        .unwrap_or_else(config_spi::resolve_default_config_dir);
+    let (has_cfg, all) = match collect_merged_verifiers(&cfg_dir, &opts.repo) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("ERROR: {e}"); return 2; }
+    };
+    if !has_cfg {
+        eprintln!("ERROR: missing config dir '{}' and no local .agy.toml", cfg_dir.display());
+        return 2;
+    }
+    let selected = match select_verifiers(&opts, &all) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("ERROR: {e}"); return 2; }
+    };
+    let mut all_ok = true;
+    for spec in &selected {
+        if !run_single_verifier(&opts.repo, spec) {
+            all_ok = false;
+        }
+    }
+    if all_ok { 0 } else { 1 }
 }
 
 pub fn append_log_row(

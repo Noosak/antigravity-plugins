@@ -629,7 +629,67 @@ fn resolve_import_target_in_workspace(
             cands.push(normalize_rel(&cleaned));
             cands.into_iter().find(|c| known_files.contains(c))
         }
+        Lang::Text => None,
     }
+}
+
+pub fn resolve_local_import_path(
+    repo_top: &Path,
+    source_rel: &str,
+    lang: Lang,
+    target: &str,
+) -> Option<String> {
+    let cleaned = target
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ';'))
+        .replace('\\', "/");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let caller_dir = source_rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let cands: Vec<String> = match lang {
+        Lang::C | Lang::Cpp | Lang::Bash => {
+            let mut v = Vec::new();
+            if !caller_dir.is_empty() {
+                v.push(normalize_rel(&format!("{caller_dir}/{cleaned}")));
+            }
+            v.push(normalize_rel(&cleaned));
+            v
+        }
+        Lang::Python => {
+            let rel = cleaned.replace('.', "/");
+            vec![
+                normalize_rel(&format!("{caller_dir}/{rel}.py")),
+                normalize_rel(&format!("{caller_dir}/{rel}/__init__.py")),
+                normalize_rel(&format!("{rel}.py")),
+            ]
+        }
+        Lang::Rust => {
+            let norm_src = normalize_rel(source_rel);
+            let mut v = Vec::new();
+            if let Some(rest) = cleaned.strip_prefix("super::") {
+                let stem = rest.replace("::", "/");
+                if let Some(parent) = Path::new(caller_dir).parent().map(|p| normalize_rel(&p.to_string_lossy())) {
+                    v.push(normalize_rel(&format!("{parent}/{stem}.rs")));
+                    v.push(normalize_rel(&format!("{parent}/{stem}/mod.rs")));
+                }
+            } else {
+                let stem = cleaned.trim_start_matches("crate::").trim_start_matches("self::").replace("::", "/");
+                v.push(normalize_rel(&format!("{caller_dir}/{stem}.rs")));
+                v.push(normalize_rel(&format!("{caller_dir}/{stem}/mod.rs")));
+                if let Some((root, _)) = norm_src.split_once("/src/") {
+                    v.push(normalize_rel(&format!("{root}/src/{stem}.rs")));
+                    v.push(normalize_rel(&format!("{root}/src/{stem}/mod.rs")));
+                } else if norm_src.starts_with("src/") {
+                    v.push(normalize_rel(&format!("src/{stem}.rs")));
+                    v.push(normalize_rel(&format!("src/{stem}/mod.rs")));
+                }
+            }
+            v
+        }
+        Lang::Text => return None,
+    };
+    cands.into_iter().find(|c| !c.is_empty() && repo_top.join(c).is_file())
 }
 
 fn canonicalize_cycle(cycle: &[String]) -> String {
@@ -807,7 +867,7 @@ fn record_edge(
     }
 }
 
-fn collect_source_files(repo: &Path) -> Vec<(String, PathBuf, Lang)> {
+fn collect_source_files(repo: &Path, extra_langs: &[crate::types::DeclarativeLangSpec]) -> Vec<(String, PathBuf, Lang)> {
     let mut files = Vec::new();
     let mut builder = WalkBuilder::new(repo);
     builder.filter_entry(is_skipped_walk_dir);
@@ -816,7 +876,7 @@ fn collect_source_files(repo: &Path) -> Vec<(String, PathBuf, Lang)> {
             continue;
         }
         let path = entry.path();
-        let Some(lang) = Lang::from_path(path) else {
+        let Some((lang, _)) = cst::resolve_file_lang(path, extra_langs) else {
             continue;
         };
         if let Ok(rel) = path.strip_prefix(repo) {
@@ -832,9 +892,9 @@ fn report_unlayered_files(
     assignments: &BTreeMap<String, LayerAssign<'_>>,
     violations: &mut Vec<DagViolation>,
 ) {
-    for (rel, _, _) in files {
+    for (rel, _, lang) in files {
         let in_src = rel.starts_with("src/") || rel.contains("/src/");
-        if !in_src || assignments.contains_key(rel) {
+        if *lang == Lang::Text || !in_src || assignments.contains_key(rel) {
             continue;
         }
         violations.push(DagViolation {
@@ -855,6 +915,7 @@ struct DagScanCtx<'a> {
     sorted_crate_dirs: &'a [String],
     crate_by_name: &'a BTreeMap<String, CargoCrateInfo>,
     assignments: &'a BTreeMap<String, LayerAssign<'a>>,
+    triage_cfg: &'a crate::types::TriageConfig,
     graph: BTreeMap<String, BTreeSet<String>>,
     violations: Vec<DagViolation>,
     edges_checked: usize,
@@ -864,7 +925,7 @@ fn scan_source_file(rel: &str, abs_path: &Path, lang: Lang, ctx: &mut DagScanCtx
     let Ok(source) = fs::read_to_string(abs_path) else {
         return;
     };
-    let parsed = cst::parse_source(rel, lang, &source);
+    let parsed = cst::parse_source_with_config(rel, lang, &source, Some(ctx.triage_cfg), None);
     let caller_assign = ctx.assignments.get(rel).copied();
     let caller_crate_dir = (lang == Lang::Rust)
         .then(|| find_caller_crate_dir(rel, ctx.sorted_crate_dirs))
@@ -1007,12 +1068,18 @@ pub fn check_dag_with_options(
     cfg: &ArchGatesConfig,
     allow_unlayered: bool,
 ) -> Result<DagReport, String> {
+    crate::types::validate_schema_version(cfg.schema_version, &config_path.display().to_string())?;
     let compiled = compile_layers(&cfg.layers)?;
     let (cargo_manifests, crate_by_name, crate_by_dir, ws_deps) = discover_cargo_crates(repo);
     let mut sorted_crate_dirs: Vec<String> = crate_by_dir.keys().cloned().collect();
     sorted_crate_dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-    let files = collect_source_files(repo);
+    let cfg_dir = crate::config_spi::resolve_default_config_dir();
+    let triage_cfg = crate::config_spi::load_workspace_bundle(&cfg_dir)
+        .map(|b| b.triage_cfg)
+        .or_else(|_| crate::config_spi::load_triage_config_checked(&cfg_dir))
+        .unwrap_or_default();
+    let files = collect_source_files(repo, &triage_cfg.languages);
     let known_files: BTreeSet<String> = files.iter().map(|(r, _, _)| r.clone()).collect();
     let mut assignments: BTreeMap<String, LayerAssign<'_>> = BTreeMap::new();
     for (rel, _, _) in &files {
@@ -1031,6 +1098,7 @@ pub fn check_dag_with_options(
         sorted_crate_dirs: &sorted_crate_dirs,
         crate_by_name: &crate_by_name,
         assignments: &assignments,
+        triage_cfg: &triage_cfg,
         graph: BTreeMap::new(),
         violations: Vec::new(),
         edges_checked: 0,
@@ -1150,6 +1218,10 @@ pub fn run_dag_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Err(e) = crate::types::validate_schema_version(cfg.schema_version, &config_path.display().to_string()) {
+        eprintln!("ERROR: {e}");
+        return 2;
+    }
     let report = match check_dag_with_options(&opts.repo, &config_path, &cfg, allow_unlayered) {
         Ok(r) => r,
         Err(e) => {
@@ -1569,6 +1641,10 @@ pub fn run_z3_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Err(e) = crate::types::validate_schema_version(cfg.schema_version, &config_path.display().to_string()) {
+        eprintln!("ERROR: {e}");
+        return 2;
+    }
     let mut report = Z3Report {
         repo: opts.repo.display().to_string(),
         config: config_path.display().to_string(),

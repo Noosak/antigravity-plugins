@@ -2,6 +2,36 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub const SCHEMA_VERSION: u32 = 1;
+
+pub fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+pub fn validate_schema_version(v: u32, label: &str) -> Result<(), String> {
+    if v == SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported schema_version {v} in {label} (expected {SCHEMA_VERSION})"
+        ))
+    }
+}
+
+pub fn is_well_formed_gate_id(gate: &str) -> bool {
+    let Some((prefix, num)) = gate.split_once('-') else {
+        return false;
+    };
+    let mut pb = prefix.bytes();
+    let prefix_ok = (2..=10).contains(&prefix.len())
+        && pb.next().is_some_and(|b| b.is_ascii_uppercase())
+        && pb.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    let num_ok = (2..=3).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<u32>().is_ok_and(|n| n >= 1);
+    prefix_ok && num_ok
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
@@ -10,6 +40,7 @@ pub enum Lang {
     Cpp,
     Python,
     Bash,
+    Text,
 }
 
 impl Lang {
@@ -32,6 +63,7 @@ impl Lang {
             "cpp" | "c++" | "cxx" => Some(Self::Cpp),
             "python" | "py" => Some(Self::Python),
             "bash" | "sh" | "shell" => Some(Self::Bash),
+            "text" | "dsl" => Some(Self::Text),
             _ => None,
         }
     }
@@ -42,7 +74,29 @@ impl Lang {
             Self::C | Self::Cpp => "c_family",
             Self::Python => "python",
             Self::Bash => "bash",
+            Self::Text => "text",
         }
+    }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Python => "python",
+            Self::Bash => "bash",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn tree_sitter_specs() -> &'static [(Lang, &'static str)] {
+        &[
+            (Lang::Rust, "rust.scm"),
+            (Lang::C, "c.scm"),
+            (Lang::Cpp, "cpp.scm"),
+            (Lang::Python, "python.scm"),
+            (Lang::Bash, "bash.scm"),
+        ]
     }
 }
 
@@ -183,6 +237,148 @@ pub enum RuleScope {
     Any,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeclarativeLangSpec {
+    pub id: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    #[serde(default)]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub line_comment: Option<String>,
+    #[serde(default)]
+    pub block_comment: Option<[String; 2]>,
+    #[serde(default)]
+    pub namespace_family: Option<String>,
+    #[serde(default)]
+    pub test_globs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedPatternSpec {
+    pub label: String,
+    pub regex: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContractGrammarSpec {
+    pub id: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub content_guard_regex: Option<String>,
+    #[serde(default)]
+    pub line_comment: Option<String>,
+    #[serde(default)]
+    pub block_comment: Option<[String; 2]>,
+    #[serde(default)]
+    pub min_count_patterns: Vec<NamedPatternSpec>,
+    #[serde(default)]
+    pub max_count_patterns: Vec<NamedPatternSpec>,
+    #[serde(default)]
+    pub forbid_added_patterns: Vec<NamedPatternSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KbSourceSpec {
+    pub kind: String,
+    #[serde(default)]
+    pub plugin: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub globs: Vec<String>,
+    #[serde(default)]
+    pub scripts: Vec<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KbProviderSpec {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub match_paths: Vec<String>,
+    #[serde(default)]
+    pub match_tokens: Vec<String>,
+    #[serde(default)]
+    pub query_tags: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<KbSourceSpec>,
+    #[serde(default)]
+    pub unanchored_stop: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KbProvidersFile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub registry: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<KbProviderSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountedKbHint {
+    pub id: String,
+    pub matched_by: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginVerifierSpec {
+    pub id: String,
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub contract_globs: Vec<String>,
+    #[serde(default = "default_verifier_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_verifier_timeout() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueryRouteTarget {
+    Skill(String),
+    Detailed {
+        skill: String,
+        #[serde(default)]
+        mcp_hint: Option<String>,
+    },
+}
+
+impl QueryRouteTarget {
+    pub fn skill_name(&self) -> &str {
+        match self {
+            Self::Skill(s) => s.as_str(),
+            Self::Detailed { skill, .. } => skill.as_str(),
+        }
+    }
+
+    pub fn mcp_hint(&self) -> Option<&str> {
+        match self {
+            Self::Skill(_) => None,
+            Self::Detailed { mcp_hint, .. } => mcp_hint.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclarativeRuleSpec {
     pub id: String,
@@ -190,6 +386,22 @@ pub struct DeclarativeRuleSpec {
     pub title: String,
     #[serde(default)]
     pub scope: RuleScope,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub langs: Vec<String>,
+    #[serde(default)]
+    pub include_comments: bool,
+    #[serde(default)]
+    pub helper_only: bool,
+    #[serde(default)]
+    pub requires_absent_rule: Option<String>,
+    #[serde(default)]
+    pub arg_int_range: Option<[i64; 3]>,
+    #[serde(default)]
+    pub requires_enclosing_capture: Option<String>,
+    #[serde(default)]
+    pub appeasement: Option<AppeasementKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,12 +413,20 @@ pub struct ScmRuleHit {
     pub snippet: String,
     #[serde(default)]
     pub in_loop_or_hot: bool,
+    #[serde(default)]
+    pub helper_only: bool,
+    #[serde(default)]
+    pub requires_absent_rule: Option<String>,
+    #[serde(default)]
+    pub appeasement: Option<AppeasementKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedFile {
     pub path: String,
     pub lang: Lang,
+    #[serde(default)]
+    pub lang_id: String,
     pub lines_total: usize,
     pub has_parse_error: bool,
     pub callables: Vec<CallableNode>,
@@ -214,8 +434,6 @@ pub struct ParsedFile {
     pub field_accesses: Vec<FieldAccess>,
     pub imports: Vec<ImportEdge>,
     pub guards: Vec<ConditionalGuard>,
-    pub lint_gags: Vec<(usize, String)>,
-    pub error_swallows: Vec<(usize, String)>,
     pub assertion_count: usize,
     #[serde(default)]
     pub eq_assertion_count: usize,
@@ -226,10 +444,6 @@ pub struct ParsedFile {
     pub identifiers: Vec<(usize, String)>,
     #[serde(default)]
     pub rule_hits: Vec<ScmRuleHit>,
-    #[serde(default)]
-    pub hil_open_hits: Vec<(usize, String)>,
-    #[serde(default)]
-    pub hil_lock_hits: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,7 +553,50 @@ pub struct LocalPolicyOverrides {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalThresholdsOverride {
+    #[serde(default)]
+    pub max_skills: Option<usize>,
+    #[serde(default)]
+    pub max_stdout_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_samples_per_group: Option<usize>,
+    #[serde(default)]
+    pub max_callable_nesting: Option<usize>,
+    #[serde(default)]
+    pub max_callable_arity: Option<usize>,
+    #[serde(default)]
+    pub max_pub_super_fields: Option<usize>,
+    #[serde(default)]
+    pub rope_decay_gamma: Option<f64>,
+    #[serde(default)]
+    pub anti_telegraph_max_clauses: Option<usize>,
+    #[serde(default)]
+    pub audit_shard_max_gates: Option<usize>,
+    #[serde(default)]
+    pub stamp_ttl_seconds: Option<u64>,
+}
+
+impl LocalThresholdsOverride {
+    pub fn apply_to(&self, base: &TriageThresholds) -> TriageThresholds {
+        let mut out = base.clone();
+        if let Some(v) = self.max_skills { out.max_skills = v; }
+        if let Some(v) = self.max_stdout_bytes { out.max_stdout_bytes = v; }
+        if let Some(v) = self.max_samples_per_group { out.max_samples_per_group = v; }
+        if let Some(v) = self.max_callable_nesting { out.max_callable_nesting = v; }
+        if let Some(v) = self.max_callable_arity { out.max_callable_arity = v; }
+        if let Some(v) = self.max_pub_super_fields { out.max_pub_super_fields = v; }
+        if let Some(v) = self.rope_decay_gamma { out.rope_decay_gamma = v; }
+        if let Some(v) = self.anti_telegraph_max_clauses { out.anti_telegraph_max_clauses = v; }
+        if let Some(v) = self.audit_shard_max_gates { out.audit_shard_max_gates = v; }
+        if let Some(v) = self.stamp_ttl_seconds { out.stamp_ttl_seconds = v; }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalAgyConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub subrepos: Vec<String>,
     #[serde(default)]
@@ -350,6 +607,28 @@ pub struct LocalAgyConfig {
     pub routes: Vec<LocalRouteEntry>,
     #[serde(default)]
     pub policy: LocalPolicyOverrides,
+    #[serde(default)]
+    pub thresholds: Option<LocalThresholdsOverride>,
+    #[serde(default)]
+    pub gates: Vec<GateRuleSpec>,
+    #[serde(default)]
+    pub rules: Vec<DeclarativeRuleSpec>,
+    #[serde(default)]
+    pub languages: Vec<DeclarativeLangSpec>,
+    #[serde(default)]
+    pub contract_grammars: Vec<ContractGrammarSpec>,
+    #[serde(default)]
+    pub verifiers: Vec<PluginVerifierSpec>,
+    #[serde(default)]
+    pub backend_tokens: Vec<String>,
+    #[serde(default)]
+    pub backend_parent_dirs: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_pairs: Vec<[String; 2]>,
+    #[serde(default)]
+    pub compiler_capability_macros: Vec<String>,
+    #[serde(default)]
+    pub queries_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,14 +647,14 @@ pub struct CoarseRouteRule {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CoarseRoutesConfig {
-    #[serde(default)]
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub max_rules: Option<usize>,
     #[serde(default)]
     pub routes: Vec<CoarseRouteRule>,
     #[serde(default)]
-    pub query_routes: BTreeMap<String, Vec<String>>,
+    pub query_routes: BTreeMap<String, Vec<QueryRouteTarget>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,7 +740,7 @@ pub struct GateRuleSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TriageConfig {
-    #[serde(default)]
+    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub thresholds: TriageThresholds,
@@ -469,6 +748,10 @@ pub struct TriageConfig {
     pub gates: Vec<GateRuleSpec>,
     #[serde(default)]
     pub rules: Vec<DeclarativeRuleSpec>,
+    #[serde(default)]
+    pub languages: Vec<DeclarativeLangSpec>,
+    #[serde(default)]
+    pub contract_grammars: Vec<ContractGrammarSpec>,
     #[serde(default)]
     pub banned_project_tokens: Vec<String>,
     #[serde(default)]
@@ -537,6 +820,8 @@ pub struct TriageReport {
     #[serde(default)]
     pub compile_dbs: Vec<String>,
     #[serde(default)]
+    pub kb_mounts: Vec<MountedKbHint>,
+    #[serde(default)]
     pub co_mutated_contracts: Vec<String>,
     #[serde(default)]
     pub unresolved_appeasements: usize,
@@ -563,6 +848,8 @@ pub struct ArchLayerSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchGatesConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub layers: Vec<ArchLayerSpec>,
     #[serde(default)]
@@ -586,6 +873,8 @@ pub struct Z3ProofSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Z3ContractsConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub anchors: Vec<Z3AnchorSpec>,
     #[serde(default)]
@@ -596,11 +885,40 @@ pub struct Z3ContractsConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginSpiManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub coarse_routes: Vec<CoarseRouteRule>,
     #[serde(default)]
+    pub query_routes: BTreeMap<String, Vec<QueryRouteTarget>>,
+    #[serde(default)]
     pub mcp_domains: Vec<String>,
+    #[serde(default)]
+    pub gates: Vec<GateRuleSpec>,
+    #[serde(default)]
+    pub rules: Vec<DeclarativeRuleSpec>,
+    #[serde(default)]
+    pub languages: Vec<DeclarativeLangSpec>,
+    #[serde(default)]
+    pub contract_grammars: Vec<ContractGrammarSpec>,
+    #[serde(default)]
+    pub kb_providers: Vec<KbProviderSpec>,
+    #[serde(default)]
+    pub verifiers: Vec<PluginVerifierSpec>,
+    #[serde(default)]
+    pub backend_tokens: Vec<String>,
+    #[serde(default)]
+    pub backend_parent_dirs: Vec<String>,
+    #[serde(default)]
+    pub lifecycle_pairs: Vec<[String; 2]>,
+    #[serde(default)]
+    pub compiler_capability_macros: Vec<String>,
+    #[serde(default)]
+    pub queries_dir: Option<String>,
+    #[serde(default)]
+    pub canaries_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

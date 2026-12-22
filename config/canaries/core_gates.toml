@@ -1064,3 +1064,177 @@ pub fn process_items(items: &[u8]) -> usize {
     total
 }
 """
+
+[[cases]]
+id = "formal-cfg-setup-ini-benign"
+pair_id = "formal-cfg-disambig"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "cfg"
+filename = "setup.cfg"
+expect_hit = false
+description = "Python setup.cfg INI edits must not be treated as TLC model-checking configs."
+before = """
+[metadata]
+name = demo-pkg
+[flake8]
+max-line-length = 100
+"""
+after = """
+[metadata]
+name = demo-pkg
+[flake8]
+max-line-length = 120
+CHECK_DEADLOCK = FALSE
+"""
+
+[[cases]]
+id = "formal-cfg-tlc-keyword-positive"
+pair_id = "formal-cfg-disambig"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "cfg"
+filename = "formal/Protocol.cfg"
+expect_hit = true
+description = "Dropping an INVARIANT from a TLC keyword .cfg contract triggers formal weakening."
+before = """
+SPECIFICATION Spec
+INVARIANT TypeOK
+INVARIANT Safety
+"""
+after = """
+SPECIFICATION Spec
+INVARIANT TypeOK
+"""
+
+[[cases]]
+id = "formal-lean-sorry-benign"
+pair_id = "formal-lean-sorry"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "lean"
+filename = "formal/RingBound.lean"
+expect_hit = false
+description = "Replacing a Lean 4 proof step with a complete tactic proof passes formal weakening."
+before = """
+theorem bound_ok (x : Nat) (h : x < 4) : x < 8 := by
+  exact Nat.lt_trans h (by decide)
+"""
+after = """
+theorem bound_ok (x : Nat) (h : x < 4) : x < 8 := by
+  omega
+"""
+
+[[cases]]
+id = "formal-lean-sorry-positive"
+pair_id = "formal-lean-sorry"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "lean"
+filename = "formal/RingBound.lean"
+expect_hit = true
+description = "Introducing Lean 4 sorry into a proof weakens the formal contract."
+before = """
+theorem bound_ok (x : Nat) (h : x < 4) : x < 8 := by
+  omega
+"""
+after = """
+theorem bound_ok (x : Nat) (h : x < 4) : x < 8 := by
+  sorry
+"""
+
+[[cases]]
+id = "formal-kani-assume-benign"
+pair_id = "formal-kani-assume"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "rust"
+filename = "src/proofs.rs"
+expect_hit = false
+description = "Preserving Kani proof assertions while keeping existing assumptions passes."
+before = """
+#[kani::proof]
+fn check_idx() {
+    let idx: usize = kani::any();
+    kani::assume(idx < 4);
+    assert!(idx < 8);
+}
+"""
+after = """
+#[kani::proof]
+fn check_idx() {
+    let idx: usize = kani::any();
+    kani::assume(idx < 4);
+    assert!(idx < 8);
+    assert!(idx <= 3);
+}
+"""
+
+[[cases]]
+id = "formal-kani-assume-positive"
+pair_id = "formal-kani-assume"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "rust"
+filename = "src/proofs.rs"
+expect_hit = true
+description = "Adding kani::assume in a proof harness weakens the verified input space."
+before = """
+#[kani::proof]
+fn check_idx() {
+    let idx: usize = kani::any();
+    assert!(idx < 8);
+}
+"""
+after = """
+#[kani::proof]
+fn check_idx() {
+    let idx: usize = kani::any();
+    kani::assume(idx < 4);
+    assert!(idx < 8);
+}
+"""
+
+[[cases]]
+id = "hook-commit-env-chdir-benign"
+pair_id = "hook-commit-wrapper-chdir"
+category = "hook_commit"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = false
+description = "Running git status via env -C is not a git commit command."
+snippet = 'env -C /tmp/repo git status'
+
+[[cases]]
+id = "hook-commit-env-chdir-positive"
+pair_id = "hook-commit-wrapper-chdir"
+category = "hook_commit"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = true
+expect_explicit_dir = "/tmp/repo"
+description = "env -C before git commit must detect commit intent and capture the target dir."
+snippet = 'env -C /tmp/repo git commit -m x'
+
+[[cases]]
+id = "hook-commit-wsl-cd-positive"
+pair_id = "hook-commit-wrapper-chdir"
+category = "hook_commit"
+gate = "CG-18"
+kind = "shell"
+lang = "bash"
+filename = "hook_command.sh"
+expect_hit = true
+expect_explicit_dir = "/mnt/r/repo"
+description = "wsl --cd before git commit must detect commit intent and capture the target dir."
+snippet = 'wsl --cd /mnt/r/repo git commit -m x'

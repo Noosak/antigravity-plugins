@@ -35,9 +35,12 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
   with blocking `unresolved_appeasements` stamp gating and `[CO_MUTATED_CONTRACT]`
   co-edit flags.
   Pass sharded `<= 6 KB` context via `--audit-pack --shard <id>`.
-- **Declarative `.scm` rules and `.agy.toml`**: Support `scope = "loop_or_hot"`
-  rules in `config/queries/*.scm` and tune target repos via `.agy.toml`
-  (`hot_paths`, `disable_rules`, and `allow_appeasements`).
+- **Declarative `.scm` rules and scoped `.agy.toml`**: Support `scope = "loop_or_hot"`
+  rules in `config/queries/*.scm`.
+  Target repositories override `hot_paths`, `disable_rules`, and
+  `allow_appeasements` in root or nested `.agy.toml` files.
+  They can also declare `[[languages]]`, `[[contract_grammars]]`, and
+  `[[verifiers]]` entries without modifying core engine code.
 - **Cognitive locality**: Evaluate per-callable nesting depth, state islands,
   scattered type methods, and deduplicated high-arity functions rather than rigid
   800-line or 1200-line file caps.
@@ -47,7 +50,8 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
 ## Self-Maintenance Rules
 
 - **Launcher cache and prebuilt fallback**: Invoke `bin/agy-gate-run` (or
-  `bin/agy-gate-run.cmd` on Windows) so binaries resolve by `.src_hash`.
+  `bin/agy-gate-run.cmd` on Windows) so binaries resolve by `.src_hash` and export
+  `AGY_GATE_ROOT` and `AGY_GATE_CONFIG_DIR`.
   Launchers check `$AGY_GATE_PREBUILT_DIR` and `bin/prebuilt/` before calling
   `cargo build --release --locked`.
   Missing both prebuilt and `cargo` exits `2` with `[BLOCKED_MISSING_PREREQ]`.
@@ -63,9 +67,13 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
   `workspace .agy.toml`, `queries/*.scm` plus paired `canaries/*.toml`,
   `kb_providers.json`, or `SKILL.md` guidance.
   Use `1-In, 1-Out` replacement instead of piling extra clauses onto bullets.
-- **Plugin SPI auto-discovery**: Per-plugin `*/agy_plugin.toml` manifests feed
-  SPI auto-discovery and `agy-gate plugin-audit` coupling checks after Stage 1
-  lands at the superproject root.
+- **Plugin SPI auto-discovery and `agy-gate verify`**: Per-plugin `*/agy_plugin.toml`
+  manifests register routes, custom gates, rules, `[[languages]]`,
+  `[[contract_grammars]]`, `kb_providers`, and `[[verifiers]]`.
+  They may also point to `queries_dir` and `canaries_dir` validated against the
+  merged gate registry by `plugin-verify`.
+  Execute registered checks via `agy-gate verify [<id>|--all] --repo <dir>` with
+  monotonic timeouts and `AGY_GATE_CONFIG_DIR` overrides.
 
 ## Style and Hygiene
 

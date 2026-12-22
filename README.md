@@ -37,10 +37,11 @@ whitelist `.gitignore`.
   checks, blocking `unresolved_appeasements` stamp gating, and
   `[CO_MUTATED_CONTRACT]` co-edit flags.
   Reviewers consume sharded `<= 6 KB` output from `--audit-pack --shard <id>`.
-- **Declarative `.scm` rules and `.agy.toml`**: Author `scope = "loop_or_hot"`
+- **Declarative `.scm` rules and scoped `.agy.toml`**: Author `scope = "loop_or_hot"`
   rules in `config/queries/*.scm` with `config/triage_rules.toml`.
-  Target repositories override `hot_paths`, `disable_rules`, and
-  `allow_appeasements` in `.agy.toml`.
+  Root and nested `.agy.toml` files configure `hot_paths`, `disable_rules`,
+  `allow_appeasements`, `[[languages]]`, `[[contract_grammars]]`, and
+  `[[verifiers]]`.
 - **Cognitive locality and focal projection**: Focus on nesting depth, state
   islands, scattered methods, and deduplicated arity instead of 800-line file caps.
   `agy-gate focus` projects 120-line, 240-line, or 400-line slices tuned to the
@@ -51,6 +52,7 @@ whitelist `.gitignore`.
 - `bin/agy-gate-run` and `bin/agy-gate-run.cmd`: Dual-OS launchers managing a
   `.src_hash`-keyed binary cache with prebuilt fallback from
   `$AGY_GATE_PREBUILT_DIR` or `bin/prebuilt/`.
+  They export `AGY_GATE_ROOT` and `AGY_GATE_CONFIG_DIR` before invoking the binary.
   Run `self-sync --update-hash` after modifying `tools/agy-gate`.
   Missing both prebuilt and `cargo` exits `2` with `[BLOCKED_MISSING_PREREQ]`.
 - `scripts/_plugin_verifier.py`: Thin transition shim forwarding child
@@ -65,7 +67,7 @@ whitelist `.gitignore`.
 - `config/canaries/core_gates.toml`: Paired positive and benign near-miss controls
   checked during verification.
 - `tools/agy-gate/`: Rust source crate exposing `hook`, `triage`, `focus`, `dag`,
-  `z3`, `tlc`, `log`, `self-sync`, `plugin-verify`, `plugin-sync`, and
+  `z3`, `tlc`, `verify`, `log`, `self-sync`, `plugin-verify`, `plugin-sync`, and
   `plugin-audit`.
 
 ## Self-Maintenance Lifecycle
@@ -77,8 +79,13 @@ whitelist `.gitignore`.
   `SKILL.md` with `1-In, 1-Out` replacement.
 - Stage 1 keeps all 9 child submodules untouched while parent-level infrastructure
   is verified.
-- Per-plugin `*/agy_plugin.toml` manifests feed SPI auto-discovery alongside
-  `agy-gate plugin-audit` coupling enforcement.
+- Per-plugin `*/agy_plugin.toml` manifests declare routes, custom gates, rules,
+  `[[languages]]`, `[[contract_grammars]]`, `kb_providers`, and `[[verifiers]]`.
+  They also support `queries_dir` and `canaries_dir`, which `plugin-verify` checks
+  alongside `plugin-audit` coupling scans.
+- Run registered plugin or `.agy.toml` verifiers via
+  `./bin/agy-gate-run verify [<id>|--all] --repo <dir>` with optional
+  `--config-dir <dir>` or `AGY_GATE_CONFIG_DIR`.
 
 ## Bootstrap on a New Machine
 

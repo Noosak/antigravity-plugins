@@ -42,10 +42,11 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
   checks, block commits on `unresolved_appeasements` in `stamp.json`, and flag
   `[CO_MUTATED_CONTRACT]` edits that loosen tests or formal specs alongside code.
   Feed isolated reviewers sharded `<= 6 KB` output via `--audit-pack --shard <id>`.
-- **Declarative `.scm` rules and `.agy.toml` overrides**: Author `scope = "loop_or_hot"`
+- **Declarative `.scm` rules and scoped `.agy.toml`**: Author `scope = "loop_or_hot"`
   rules in `config/queries/*.scm` and `config/triage_rules.toml`.
-  Configure repository-local `hot_paths`, `disable_rules`, and `allow_appeasements`
-  inside `.agy.toml`.
+  Configure repository-local and nested-directory `hot_paths`, `disable_rules`,
+  `allow_appeasements`, `[[languages]]`, and `[[contract_grammars]]` in `.agy.toml`.
+  Add `[[verifiers]]` entries there for project-scoped verification commands.
 - **Cognitive locality and focal projection**: Measure per-callable nesting depth,
   disconnected state islands, scattered type methods, and deduplicated arity
   instead of enforcing mechanical 800-line or 1200-line file-size hard fails.
@@ -55,7 +56,8 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
 ## Self-Maintenance and Self-Update Lifecycle
 
 - **Immutable launcher cache and prebuilt fallback**: `bin/agy-gate-run` and
-  `bin/agy-gate-run.cmd` resolve binaries by `.src_hash`.
+  `bin/agy-gate-run.cmd` resolve binaries by `.src_hash` and export `AGY_GATE_ROOT`
+  plus `AGY_GATE_CONFIG_DIR`.
   On a cache miss, they check `$AGY_GATE_PREBUILT_DIR` and `bin/prebuilt/` before
   building from source with `cargo`.
   If neither prebuilt nor `cargo` is available, they fail closed with
@@ -77,8 +79,15 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
   3. Put external spec and errata pointers into `kb_providers.json`.
   4. Put semantic judgment and stop boundaries into `SKILL.md` with
      `1-In, 1-Out` replacement.
-- **Plugin SPI auto-discovery**: Per-plugin `*/agy_plugin.toml` manifests supply
-  SPI routes for auto-discovery alongside `agy-gate plugin-audit` coupling checks.
+- **Plugin SPI auto-discovery and `agy-gate verify`**: Per-plugin `*/agy_plugin.toml`
+  manifests declare `coarse_routes`, `query_routes`, `gates`, `rules`, `languages`,
+  `contract_grammars`, `kb_providers`, and `verifiers`.
+  They may also set `queries_dir`, `canaries_dir`, `lifecycle_pairs`,
+  `backend_tokens`, and `compiler_capability_macros`.
+  Run `agy-gate verify [<id>|--all] --repo <dir>` to execute plugin or `.agy.toml`
+  verifiers under monotonic timeouts.
+  `plugin-verify` and `plugin-audit` validate schema versions, custom gate IDs,
+  `.scm` queries, and paired canaries across submodules and local plugin folders.
   Stage 1 keeps all 9 child submodules untouched while parent tooling stabilizes.
 
 ## Context-Budget and Portability Rules

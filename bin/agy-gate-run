@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export AGY_GATE_ROOT="$ROOT"
+export AGY_GATE_CONFIG_DIR="$ROOT/config"
 if [ ! -f "$ROOT/tools/agy-gate/.src_hash" ]; then
   echo "ERROR: missing tools/agy-gate/.src_hash" >&2
   exit 2
@@ -13,9 +15,14 @@ fi
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) OS="win"; EXT=".exe" ;;
   Darwin) OS="macos"; EXT="" ;;
-  *) OS="linux"; EXT="" ;;
+  Linux) OS="linux"; EXT="" ;;
+  *) OS=$(uname -s | tr '[:upper:]' '[:lower:]'); EXT="" ;;
 esac
-case "$(uname -m)" in aarch64|arm64) ARCH="arm64" ;; *) ARCH="x64" ;; esac
+case "$(uname -m)" in
+  aarch64|arm64) ARCH="arm64" ;;
+  x86_64|amd64) ARCH="x64" ;;
+  *) ARCH=$(uname -m) ;;
+esac
 CACHE="$HOME/.gemini/cache/agy-gate"
 EXE_NAME="agy-gate-$OS-$ARCH-$HASH$EXT"
 BIN="$CACHE/$OS-$ARCH/agy-gate-$HASH$EXT"

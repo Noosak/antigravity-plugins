@@ -218,7 +218,7 @@ fn coarse_routes_and_skill_cap_zero_keyword_scraping() {
             CoarseRouteRule { id: "r_tla".into(), extensions: vec!["tla".into()], filenames: vec![], globs: vec![], skill: "protocol-model-checking".into(), mcp_hint: None },
             CoarseRouteRule { id: "r_pcb".into(), extensions: vec!["kicad_pcb".into()], filenames: vec![], globs: vec![], skill: "kicad-audit-gate".into(), mcp_hint: None },
         ],
-        query_routes: BTreeMap::from([("usb".into(), vec!["embedded-usb-debug".into()])]),
+        query_routes: BTreeMap::from([("usb".into(), vec![agy_gate::types::QueryRouteTarget::Skill("embedded-usb-debug".into())])]),
     };
     let files = vec!["src/app.rs".into(), "hil/run.py".into(), "formal/Spec.tla".into(), "hw/board.kicad_pcb".into()];
     let (routed, hint) = route_skills(&[], &match_coarse_routes(&cfg, &files, None), &files, None, 3);
@@ -266,6 +266,7 @@ fn machine_native_output_4096_cap_and_no_mid_ident_truncation() {
         wave_split_hint: None,
         local_docs: vec!["docs/local.md".into()],
         compile_dbs: vec!["build/compile_commands.json".into()],
+        kb_mounts: vec![],
         co_mutated_contracts: vec!["tests/foo.rs".into()],
         unresolved_appeasements: 0,
         findings,
@@ -777,4 +778,450 @@ fn declarative_config_fields_and_query_mode_policy_loading() {
     let policy = discover_policy_overrides_full(&repo, &["sub/main.rs".into()], 0.5);
     assert_eq!(policy.push_on_commit, Some(false));
     assert!(hook::detect_git_commit_intent("git commit -m ok").is_commit);
+}
+
+#[test]
+fn lexical_policy_isolation_and_subdir_hot_path_prefixing() {
+    let tmp = TempDirGuard::new("lex_iso");
+    let repo = tmp.path().join("proj");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("examples/sandbox")).expect("mkdir sandbox");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("crates/io")).expect("mkdir io");
+
+    fs::write(
+        repo.join("examples/sandbox/.agy.toml"),
+        "disable_rules = [\"cg09.panic\"]\n[policy]\nallow_appeasements = [\"LintGag\"]\n[policy.exempt_gates]\nCG-09 = \"sandbox-demo\"\n",
+    )
+    .expect("sandbox policy");
+    fs::write(
+        repo.join("examples/sandbox/demo.rs"),
+        "#[allow(dead_code)]\npub fn demo() { let _ = Some(1).unwrap(); }\n",
+    )
+    .expect("demo.rs");
+    fs::write(
+        repo.join("src/auth.rs"),
+        "#[allow(dead_code)]\npub fn auth() { let _ = Some(2).unwrap(); }\n",
+    )
+    .expect("auth.rs");
+    fs::write(repo.join("crates/io/.agy.toml"), "hot_paths = [\"ring.rs\"]\n").expect("io policy");
+    fs::write(
+        repo.join("crates/io/ring.rs"),
+        "pub fn push() { let _b: Vec<u8> = Vec::new(); }\n",
+    )
+    .expect("io ring.rs");
+    fs::write(
+        repo.join("src/ring.rs"),
+        "pub fn cold_push() { let _b: Vec<u8> = Vec::new(); }\n",
+    )
+    .expect("src ring.rs");
+
+    let cfg_dir = real_config_dir();
+    let mut bundle = agy_gate::config_spi::load_workspace_bundle(&cfg_dir).expect("bundle");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo_with_bundle(&opts, &mut bundle).expect("analyze");
+
+    assert!(
+        !rep.findings.iter().any(|f| f.gate == "CG-09" && f.evidence.starts_with("examples/sandbox/demo.rs:")),
+        "sandbox CG-09 should be exempted: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.gate == "CG-09" && f.rule == "cg09.panic" && f.evidence.starts_with("src/auth.rs:")),
+        "src/auth.rs must NOT inherit sandbox exemption/disable: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.gate == "CG-09" && f.is_appeasement && f.evidence.starts_with("src/auth.rs:")),
+        "src/auth.rs LintGag appeasement must NOT be waived by sandbox: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.gate == "CG-10" && f.evidence.starts_with("crates/io/ring.rs:")),
+        "crates/io/ring.rs should inherit prefixed hot_paths: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings.iter().any(|f| f.gate == "CG-10" && f.evidence.starts_with("src/ring.rs:")),
+        "src/ring.rs must NOT match crates/io/.agy.toml hot_paths: {:?}",
+        rep.findings
+    );
+
+    let idx = agy_gate::config_spi::ScopedPolicyIndex::load_checked(
+        &repo,
+        &["examples/sandbox/demo.rs".into(), "src/auth.rs".into(), "crates/io/ring.rs".into()],
+    )
+    .expect("index");
+    let base_th = TriageThresholds::default();
+    assert!(idx.effective_for("examples/sandbox/demo.rs", &base_th).is_gate_exempt("CG-09"));
+    assert!(!idx.effective_for("src/auth.rs", &base_th).is_gate_exempt("CG-09"));
+    assert_eq!(idx.effective_for("crates/io/ring.rs", &base_th).hot_paths, vec!["crates/io/ring.rs".to_string()]);
+}
+
+#[test]
+fn plugin_spi_full_bundle_kb_docs_headers_and_query_mcp_inheritance() {
+    let tmp = TempDirGuard::new("full_spi");
+    let root = tmp.path();
+    let cfg_dir = root.join("config");
+    let plugin_dir = root.join("zephyr-demo");
+    fs::create_dir_all(cfg_dir.join("queries")).expect("cfg queries");
+    fs::create_dir_all(plugin_dir.join("queries")).expect("plugin queries");
+
+    fs::write(
+        cfg_dir.join("triage_rules.toml"),
+        "schema_version = 1\n\n[[gates]]\nid = \"CG-01\"\ntitle = \"Cog\"\nchecklist = \"Check.\"\n",
+    )
+    .expect("triage_rules");
+    fs::write(
+        cfg_dir.join("coarse_routes.toml"),
+        "schema_version = 1\n[[routes]]\nid = \"z\"\nextensions = [\".c\"]\nskill = \"zephyr-dev\"\nmcp_hint = \"zephyr_docs\"\n[query_routes]\nzephyr = [\"zephyr-dev\"]\n",
+    )
+    .expect("coarse");
+    fs::write(
+        plugin_dir.join("agy_plugin.toml"),
+        r#"schema_version = 1
+name = "zephyr-demo"
+queries_dir = "queries"
+
+[[gates]]
+id = "ZEP-01"
+title = "Zephyr custom gate"
+checklist = "Verify DT binding."
+check_short = "check DT"
+
+[[rules]]
+id = "zep01.forbidden_call"
+gate = "ZEP-01"
+title = "Forbidden vendor call"
+scope = "non_test"
+
+[[kb_providers]]
+id = "zep-spi-kb"
+title = "Zephyr SPI KB"
+match_paths = ["zephyr_drv"]
+match_tokens = ["ZEPHYR_MAGIC"]
+query_tags = ["zepdemo"]
+[[kb_providers.sources]]
+kind = "mcp_tool"
+server = "zephyr_docs"
+"#,
+    )
+    .expect("agy_plugin.toml");
+    fs::write(
+        plugin_dir.join("queries/c.scm"),
+        "((call_expression function: (identifier) @_fn) @rule.zep01.forbidden_call (#eq? @_fn \"banned_zep_fn\"))\n",
+    )
+    .expect("c.scm");
+    fs::write(
+        plugin_dir.join("kb_providers.json"),
+        json!({
+            "schema_version": 1,
+            "providers": [{
+                "id": "zep-json-kb",
+                "match_tokens": ["JSON_KB_TOKEN"],
+                "sources": [{ "kind": "mcp_tool", "server": "fw_context" }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("kb json");
+
+    let repo = root.join("app");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("zephyr_drv")).expect("mkdir drv");
+    fs::write(
+        repo.join(".agy.toml"),
+        "[[routes]]\npaths = [\"zephyr_drv/**\"]\nskills = [\"zephyr-dev\"]\nlocal_docs = [\"zephyr_drv/README.md\"]\ncompile_db = \"build/compile_commands.json\"\n",
+    )
+    .expect("repo agy.toml");
+    fs::write(
+        repo.join("zephyr_drv/driver.c"),
+        "int init(void) { int JSON_KB_TOKEN = 1; banned_zep_fn(); return JSON_KB_TOKEN; }\n",
+    )
+    .expect("driver.c");
+
+    let mut bundle = agy_gate::config_spi::load_workspace_bundle(&cfg_dir).expect("bundle");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo_with_bundle(&opts, &mut bundle).expect("analyze");
+
+    assert!(rep.findings.iter().any(|f| f.gate == "ZEP-01" && f.rule == "zep01.forbidden_call"), "{:?}", rep.findings);
+    assert!(rep.kb_mounts.iter().any(|k| k.id == "zep-spi-kb"), "{:?}", rep.kb_mounts);
+    assert!(rep.kb_mounts.iter().any(|k| k.id == "zep-json-kb"), "{:?}", rep.kb_mounts);
+
+    let human = format_human_report_full(&rep, &bundle.triage_cfg.gates, &[], &bundle.triage_cfg.thresholds, false);
+    assert!(human.len() <= 4096, "len={}", human.len());
+    assert!(human.contains("KB ["), "{human}");
+    assert!(human.contains("zep-spi-kb:zephyr_docs"), "{human}");
+    assert!(human.contains("DOCS [zephyr_drv/README.md]"), "{human}");
+    assert!(human.contains("COMPILE_DB [build/compile_commands.json]"), "{human}");
+
+    // Real config --query esp-idf must inherit mcp_hint=espressif_docs from coarse routes.
+    let real_cfg = real_config_dir();
+    let mut real_bundle = agy_gate::config_spi::load_workspace_bundle(&real_cfg).expect("real bundle");
+    let q_opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--query".into(), "esp-idf".into()]).expect("q opts");
+    let q_rep = triage::analyze_repo_with_bundle(&q_opts, &mut real_bundle).expect("q rep");
+    let esp_skill = q_rep.routed_skills.iter().find(|s| s.skill == "esp-idf-dev").expect("esp-idf-dev skill");
+    assert_eq!(esp_skill.mcp_hint.as_deref(), Some("espressif_docs"), "{q_rep:?}");
+    let q_human = format_human_report_full(&q_rep, &real_bundle.triage_cfg.gates, &[], &real_bundle.triage_cfg.thresholds, false);
+    assert!(q_human.contains(":mcp=espressif_docs"), "{q_human}");
+}
+
+#[test]
+fn schema_version_fail_closed_and_stamp_version_invalidation() {
+    let tmp = TempDirGuard::new("schema_fc");
+    let missing_cfg = tmp.path().join("no_cfg");
+    assert!(agy_gate::config_spi::load_workspace_bundle(&missing_cfg).unwrap_err().contains("triage_rules.toml"));
+
+    let cfg_dir = tmp.path().join("config");
+    fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    fs::write(cfg_dir.join("triage_rules.toml"), "schema_version = 2\n").expect("bad triage");
+    assert!(agy_gate::config_spi::load_workspace_bundle(&cfg_dir).unwrap_err().contains("schema_version 2"));
+
+    fs::write(cfg_dir.join("triage_rules.toml"), "schema_version = 1\n").expect("ok triage");
+    fs::write(cfg_dir.join("coarse_routes.toml"), "schema_version = 2\n").expect("bad coarse");
+    assert!(agy_gate::config_spi::load_workspace_bundle(&cfg_dir).unwrap_err().contains("schema_version 2"));
+
+    fs::write(cfg_dir.join("coarse_routes.toml"), "schema_version = 1\n").expect("ok coarse");
+    let bad_plugin = tmp.path().join("bad-plugin");
+    fs::create_dir_all(&bad_plugin).expect("mkdir bad plugin");
+    fs::write(bad_plugin.join("agy_plugin.toml"), "schema_version = 2\nname = \"bad\"\n").expect("bad spi");
+    assert!(agy_gate::config_spi::load_workspace_bundle(&cfg_dir).unwrap_err().contains("schema_version 2"));
+
+    fs::remove_file(bad_plugin.join("agy_plugin.toml")).expect("rm spi");
+    fs::write(bad_plugin.join("kb_providers.json"), r#"{"schema_version": 2, "providers": []}"#).expect("bad kb");
+    assert!(agy_gate::config_spi::load_workspace_bundle(&cfg_dir).unwrap_err().contains("schema_version 2"));
+
+    let repo = tmp.path().join("repo");
+    let stamps = tmp.path().join("stamps");
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "dirty\n").expect("dirty");
+    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("stamp");
+    let mut stamp: triage::TriageStamp = serde_json::from_str(
+        &fs::read_to_string(triage::stamp_path_for(&repo, &stamps)).expect("read"),
+    )
+    .expect("json");
+    assert_eq!(stamp.schema_version, agy_gate::types::SCHEMA_VERSION);
+    let head = triage::git_head_sha(&repo);
+    let digest = compute_staging_invariant_digest(&repo).expect("digest");
+    stamp.schema_version = 0;
+    assert!(is_stamp_valid(&stamp, &head, &digest, stamp.ts + 1.0, 1800).unwrap_err().contains("schema_version"));
+    assert!(triage::is_path_scoped_stamp_valid(&stamp, &head, &repo, &["a.txt".into()], stamp.ts + 1.0, 1800).unwrap_err().contains("schema_version"));
+
+    fs::write(repo.join(".agy.toml"), "schema_version = 2\n").expect("bad local");
+    assert!(agy_gate::config_spi::ScopedPolicyIndex::load_checked(&repo, &[]).unwrap_err().contains("schema_version 2"));
+    fs::write(repo.join(".agy.toml"), "broken = [\n").expect("corrupt local");
+    assert!(agy_gate::config_spi::ScopedPolicyIndex::load_checked(&repo, &[]).unwrap_err().contains("invalid TOML"));
+
+    // Formal weakening on Tier-2 contract file (.lean) must be counted once (no double-count).
+    let lean_repo = tmp.path().join("lean_proj");
+    init_git_repo(&lean_repo);
+    fs::write(lean_repo.join("Spec.lean"), "theorem ok : True := by trivial\n").expect("lean v1");
+    git(&lean_repo, &["add", "Spec.lean"]);
+    git(&lean_repo, &["commit", "-q", "-m", "lean"]);
+    fs::write(lean_repo.join("Spec.lean"), "theorem ok : True := by sorry\n").expect("lean v2");
+    let cfg_dir = real_config_dir();
+    let cfg = triage::load_triage_config_checked(&cfg_dir).expect("cfg");
+    let opts = parse_triage_args(&["--repo".into(), lean_repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo(&opts, &cfg_dir, &cfg).expect("analyze lean");
+    assert_eq!(rep.rope.appeasements.len(), 1, "expected single Lean appeasement: {:?}", rep.rope.appeasements);
+    assert_eq!(rep.unresolved_appeasements, 1);
+}
+
+#[test]
+fn path_scoped_commit_allows_sibling_edit_and_denies_all_or_target_edit() {
+    let i_scoped = detect_git_commit_intent("git commit -m \"w1\" -- a.txt b.txt");
+    assert!(!i_scoped.has_all_flag);
+    assert_eq!(i_scoped.pathspecs, vec!["a.txt".to_string(), "b.txt".to_string()]);
+    assert!(detect_git_commit_intent("git commit -a -m \"all\"").has_all_flag);
+    assert!(detect_git_commit_intent("git commit --all -m \"all\"").has_all_flag);
+    assert!(detect_git_commit_intent("git commit -am \"all\"").has_all_flag);
+    assert!(detect_git_commit_intent("git commit -i -m \"inc\" -- a.txt").has_all_flag);
+    assert!(detect_git_commit_intent("git commit --include -m \"inc\" -- a.txt").has_all_flag);
+    assert!(detect_git_commit_intent("git commit -im \"inc\" -- a.txt").has_all_flag);
+    assert!(!detect_git_commit_intent("git commit -ma \"msg\"").has_all_flag);
+    assert_eq!(detect_git_commit_intent("git commit -am \"msg\" -- a.txt").pathspecs, vec!["a.txt".to_string()]);
+
+    let tmp = TempDirGuard::new("path_scoped");
+    let repo = tmp.path().join("proj");
+    let stamps = tmp.path().join("stamps");
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "a-v1\n").expect("a-v1");
+    fs::write(repo.join("b.txt"), "b-v1\n").expect("b-v1");
+    write_triage_stamp_to_dir(&repo, &[], 1800, &stamps).expect("stamp");
+
+    // Edit sibling b.txt post-triage.
+    fs::write(repo.join("b.txt"), "b-v2\n").expect("b-v2");
+    let allow_a = evaluate_hook_json_with_options(
+        &pre_tool_use_cmd(&repo, "git commit -m \"w1\" -- a.txt", None, None),
+        &stamps,
+        None,
+        1800,
+    );
+    assert_eq!(decision_of(&allow_a)["decision"], "allow", "{allow_a}");
+
+    let deny_all = evaluate_hook_json_with_options(
+        &pre_tool_use_cmd(&repo, "git commit -a -m \"all\"", None, None),
+        &stamps,
+        None,
+        1800,
+    );
+    assert_eq!(decision_of(&deny_all)["decision"], "deny", "{deny_all}");
+
+    let deny_inc = evaluate_hook_json_with_options(
+        &pre_tool_use_cmd(&repo, "git commit -i -m \"inc\" -- a.txt", None, None),
+        &stamps,
+        None,
+        1800,
+    );
+    assert_eq!(decision_of(&deny_inc)["decision"], "deny", "{deny_inc}");
+
+    // Now edit a.txt itself post-triage -> must deny!
+    fs::write(repo.join("a.txt"), "a-v2\n").expect("a-v2");
+    let deny_a = evaluate_hook_json_with_options(
+        &pre_tool_use_cmd(&repo, "git commit -m \"w1\" -- a.txt", None, None),
+        &stamps,
+        None,
+        1800,
+    );
+    assert_eq!(decision_of(&deny_a)["decision"], "deny", "{deny_a}");
+}
+
+#[test]
+fn disable_rules_covers_structural_rules_and_appeasement_symmetry() {
+    let tmp = TempDirGuard::new("disable_sym");
+    let repo = tmp.path().join("proj");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    fs::write(
+        repo.join("tests/sample_test.rs"),
+        "#[test]\nfn keeps_value() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n",
+    )
+    .expect("test init");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "add test"]);
+
+    fs::write(
+        repo.join("src/wide.rs"),
+        "#[allow(dead_code)]\npub fn wide(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { a + b + c + d + e + f + g + h }\n",
+    )
+    .expect("wide.rs");
+    fs::write(
+        repo.join("tests/sample_test.rs"),
+        "#[test]\nfn keeps_value() {}\n",
+    )
+    .expect("weaken test");
+
+    let cfg_dir = real_config_dir();
+    let mut bundle = agy_gate::config_spi::load_workspace_bundle(&cfg_dir).expect("bundle");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep_base = triage::analyze_repo_with_bundle(&opts, &mut bundle).expect("base");
+    assert!(rep_base.findings.iter().any(|f| f.rule == "cg01.high_arity"), "{:?}", rep_base.findings);
+    assert!(rep_base.findings.iter().any(|f| f.is_appeasement && f.rule == "lint_gag"), "{:?}", rep_base.findings);
+    assert!(rep_base.findings.iter().any(|f| f.is_appeasement && f.rule == "assertion_weakening"), "{:?}", rep_base.findings);
+
+    fs::write(
+        repo.join(".agy.toml"),
+        "disable_rules = [\"cg01.high_arity\", \"cg09.lint_gag\"]\n[policy]\nallow_appeasements = [\"AssertionWeakening\"]\n",
+    )
+    .expect("agy.toml");
+    let mut bundle2 = agy_gate::config_spi::load_workspace_bundle(&cfg_dir).expect("bundle2");
+    let rep_after = triage::analyze_repo_with_bundle(&opts, &mut bundle2).expect("after");
+
+    assert!(!rep_after.findings.iter().any(|f| f.rule == "cg01.high_arity"), "{:?}", rep_after.findings);
+    assert!(
+        rep_after.findings.iter().any(|f| f.is_appeasement && f.rule == "lint_gag"),
+        "disable_rules must NOT silence LintGag AppeasementDelta: {:?}",
+        rep_after.findings
+    );
+    assert_eq!(rep_after.unresolved_appeasements, 1, "{:?}", rep_after.rope.appeasements);
+    assert!(
+        !rep_after.findings.iter().any(|f| f.rule == "assertion_weakening"),
+        "waived AssertionWeakening must be removed from report.findings too: {:?}",
+        rep_after.findings
+    );
+}
+
+#[test]
+fn batch_diff_cat_file_and_round_robin_import_neighbor_sampling() {
+    let sample_diff = "diff --git a/my dir/file one.rs b/my dir/file one.rs\n+++ b/my dir/file one.rs\n@@ -2,0 +3,2 @@\n+line3\n+line4\ndiff --git a/src/b.rs b/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n+mod\n";
+    let parsed_diff = triage::parse_batch_diff_added_lines(sample_diff);
+    assert_eq!(parsed_diff.get("my dir/file one.rs").unwrap().iter().copied().collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(parsed_diff.get("src/b.rs").unwrap().iter().copied().collect::<Vec<_>>(), vec![1]);
+
+    let tmp = TempDirGuard::new("rr_imp");
+    let repo = tmp.path().join("proj");
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("alpha")).expect("mkdir alpha");
+    fs::create_dir_all(repo.join("zeta")).expect("mkdir zeta");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("shared")).expect("mkdir shared");
+
+    for i in 1..=25 {
+        fs::write(
+            repo.join(format!("alpha/a{i:02}.rs")),
+            format!("pub fn alpha_fn_{i}() {{}}\n"),
+        )
+        .expect("alpha file");
+    }
+    fs::write(
+        repo.join("alpha/a01.rs"),
+        "pub struct Alpha { pub alpha_slot: i32 }\npub fn touch_a(a: &mut Alpha) { a.alpha_slot = 1; }\n",
+    )
+    .expect("alpha a01");
+    fs::write(
+        repo.join("zeta/z.rs"),
+        "pub struct Zeta { pub zeta_slot: i32 }\npub fn touch_z(z: &mut Zeta) { z.zeta_slot = 1; }\n",
+    )
+    .expect("zeta z");
+    fs::write(
+        repo.join("zeta/z_helper.rs"),
+        "pub fn help_z(z: &mut crate::Zeta) { z.zeta_slot += 1; }\n",
+    )
+    .expect("zeta helper");
+    fs::write(
+        repo.join("shared/peer.h"),
+        "typedef struct { int cross_dir_slot; } Shared;\nstatic inline void bump_peer(Shared *s) { s->cross_dir_slot += 1; }\n",
+    )
+    .expect("shared peer.h");
+    fs::write(
+        repo.join("src/caller.c"),
+        "#include \"../shared/peer.h\"\nvoid call_it(Shared *s) { s->cross_dir_slot = 1; }\n",
+    )
+    .expect("src caller.c");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "layout"]);
+
+    // Modify alpha/a01.rs, zeta/z.rs, and src/caller.c.
+    fs::write(
+        repo.join("alpha/a01.rs"),
+        "pub struct Alpha { pub alpha_slot: i32 }\npub fn touch_a(a: &mut Alpha) { a.alpha_slot = 2; }\n",
+    )
+    .expect("mod a01");
+    fs::write(
+        repo.join("zeta/z.rs"),
+        "pub struct Zeta { pub zeta_slot: i32 }\npub fn touch_z(z: &mut Zeta) { z.zeta_slot = 2; }\n",
+    )
+    .expect("mod z");
+    fs::write(
+        repo.join("src/caller.c"),
+        "#include \"../shared/peer.h\"\nvoid call_it(Shared *s) { s->cross_dir_slot = 2; }\n",
+    )
+    .expect("mod caller");
+
+    let cfg_dir = real_config_dir();
+    let mut bundle = agy_gate::config_spi::load_workspace_bundle(&cfg_dir).expect("bundle");
+    let opts = parse_triage_args(&["--repo".into(), repo.to_string_lossy().into_owned(), "--no-stamp".into()]).expect("args");
+    let rep = triage::analyze_repo_with_bundle(&opts, &mut bundle).expect("analyze");
+
+    assert!(
+        rep.rope.field_peers.iter().any(|p| p.file == "zeta/z_helper.rs"),
+        "alpha/a01..a25 must not starve zeta/z_helper.rs: {:?}",
+        rep.rope.field_peers
+    );
+    assert!(
+        rep.rope.field_peers.iter().any(|p| p.file == "shared/peer.h"),
+        "1-hop local import must pull in shared/peer.h: {:?}",
+        rep.rope.field_peers
+    );
 }

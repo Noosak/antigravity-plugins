@@ -5,9 +5,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 const DEFAULT_STAMP_TTL_SECONDS: u64 = 1800;
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SCAN_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,7 +18,9 @@ pub struct CommitIntent {
     pub is_dynamic_exec: bool,
     pub has_no_verify: bool,
     pub has_amend_or_allow_empty: bool,
+    pub has_all_flag: bool,
     pub explicit_dirs: Vec<String>,
+    pub pathspecs: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -248,32 +252,82 @@ fn scan_git_commit(tokens: &[String], mut i: usize, out: &mut CommitIntent) {
         } else if t.starts_with('-') { i += 1; } else { break; }
     }
     if tokens.get(i).map(String::as_str) != Some("commit") { return; }
-    let (mut no_verify, mut amend) = (false, false);
+    let mut flags = CommitScanFlags::default();
+    let mut pathspecs = Vec::new();
     i += 1;
+    let mut after_dd = false;
     while i < tokens.len() {
         let t = tokens[i].as_str();
-        if t == "--" { break; }
-        if matches!(t, "--help" | "-h" | "--version") { return; }
-        if t == "--no-verify" || short_has_n(t) { no_verify = true; }
-        else if matches!(t, "--amend" | "--allow-empty") { amend = true; }
-        else if matches!(t, "-m" | "--message" | "-F" | "--file" | "-C" | "--reuse-message" | "-c" | "--reedit-message" | "--fixup" | "--squash" | "--author" | "--date" | "-t" | "--template" | "--cleanup" | "--pathspec-from-file") {
-            i += 2; continue;
+        if after_dd {
+            if !t.is_empty() { pathspecs.push(t.to_string()); }
+            i += 1;
+            continue;
         }
-        i += 1;
+        if t == "--" { after_dd = true; i += 1; continue; }
+        if matches!(t, "--help" | "-h" | "--version") { return; }
+        i = step_commit_arg(t, i, &mut flags, &mut pathspecs);
     }
     out.is_commit = true;
-    out.has_no_verify |= no_verify;
-    out.has_amend_or_allow_empty |= amend;
+    out.has_no_verify |= flags.no_verify;
+    out.has_amend_or_allow_empty |= flags.amend;
+    out.has_all_flag |= flags.all_flag;
     out.explicit_dirs.extend(dirs);
+    out.pathspecs.extend(pathspecs);
 }
 
-fn short_has_n(tok: &str) -> bool {
+#[derive(Default)]
+struct CommitScanFlags {
+    no_verify: bool,
+    amend: bool,
+    all_flag: bool,
+}
+
+fn step_commit_arg(t: &str, i: usize, flags: &mut CommitScanFlags, pathspecs: &mut Vec<String>) -> usize {
+    if t == "--pathspec-from-file" { flags.all_flag = true; return i + 2; }
+    if t.starts_with("--pathspec-from-file=") { flags.all_flag = true; return i + 1; }
+    if t == "--no-verify" || short_has_flag(t, 'n') { flags.no_verify = true; }
+    if t == "--all" || t == "--include" || short_has_flag(t, 'a') || short_has_flag(t, 'i') { flags.all_flag = true; }
+    if matches!(t, "--amend" | "--allow-empty") { flags.amend = true; }
+    if is_commit_two_arg_flag(t) || short_ends_with_value_flag(t) { return i + 2; }
+    if !t.starts_with('-') && !t.is_empty() { pathspecs.push(t.to_string()); }
+    i + 1
+}
+
+fn is_commit_two_arg_flag(t: &str) -> bool {
+    matches!(
+        t,
+        "-m" | "--message"
+            | "-F" | "--file"
+            | "-C" | "--reuse-message"
+            | "-c" | "--reedit-message"
+            | "--fixup"
+            | "--squash"
+            | "--author"
+            | "--date"
+            | "-t" | "--template"
+            | "--cleanup"
+            | "--trailer"
+    )
+}
+
+fn short_has_flag(tok: &str, target: char) -> bool {
     let Some(flags) = tok.strip_prefix('-').filter(|s| !s.is_empty() && !s.starts_with('-')) else { return false; };
     for ch in flags.chars() {
-        if ch == 'n' {
+        if ch == target {
             return true;
         } else if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't' | 'S' | 'u') {
             return false;
+        }
+    }
+    false
+}
+
+fn short_ends_with_value_flag(tok: &str) -> bool {
+    let Some(flags) = tok.strip_prefix('-').filter(|s| !s.is_empty() && !s.starts_with('-')) else { return false; };
+    let chars: Vec<char> = flags.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't') {
+            return idx + 1 == chars.len();
         }
     }
     false
@@ -332,6 +386,22 @@ fn has_err(v: Option<&Value>) -> bool { !matches!(v, None | Some(Value::Null) | 
 fn deny(reason: &str) -> String { json!({ "decision": "deny", "reason": reason }).to_string() }
 fn deny_repo(repo: &Path, tier: &str, reason: &str) -> String { deny(&format!("Run agy-gate triage --repo \"{}\" --tier {tier} before committing: {reason}", repo.display())) }
 
+fn acquire_session_lock(sp: &Path) -> Option<crate::plugin_maint::LockFileGuard> {
+    let lock_path = sp.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!("WARN: failed creating session lock dir '{}': {e}", parent.display());
+        }
+    }
+    match crate::plugin_maint::acquire_file_lock(&lock_path, SESSION_LOCK_TIMEOUT) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("WARN: failed acquiring session lock '{}': {e}", lock_path.display());
+            None
+        }
+    }
+}
+
 fn handle_post_tool_use(payload: &HookPayload, stamp_dir: &Path, exempt: Option<&Path>) -> String {
     let Some(ref tc) = payload.tool_call else { return "{}".to_string(); };
     if !matches!(tc.name.as_deref(), Some("edit_file" | "write_file")) || has_err(payload.error.as_ref()) { return "{}".to_string(); }
@@ -341,6 +411,7 @@ fn handle_post_tool_use(payload: &HookPayload, stamp_dir: &Path, exempt: Option<
     let Some(top) = tp.parent().filter(|p| p.exists()).and_then(triage::git_toplevel) else { return "{}".to_string(); };
     if exempt.is_some_and(|ex| is_under_dir(&top, ex)) { return "{}".to_string(); }
     let sp = sess_path(payload.conversation_id.as_deref().unwrap_or("default"), stamp_dir);
+    let _lock = acquire_session_lock(&sp);
     let mut state = load_sess(&sp);
     let key = triage::normalize_repo_key(&top);
     let nudged_digest = state.repos.get(&key).map(|e| e.nudged_digest.clone()).unwrap_or_default();
@@ -365,18 +436,31 @@ fn handle_stop(payload: &HookPayload, stamp_dir: &Path, exempt: Option<&Path>, t
     let skip = payload.continuation_active.unwrap_or(false) || payload.fully_idle == Some(false) || payload.termination_reason.as_deref().is_some_and(|r| r != "NO_TOOL_CALL");
     if skip { return json!({ "decision": "allow" }).to_string(); }
     let sp = sess_path(payload.conversation_id.as_deref().unwrap_or("default"), stamp_dir);
-    let mut state = load_sess(&sp);
-    if state.repos.is_empty() { return json!({ "decision": "allow" }).to_string(); }
+    let snapshot = {
+        let _lock = acquire_session_lock(&sp);
+        load_sess(&sp)
+    };
+    if snapshot.repos.is_empty() { return json!({ "decision": "allow" }).to_string(); }
     let (cfg_dir, now, tier_arg) = (triage::resolve_default_config_dir(), triage::now_epoch_secs(), tier_flag(tier));
     let triage_cfg = triage::load_triage_config(&cfg_dir);
     let sctx = StopCtx { stamp_dir, exempt, cfg_dir: &cfg_dir, triage_cfg: &triage_cfg, now, ttl, tier_arg };
-    let (mut updated, mut nudge) = (BTreeMap::new(), None);
-    for (k, mut e) in state.repos {
-        if eval_stop_entry(&mut e, &sctx, &mut nudge) { updated.insert(k, e); }
+    let (mut results, mut nudge) = (BTreeMap::new(), None);
+    for (k, mut e) in snapshot.repos {
+        let orig_ts = e.edited_ts;
+        let keep = eval_stop_entry(&mut e, &sctx, &mut nudge);
+        results.insert(k, (orig_ts, keep, e));
     }
-    state.repos = updated;
-    if let Err(e) = triage::write_atomic_json(&sp, &state) {
-        eprintln!("WARN: failed writing session state '{}': {e}", sp.display());
+    {
+        let _lock = acquire_session_lock(&sp);
+        let mut latest = load_sess(&sp);
+        for (k, (orig_ts, keep, updated)) in results {
+            let matches_snapshot = latest.repos.get(&k).is_some_and(|cur| cur.edited_ts == orig_ts);
+            if !matches_snapshot { continue; }
+            if keep { latest.repos.insert(k, updated); } else { latest.repos.remove(&k); }
+        }
+        if let Err(e) = triage::write_atomic_json(&sp, &latest) {
+            eprintln!("WARN: failed writing session state '{}': {e}", sp.display());
+        }
     }
     nudge.map_or_else(|| json!({ "decision": "allow" }).to_string(), |r| json!({ "decision": "continue", "reason": r }).to_string())
 }
@@ -409,6 +493,7 @@ fn handle_pre_tool_use(payload: &HookPayload, stamp_dir: &Path, exempt: Option<&
     if intent.has_no_verify { return deny("git commit --no-verify/-n is forbidden by PreToolUse gate"); }
     let (cwd, conv) = (payload.cwd.as_deref().unwrap_or(""), payload.conversation_id.as_deref().unwrap_or("default"));
     let (candidates, saw_exempt, cwd_is_git) = gather_candidates(cwd, conv, &intent.explicit_dirs, stamp_dir, exempt);
+    let single_scoped = !intent.has_all_flag && !intent.pathspecs.is_empty() && candidates.len() == 1;
     let (tier_arg, now, mut dirty) = (tier_flag(tier), triage::now_epoch_secs(), 0usize);
     for repo in candidates {
         let digest = match triage::compute_staging_invariant_digest(&repo) { Ok(d) => d, Err(e) => return deny_repo(&repo, tier_arg, &format!("digest error: {e}")) };
@@ -416,13 +501,67 @@ fn handle_pre_tool_use(payload: &HookPayload, stamp_dir: &Path, exempt: Option<&
         dirty += 1;
         let head = triage::git_head_sha(&repo);
         let Some(stamp) = load_stamp(&triage::stamp_path_for(&repo, stamp_dir)) else { return deny_repo(&repo, tier_arg, "missing triage stamp"); };
-        if let Err(r) = triage::is_stamp_valid(&stamp, &head, &digest, now, ttl) { return deny_repo(&repo, tier_arg, &r); }
+        let scoped = single_scoped.then(|| resolve_commit_pathspecs(&repo, cwd, &intent.pathspecs)).flatten();
+        let valid_res = validate_repo_stamp(&stamp, &head, &repo, &digest, scoped.as_deref(), now, ttl);
+        if let Err(r) = valid_res { return deny_repo(&repo, tier_arg, &r); }
         if stamp.unresolved_appeasements > 0 { return deny_repo(&repo, tier_arg, &format!("{} unresolved appeasement(s); fix root cause or add explicit .agy.toml [policy] allow_appeasements waiver", stamp.unresolved_appeasements)); }
     }
     if dirty == 0 && !cwd_is_git && intent.explicit_dirs.is_empty() && !saw_exempt && !intent.has_amend_or_allow_empty {
         return deny(&format!("Run agy-gate triage --repo \"<repo>\" --tier {tier_arg} before committing: unable to resolve Git repository from cwd '{cwd}'"));
     }
     json!({ "decision": "allow" }).to_string()
+}
+
+fn validate_repo_stamp(
+    stamp: &TriageStamp, head: &str, repo: &Path, digest: &str, scoped: Option<&[String]>, now: f64, ttl: u64,
+) -> Result<(), String> {
+    if let Some(paths) = scoped {
+        triage::is_path_scoped_stamp_valid(stamp, head, repo, paths, now, ttl)
+    } else {
+        triage::is_stamp_valid(stamp, head, digest, now, ttl)
+    }
+}
+
+fn resolve_commit_pathspecs(repo: &Path, cwd: &str, raw_specs: &[String]) -> Option<Vec<String>> {
+    let cwd_rel = if !cwd.is_empty() && is_under_dir(Path::new(cwd), repo) {
+        let cwd_c = triage::clean_canonical_path(Path::new(cwd));
+        let repo_c = triage::clean_canonical_path(repo);
+        cwd_c.strip_prefix(&repo_c).ok().map(Path::to_path_buf)
+    } else {
+        None
+    };
+    let mut out = Vec::with_capacity(raw_specs.len());
+    for raw in raw_specs {
+        if raw.contains(['$', '%', '`']) || raw.starts_with('~') { return None; }
+        let norm_raw = triage::normalize_slash(raw);
+        let joined = if Path::new(raw).is_absolute() {
+            let p = Path::new(raw);
+            if !is_under_dir(p, repo) { return None; }
+            let pc = triage::clean_canonical_path(p);
+            let rc = triage::clean_canonical_path(repo);
+            pc.strip_prefix(&rc).ok()?.to_path_buf()
+        } else if let Some(ref base) = cwd_rel {
+            base.join(&norm_raw)
+        } else {
+            PathBuf::from(&norm_raw)
+        };
+        let cleaned = normalize_repo_rel(&joined)?;
+        out.push(cleaned);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn normalize_repo_rel(path: &Path) -> Option<String> {
+    let mut segs: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { segs.pop()?; }
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    (!segs.is_empty()).then(|| segs.join("/"))
 }
 
 fn gather_candidates(cwd: &str, conv: &str, explicit: &[String], stamp_dir: &Path, exempt: Option<&Path>) -> (Vec<PathBuf>, bool, bool) {

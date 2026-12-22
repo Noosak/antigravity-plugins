@@ -168,12 +168,15 @@ id = "cg09.lint_gag"
 gate = "CG-09"
 title = "Lint suppression directive"
 scope = "non_test"
+include_comments = true
+appeasement = "lint_gag"
 
 [[rules]]
 id = "cg09.error_swallow"
 gate = "CG-09"
 title = "Discarded or swallowed error"
 scope = "non_test"
+appeasement = "error_swallow"
 
 [[rules]]
 id = "cg09.panic"
@@ -204,6 +207,8 @@ id = "cg13.short_poll_wait"
 gate = "CG-13"
 title = "Brittle short wait timeout literal (1..=250ms)"
 scope = "non_test"
+arg_int_range = [0, 1, 250]
+requires_enclosing_capture = "_wait_fn"
 
 [[rules]]
 id = "cg18.sleep_sync"
@@ -222,9 +227,82 @@ id = "cg18.hil_open"
 gate = "CG-18"
 title = "Hardware/probe handle access"
 scope = "any"
+requires_absent_rule = "cg18.hil_lock"
 
 [[rules]]
 id = "cg18.hil_lock"
 gate = "CG-18"
 title = "HIL target lock marker"
 scope = "any"
+helper_only = true
+
+[[languages]]
+id = "kconfig"
+filenames = ["Kconfig", "Kconfig.projbuild"]
+globs = ["Kconfig.*"]
+line_comment = "#"
+
+[[languages]]
+id = "cmake"
+filenames = ["CMakeLists.txt"]
+extensions = [".cmake"]
+line_comment = "#"
+
+[[languages]]
+id = "devicetree"
+extensions = [".dts", ".dtsi", ".overlay"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+
+[[languages]]
+id = "lean"
+extensions = [".lean"]
+line_comment = "--"
+block_comment = ["/-", "-/"]
+
+[[languages]]
+id = "kicad_dru"
+extensions = [".kicad_dru"]
+line_comment = "#"
+
+[[languages]]
+id = "spice"
+extensions = [".cir", ".sp"]
+line_comment = "*"
+
+[[contract_grammars]]
+id = "lean"
+extensions = [".lean"]
+line_comment = "--"
+block_comment = ["/-", "-/"]
+min_count_patterns = [{ label = "theorem/lemma", regex = "\\b(theorem|lemma)\\b" }]
+forbid_added_patterns = [{ label = "sorry/admit", regex = "\\b(sorry|admit)\\b" }]
+
+[[contract_grammars]]
+id = "kicad_dru"
+extensions = [".kicad_dru"]
+line_comment = "#"
+min_count_patterns = [{ label = "DRC rule", regex = "\\(\\s*rule\\b" }]
+
+[[contract_grammars]]
+id = "spice"
+extensions = [".cir", ".sp"]
+line_comment = "*"
+min_count_patterns = [{ label = ".meas", regex = "(?im)^\\s*\\.meas(ure)?\\b" }]
+
+[[contract_grammars]]
+id = "kani_rs"
+globs = ["**/*.rs"]
+content_guard_regex = "\\bkani::"
+line_comment = "//"
+block_comment = ["/*", "*/"]
+min_count_patterns = [{ label = "#[kani::proof]", regex = "#\\s*\\[\\s*kani::proof\\s*\\]" }]
+max_count_patterns = [{ label = "kani::assume", regex = "\\bkani::assume\\s*!?" }]
+
+[[contract_grammars]]
+id = "cbmc_c"
+globs = ["**/*.c", "**/*.h", "**/*.cpp"]
+content_guard_regex = "\\b__CPROVER_"
+line_comment = "//"
+block_comment = ["/*", "*/"]
+max_count_patterns = [{ label = "__CPROVER_assume", regex = "\\b__CPROVER_assume\\b" }]

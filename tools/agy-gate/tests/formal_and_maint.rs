@@ -7,14 +7,16 @@ use agy_gate::formal::{
     parse_tlc_raw_trace, run_tlc_cli, win_to_wsl_path,
 };
 use agy_gate::plugin_maint::{
-    append_log_row, audit_submodules, check_bullet_anti_telegraph, clean_tsv_cell,
-    compute_crate_src_hash, find_anti_telegraph_lines, find_long_prose_lines, parse_gitmodules,
-    plugin_sync_with_options, self_sync_crate,
+    acquire_file_lock, append_log_row, audit_submodules, check_bullet_anti_telegraph,
+    clean_tsv_cell, compute_crate_src_hash, find_anti_telegraph_lines, find_long_prose_lines,
+    parse_gitmodules, plugin_sync_with_options, run_plugin_verify_cli, run_verify_cli,
+    self_sync_crate,
 };
 use agy_gate::types::{ArchGatesConfig, ArchLayerSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 mod common;
 
 #[test]
@@ -49,6 +51,7 @@ fn dag_forbid_idents_uses_cst_identifiers_ignoring_comments_and_strings() {
     )
     .unwrap();
     let cfg = ArchGatesConfig {
+        schema_version: 1,
         layers: vec![ArchLayerSpec {
             name: "core".into(),
             rank: 0,
@@ -63,6 +66,15 @@ fn dag_forbid_idents_uses_cst_identifiers_ignoring_comments_and_strings() {
     let ident_viols: Vec<_> = report.violations.iter().filter(|v| v.rule == "forbid_ident").collect();
     assert_eq!(ident_viols.len(), 1, "viols={ident_viols:?}");
     assert!(ident_viols[0].file.starts_with("src/bad.rs:"), "hit={:?}", ident_viols[0]);
+
+    // Tier-2 Kconfig / Devicetree forbid_idents ignoring comments and quoted strings.
+    fs::write(tmp.join("src/Kconfig"), "# forbidden_api in comment\nconfig X\n    string \"forbidden_api\"\n    default forbidden_api\n").unwrap();
+    fs::write(tmp.join("src/board.dts"), "// forbidden_api\n/ { prop = \"forbidden_api\"; reg = <forbidden_api>; };\n").unwrap();
+    let t2_report = check_dag_with_options(&tmp, &tmp.join("arch_gates.toml"), &cfg, false).unwrap();
+    let t2_viols: Vec<_> = t2_report.violations.iter().filter(|v| v.rule == "forbid_ident").collect();
+    assert!(t2_viols.iter().any(|v| v.file == "src/Kconfig:4"), "t2={t2_viols:?}");
+    assert!(t2_viols.iter().any(|v| v.file == "src/board.dts:2"), "t2={t2_viols:?}");
+    assert_eq!(t2_viols.len(), 3, "expected bad.rs + Kconfig:4 + board.dts:2: {t2_viols:?}");
     let _ = fs::remove_dir_all(tmp);
 }
 
@@ -292,6 +304,7 @@ fn dag_handles_braced_use_cargo_deps_unlayered_and_zero_edges() {
     fs::write(tmp.join("crates/app/src/orphan.rs"), "pub fn o() {}\n").unwrap();
 
     let cfg = ArchGatesConfig {
+        schema_version: 1,
         layers: vec![
             ArchLayerSpec {
                 name: "core".into(),
@@ -502,4 +515,174 @@ fn wrapped_multiline_bullet_anti_telegraph_and_long_prose_check() {
 
     let url_md = format!("See https://example.com/{} ok\n", "a".repeat(400));
     assert!(find_long_prose_lines(&url_md, 360).is_empty());
+}
+
+#[test]
+fn plugin_verify_scans_gitignored_nongit_local_plugin_and_custom_gate() {
+    let tmp = common::make_temp_dir("s13c-test", "nongit-plugin");
+    let git_ok = Command::new("git").arg("-C").arg(&tmp).args(["init", "-b", "main"]).status().unwrap();
+    assert!(git_ok.success());
+    fs::write(tmp.join(".gitignore"), "local-pcb/\nbad-plugin/\n").unwrap();
+    let crate_dir = tmp.join("tools/agy-gate");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(crate_dir.join("build.rs"), "fn main() {}\n").unwrap();
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let h = compute_crate_src_hash(&crate_dir).unwrap();
+    fs::write(crate_dir.join(".src_hash"), format!("{h}\n")).unwrap();
+    fs::create_dir_all(tmp.join("config/queries")).unwrap();
+    fs::create_dir_all(tmp.join("config/canaries")).unwrap();
+    fs::write(
+        tmp.join("config/triage_rules.toml"),
+        "schema_version = 1\nbanned_project_tokens = [\"FORBIDTOK\"]\n[[gates]]\nid = \"CG-18\"\ntitle = \"core\"\nchecklist = \"check\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("config/coarse_routes.toml"),
+        "schema_version = 1\nmax_rules = 12\n",
+    )
+    .unwrap();
+
+    let pcb = tmp.join("local-pcb");
+    fs::create_dir_all(pcb.join("queries")).unwrap();
+    fs::create_dir_all(pcb.join("canaries")).unwrap();
+    fs::write(
+        pcb.join("agy_plugin.toml"),
+        "schema_version = 1\nname = \"local-pcb\"\nqueries_dir = \"queries\"\ncanaries_dir = \"canaries\"\n\n[[gates]]\nid = \"PCB-01\"\ntitle = \"PCB spacing\"\nchecklist = \"check spacing\"\n\n[[rules]]\nid = \"pcb01.magic\"\ngate = \"PCB-01\"\ntitle = \"magic\"\nscope = \"any\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pcb.join("queries/rust.scm"),
+        "((identifier) @rule.pcb01.magic\n  (#eq? @rule.pcb01.magic \"magic_pcb_tok\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        pcb.join("canaries/pcb.toml"),
+        "schema_version = 1\n\n[[cases]]\nid = \"pcb-benign\"\npair_id = \"pcb-magic\"\ncategory = \"rule_hit\"\ngate = \"PCB-01\"\nrule_id = \"pcb01.magic\"\nlang = \"rust\"\nexpect_hit = false\nsnippet = \"fn ok() { let x = 1; }\"\n\n[[cases]]\nid = \"pcb-pos\"\npair_id = \"pcb-magic\"\ncategory = \"rule_hit\"\ngate = \"PCB-01\"\nrule_id = \"pcb01.magic\"\nlang = \"rust\"\nexpect_hit = true\nsnippet = \"fn bad() { let _ = magic_pcb_tok; }\"\n",
+    )
+    .unwrap();
+
+    let sp_args = vec![
+        "--root".into(),
+        tmp.to_string_lossy().into_owned(),
+        "--superproject".into(),
+        "--skip-cargo-test".into(),
+    ];
+    assert_eq!(run_plugin_verify_cli(&sp_args), 0);
+
+    let audit = audit_submodules(&tmp).unwrap();
+    assert_eq!(audit.submodules_scanned, 1);
+    assert!(audit.findings_by_submodule.contains_key("local-pcb"));
+
+    let pcb_args = vec![
+        "--root".into(),
+        pcb.to_string_lossy().into_owned(),
+        "--skip-tests".into(),
+    ];
+    assert_eq!(run_plugin_verify_cli(&pcb_args), 0);
+
+    fs::write(pcb.join("README.md"), "# local\nContains FORBIDTOK leak.\n").unwrap();
+    assert_eq!(
+        run_plugin_verify_cli(&pcb_args),
+        2,
+        "gitignored non-git plugin must still be scanned for banned tokens"
+    );
+    fs::remove_file(pcb.join("README.md")).unwrap();
+
+    let bad = tmp.join("bad-plugin");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(bad.join("agy_plugin.toml"), "schema_version = 99\nname = \"bad\"\n").unwrap();
+    assert_eq!(run_plugin_verify_cli(&sp_args), 2, "unsupported schema_version in agy_plugin.toml must fail");
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn acquire_file_lock_handles_8_thread_contention_and_stale_reclaim() {
+    let tmp = common::make_temp_dir("s13c-test", "lock-stress");
+    let lock_path = tmp.join("target.lock");
+
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let lp = lock_path.clone();
+            s.spawn(move || {
+                for _ in 0..25 {
+                    let guard = acquire_file_lock(&lp, Duration::from_secs(15)).expect("lock acquire failed");
+                    drop(guard);
+                }
+            });
+        }
+    });
+    assert!(!lock_path.exists(), "lock must be removed after threads complete");
+
+    let stale = fs::File::create(&lock_path).unwrap();
+    stale.set_modified(SystemTime::now() - Duration::from_secs(30)).unwrap();
+    drop(stale);
+    let guard = acquire_file_lock(&lock_path, Duration::from_secs(5)).expect("stale lock reclaim failed");
+    drop(guard);
+    assert!(!lock_path.exists(), "reclaimed lock must clean up on drop");
+
+    let _ = fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn verify_cli_executes_pass_fail_and_timeout_verifiers() {
+    let Some(py) = agy_gate::formal::find_in_path(&["python3", "python", "python.exe"]) else {
+        panic!("python executable required for verify CLI test");
+    };
+    let tmp = common::make_temp_dir("s13c-test", "verify-cli");
+    let cfg_dir = tmp.join("config");
+    let repo_dir = tmp.join("repo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(cfg_dir.join("triage_rules.toml"), "schema_version = 1\n").unwrap();
+    fs::write(cfg_dir.join("coarse_routes.toml"), "schema_version = 1\n").unwrap();
+    let py_toml = py.to_string_lossy().replace('\\', "/");
+    fs::write(
+        repo_dir.join(".agy.toml"),
+        format!(
+            "schema_version = 1\n\n[[verifiers]]\nid = \"v-pass\"\ncmd = \"{py_toml}\"\nargs = [\"-c\", \"import sys; sys.exit(0)\"]\ntimeout_secs = 5\n\n[[verifiers]]\nid = \"v-fail\"\ncmd = \"{py_toml}\"\nargs = [\"-c\", \"import sys; sys.exit(3)\"]\ntimeout_secs = 5\n\n[[verifiers]]\nid = \"v-timeout\"\ncmd = \"{py_toml}\"\nargs = [\"-c\", \"import time; time.sleep(30)\"]\ntimeout_secs = 1\n"
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agy-gate");
+    let run_bin = |id: &str| {
+        Command::new(bin)
+            .args(["verify", id, "--repo"])
+            .arg(&repo_dir)
+            .args(["--config-dir"])
+            .arg(&cfg_dir)
+            .output()
+            .unwrap()
+    };
+
+    let out_pass = run_bin("v-pass");
+    assert_eq!(out_pass.status.code(), Some(0), "stdout={}", String::from_utf8_lossy(&out_pass.stdout));
+    let s_pass = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(s_pass.contains("VERIFY id=v-pass status=PASS") && s_pass.contains("exit=0"), "{s_pass}");
+
+    let out_fail = run_bin("v-fail");
+    assert_eq!(out_fail.status.code(), Some(1));
+    let s_fail = String::from_utf8_lossy(&out_fail.stdout);
+    assert!(s_fail.contains("VERIFY id=v-fail status=FAIL") && s_fail.contains("exit=3"), "{s_fail}");
+
+    let t0 = Instant::now();
+    let out_to = run_bin("v-timeout");
+    let elapsed = t0.elapsed();
+    assert_eq!(out_to.status.code(), Some(1));
+    let s_to = String::from_utf8_lossy(&out_to.stdout);
+    assert!(s_to.contains("VERIFY id=v-timeout status=TIMEOUT"), "{s_to}");
+    assert!(elapsed < Duration::from_secs(10), "timeout did not kill child promptly: {elapsed:?}");
+
+    let rc_unknown = run_verify_cli(&[
+        "v-missing".into(),
+        "--repo".into(),
+        repo_dir.to_string_lossy().into_owned(),
+        "--config-dir".into(),
+        cfg_dir.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(rc_unknown, 2);
+
+    let _ = fs::remove_dir_all(tmp);
 }

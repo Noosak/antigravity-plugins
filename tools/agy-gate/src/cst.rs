@@ -1,10 +1,12 @@
 use crate::types::{
-    CallableNode, CognitiveReport, ConditionalGuard, DeclarativeRuleSpec, FieldAccess, FocalSlice,
-    ImportEdge, Lang, ModelTier, ParsedFile, RuleScope, ScmRuleHit, StateIsland, StateTypeNode,
-    SymbolScope, TriageConfig, TriageThresholds,
+    AppeasementKind, CallableNode, CognitiveReport, ConditionalGuard, DeclarativeLangSpec,
+    DeclarativeRuleSpec, FieldAccess, FocalSlice, ImportEdge, Lang, ModelTier, ParsedFile,
+    RuleScope, ScmRuleHit, StateIsland, StateTypeNode, SymbolScope, TriageConfig, TriageThresholds,
 };
+use globset::Glob;
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 const COMPILER_INTRINSIC_MACROS: &[&str] = &[
@@ -35,14 +37,19 @@ const C_PRIMITIVE_TYPES: &[&str] = &[
     "uint16_t", "uint32_t", "uint64_t",
 ];
 
-pub fn ts_language(lang: Lang) -> Language {
+pub fn ts_language_opt(lang: Lang) -> Option<Language> {
     match lang {
-        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Lang::C => tree_sitter_c::LANGUAGE.into(),
-        Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        Lang::Python => tree_sitter_python::LANGUAGE.into(),
-        Lang::Bash => tree_sitter_bash::LANGUAGE.into(),
+        Lang::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        Lang::C => Some(tree_sitter_c::LANGUAGE.into()),
+        Lang::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+        Lang::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        Lang::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
+        Lang::Text => None,
     }
+}
+
+pub fn ts_language(lang: Lang) -> Language {
+    ts_language_opt(lang).unwrap_or_else(|| tree_sitter_bash::LANGUAGE.into())
 }
 
 pub fn compile_scm_query(lang: Lang, scm_src: &str) -> Result<Query, String> {
@@ -58,13 +65,47 @@ pub struct QueryPack {
     queries: BTreeMap<Lang, Query>,
 }
 
-pub(crate) fn is_valid_gate_id(gate: &str) -> bool {
+fn is_builtin_cg_gate(gate: &str) -> bool {
     let Some(rest) = gate.strip_prefix("CG-") else {
         return false;
     };
     rest.len() == 2
         && rest.bytes().all(|b| b.is_ascii_digit())
-        && rest.parse::<u8>().map(|n| (1..=18).contains(&n)).unwrap_or(false)
+        && rest.parse::<u8>().is_ok_and(|n| (1..=18).contains(&n))
+}
+
+pub fn is_registered_or_builtin_gate(gate: &str, valid_gates: &BTreeSet<String>) -> bool {
+    if !crate::types::is_well_formed_gate_id(gate) {
+        return false;
+    }
+    if valid_gates.is_empty() {
+        is_builtin_cg_gate(gate)
+    } else {
+        valid_gates.contains(gate)
+    }
+}
+
+fn validate_query_captures(
+    label: &str,
+    q: &Query,
+    known: &BTreeSet<&str>,
+    valid_gates: &BTreeSet<String>,
+) -> Result<(), String> {
+    for cap in q.capture_names() {
+        if cap.starts_with('_') {
+            continue;
+        }
+        let ok_rule = cap.strip_prefix("rule.").is_some_and(|id| known.contains(id));
+        let ok_gate = cap.strip_prefix("gate.").is_some_and(|r| {
+            r.split_once('.').is_some_and(|(cg, slug)| {
+                is_registered_or_builtin_gate(&normalize_gate_id(cg), valid_gates) && !slug.is_empty()
+            })
+        });
+        if !ok_rule && !ok_gate {
+            return Err(format!("{label} query declares unknown or dead capture '@{cap}'"));
+        }
+    }
+    Ok(())
 }
 
 impl QueryPack {
@@ -72,48 +113,112 @@ impl QueryPack {
         Self { queries: BTreeMap::new() }
     }
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
-        let specs = [
-            (Lang::Rust, "rust.scm"), (Lang::C, "c.scm"), (Lang::Cpp, "cpp.scm"),
-            (Lang::Python, "python.scm"), (Lang::Bash, "bash.scm"),
-        ];
         let mut queries = BTreeMap::new();
-        for (lang, fname) in specs {
+        for &(lang, fname) in Lang::tree_sitter_specs() {
             let path = dir.join(fname);
             let scm_src = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
             };
-            queries.insert(lang, compile_scm_query(lang, &scm_src).map_err(|e| format!("{}: {e}", path.display()))?);
+            let q = compile_scm_query(lang, &scm_src).map_err(|e| format!("{}: {e}", path.display()))?;
+            queries.insert(lang, q);
+        }
+        Ok(Self { queries })
+    }
+    pub fn load_merged_from_dirs(
+        dirs: &[PathBuf],
+        rules: &[DeclarativeRuleSpec],
+        valid_gates: &BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let known: BTreeSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        let mut queries = BTreeMap::new();
+        for &(lang, fname) in Lang::tree_sitter_specs() {
+            let mut parts: Vec<String> = Vec::new();
+            let mut single_query: Option<Query> = None;
+            for dir in dirs {
+                let path = dir.join(fname);
+                let scm_src = match std::fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+                };
+                let label = path.display().to_string();
+                let q = compile_scm_query(lang, &scm_src).map_err(|e| format!("{label}: {e}"))?;
+                validate_query_captures(&label, &q, &known, valid_gates)?;
+                single_query = if parts.is_empty() { Some(q) } else { None };
+                parts.push(scm_src);
+            }
+            if let Some(q) = single_query {
+                queries.insert(lang, q);
+            } else if !parts.is_empty() {
+                let merged = parts.join("\n\n");
+                let q = compile_scm_query(lang, &merged)
+                    .map_err(|e| format!("{lang:?} merged query: {e}"))?;
+                queries.insert(lang, q);
+            }
         }
         Ok(Self { queries })
     }
     pub fn load_and_validate(dir: &Path, rules: &[DeclarativeRuleSpec]) -> Result<Self, String> {
-        let pack = Self::load_from_dir(dir)?;
-        let known: BTreeSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
-        for (lang, q) in &pack.queries {
-            for cap in q.capture_names() {
-                if cap.starts_with('_') {
-                    continue;
-                }
-                let ok_rule = cap.strip_prefix("rule.").is_some_and(|id| known.contains(id));
-                let ok_gate = cap.strip_prefix("gate.").is_some_and(|r| {
-                    r.split_once('.').is_some_and(|(cg, slug)| is_valid_gate_id(&normalize_gate_id(cg)) && !slug.is_empty())
-                });
-                if !ok_rule && !ok_gate {
-                    return Err(format!("{lang:?} query declares unknown or dead capture '@{cap}'"));
-                }
-            }
-        }
-        Ok(pack)
+        Self::load_merged_from_dirs(&[dir.to_path_buf()], rules, &BTreeSet::new())
     }
     pub fn get(&self, lang: Lang) -> Option<&Query> {
         self.queries.get(&lang)
     }
 }
 
+pub(crate) fn matches_any_glob(norm_path: &str, globs: &[String]) -> bool {
+    let file_name = norm_path.rsplit('/').next().unwrap_or(norm_path);
+    globs.iter().any(|g| {
+        Glob::new(&normalize_slashes(g))
+            .map(|glob| {
+                let m = glob.compile_matcher();
+                m.is_match(norm_path) || m.is_match(file_name)
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn matches_declarative_lang(path: &Path, spec: &DeclarativeLangSpec) -> bool {
+    let norm = normalize_slashes(&path.to_string_lossy());
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    if spec.filenames.iter().any(|f| f.eq_ignore_ascii_case(file_name)) {
+        return true;
+    }
+    let ext = Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !ext.is_empty() && spec.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext)) {
+        return true;
+    }
+    matches_any_glob(&norm, &spec.globs)
+}
+
+fn find_declarative_lang<'a>(path: &str, extra: &'a [DeclarativeLangSpec]) -> Option<&'a DeclarativeLangSpec> {
+    let p = Path::new(path);
+    extra.iter().find(|spec| matches_declarative_lang(p, spec))
+}
+
+pub fn resolve_file_lang(path: &Path, extra: &[DeclarativeLangSpec]) -> Option<(Lang, String)> {
+    if let Some(lang) = Lang::from_path(path) {
+        return Some((lang, lang.as_id().to_string()));
+    }
+    extra
+        .iter()
+        .find(|spec| matches_declarative_lang(path, spec))
+        .map(|spec| (Lang::Text, spec.id.clone()))
+}
+
 pub fn parse_source(path: &str, lang: Lang, source: &str) -> ParsedFile {
-    parse_source_with_config(path, lang, source, None, None)
+    parse_source_inner(path, lang, source, None, None, false)
+}
+
+pub fn parse_source_lightweight(
+    path: &str,
+    lang: Lang,
+    source: &str,
+    cfg: Option<&TriageConfig>,
+) -> ParsedFile {
+    parse_source_inner(path, lang, source, cfg, None, true)
 }
 
 pub fn parse_source_with_config(
@@ -123,9 +228,22 @@ pub fn parse_source_with_config(
     cfg: Option<&TriageConfig>,
     queries: Option<&QueryPack>,
 ) -> ParsedFile {
+    parse_source_inner(path, lang, source, cfg, queries, false)
+}
+
+fn parse_source_inner(
+    path: &str,
+    lang: Lang,
+    source: &str,
+    cfg: Option<&TriageConfig>,
+    queries: Option<&QueryPack>,
+    lightweight: bool,
+) -> ParsedFile {
+    let norm = normalize_slashes(path);
     let mut parsed = ParsedFile {
-        path: normalize_slashes(path),
+        path: norm,
         lang,
+        lang_id: lang.as_id().to_string(),
         lines_total: source.lines().count(),
         has_parse_error: false,
         callables: Vec::new(),
@@ -133,17 +251,21 @@ pub fn parse_source_with_config(
         field_accesses: Vec::new(),
         imports: Vec::new(),
         guards: Vec::new(),
-        lint_gags: Vec::new(),
-        error_swallows: Vec::new(),
         assertion_count: 0,
         eq_assertion_count: 0,
         test_fn_count: 0,
         loop_ranges: Vec::new(),
         identifiers: Vec::new(),
         rule_hits: Vec::new(),
-        hil_open_hits: Vec::new(),
-        hil_lock_hits: Vec::new(),
     };
+    if lang == Lang::Text {
+        let spec = cfg.and_then(|c| find_declarative_lang(&parsed.path, &c.languages));
+        parsed.lang_id = spec.map(|s| s.id.clone()).unwrap_or_else(|| "text".to_string());
+        if !lightweight {
+            parse_text_source(source, spec, cfg, &mut parsed);
+        }
+        return parsed;
+    }
     let mut parser = Parser::new();
     if parser.set_language(&ts_language(lang)).is_err() {
         parsed.has_parse_error = true;
@@ -161,10 +283,18 @@ pub fn parse_source_with_config(
         Lang::Rust => parse_rust(root, source, &mut parsed),
         Lang::Python => parse_python(root, source, &mut parsed),
         Lang::Bash => walk_bash_node(root, source, &mut parsed, None, 0),
+        Lang::Text => {}
+    }
+    if lightweight {
+        return parsed;
     }
     collect_identifiers(root, source, &mut parsed.identifiers);
+    let rules = cfg.map(|c| c.rules.as_slice()).unwrap_or(&[]);
     if let Some(query) = queries.and_then(|p| p.get(lang)) {
-        apply_query_pack(root, source, lang, query, cfg.map(|c| c.rules.as_slice()).unwrap_or(&[]), &mut parsed);
+        apply_query_pack(root, source, lang, query, rules, &mut parsed);
+    }
+    if !rules.is_empty() {
+        apply_tier1_pattern_rules(root, source, lang, rules, &mut parsed);
     }
     parsed
 }
@@ -207,12 +337,6 @@ fn line_snippet(src: &str, line_1idx: usize) -> String {
 fn dedup_push(vec: &mut Vec<String>, val: String) {
     if !val.is_empty() && !vec.contains(&val) {
         vec.push(val);
-    }
-}
-
-fn push_hit_dedup(vec: &mut Vec<(usize, String)>, line: usize, snip: String) {
-    if !snip.is_empty() && !vec.iter().any(|(l, s)| *l == line && *s == snip) {
-        vec.push((line, snip));
     }
 }
 
@@ -439,24 +563,397 @@ fn is_dirty_busy_ident(name: &str) -> bool {
         || lower.ends_with("_dirty") || lower.ends_with("_busy")
 }
 
-// --- Declarative .scm query application ---
+// --- Declarative comment stripping & Tier-2 text scanning ---
 
-fn normalize_gate_id(raw: &str) -> String {
-    let up = raw.to_ascii_uppercase();
-    let digits = up
-        .strip_prefix("CG-").or_else(|| up.strip_prefix("CG"))
-        .filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
-    match digits {
-        Some(d) if d.len() == 1 => format!("CG-0{d}"),
-        Some(d) => format!("CG-{d}"),
-        None => up,
+struct CommentStripper<'a> {
+    lc: &'a str,
+    bc_open: &'a str,
+    bc_close: &'a str,
+    block_depth: usize,
+    in_line: bool,
+    in_string: bool,
+    raw_hashes: Option<usize>,
+    prev_word: bool,
+    at_bol: bool,
+}
+
+fn match_rust_raw_string_open(rem: &str) -> Option<(usize, usize)> {
+    let body = rem.strip_prefix('r')?;
+    let bytes = body.as_bytes();
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    (bytes.get(hashes) == Some(&b'"')).then_some((hashes, 2 + hashes))
+}
+
+impl<'a> CommentStripper<'a> {
+    fn push_spaces(out: &mut String, len: usize) {
+        for _ in 0..len {
+            out.push(' ');
+        }
+    }
+
+    fn step(&mut self, raw: &str, i: usize, out: &mut String) -> usize {
+        let rem = &raw[i..];
+        if self.block_depth > 0 {
+            return self.consume_block_comment(rem, i, out);
+        }
+        if let Some(hashes) = self.raw_hashes {
+            return self.consume_raw_string(rem, i, hashes, out);
+        }
+        if self.in_line {
+            let ch = rem.chars().next().unwrap_or(' ');
+            if ch == '\n' {
+                out.push('\n');
+                self.in_line = false;
+                self.at_bol = true;
+            } else {
+                Self::push_spaces(out, ch.len_utf8());
+            }
+            self.prev_word = false;
+            return i + ch.len_utf8();
+        }
+        if self.in_string {
+            return self.consume_quoted_literal(rem, i, out);
+        }
+        if !self.lc.is_empty() && rem.starts_with(self.lc) && (self.lc != "*" || self.at_bol) {
+            self.in_line = true;
+            self.at_bol = false;
+            self.prev_word = false;
+            Self::push_spaces(out, self.lc.len());
+            return i + self.lc.len();
+        }
+        if !self.bc_open.is_empty() && !self.bc_close.is_empty() && rem.starts_with(self.bc_open) {
+            self.block_depth = 1;
+            self.at_bol = false;
+            self.prev_word = false;
+            Self::push_spaces(out, self.bc_open.len());
+            return i + self.bc_open.len();
+        }
+        if self.lc == "//" && !self.prev_word {
+            if let Some((hashes, adv)) = match_rust_raw_string_open(rem) {
+                self.raw_hashes = Some(hashes);
+                self.at_bol = false;
+                self.prev_word = false;
+                Self::push_spaces(out, adv);
+                return i + adv;
+            }
+        }
+        let ch = rem.chars().next().unwrap_or(' ');
+        if ch == '"' {
+            self.in_string = true;
+        }
+        self.at_bol = ch == '\n' || (self.at_bol && matches!(ch, ' ' | '\t' | '\r'));
+        self.prev_word = ch.is_ascii_alphanumeric() || ch == '_';
+        out.push(ch);
+        i + ch.len_utf8()
+    }
+
+    fn consume_raw_string(&mut self, rem: &str, i: usize, hashes: usize, out: &mut String) -> usize {
+        if let Some(after_q) = rem.strip_prefix('"') {
+            let found = after_q.bytes().take_while(|&b| b == b'#').count();
+            if found >= hashes {
+                let adv = 1 + hashes;
+                Self::push_spaces(out, adv);
+                self.raw_hashes = None;
+                self.at_bol = false;
+                self.prev_word = false;
+                return i + adv;
+            }
+        }
+        let ch = rem.chars().next().unwrap_or(' ');
+        if ch == '\n' {
+            out.push('\n');
+            self.at_bol = true;
+        } else {
+            Self::push_spaces(out, ch.len_utf8());
+            self.at_bol = false;
+        }
+        self.prev_word = false;
+        i + ch.len_utf8()
+    }
+
+    fn consume_block_comment(&mut self, rem: &str, i: usize, out: &mut String) -> usize {
+        if self.bc_open != self.bc_close && rem.starts_with(self.bc_open) {
+            self.block_depth += 1;
+            Self::push_spaces(out, self.bc_open.len());
+            return i + self.bc_open.len();
+        }
+        if rem.starts_with(self.bc_close) {
+            self.block_depth -= 1;
+            Self::push_spaces(out, self.bc_close.len());
+            return i + self.bc_close.len();
+        }
+        let ch = rem.chars().next().unwrap_or(' ');
+        if ch == '\n' {
+            out.push('\n');
+            self.at_bol = true;
+        } else {
+            Self::push_spaces(out, ch.len_utf8());
+        }
+        i + ch.len_utf8()
+    }
+
+    fn consume_quoted_literal(&mut self, rem: &str, i: usize, out: &mut String) -> usize {
+        let mut chars = rem.chars();
+        let ch = chars.next().unwrap_or(' ');
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                if esc == '\n' {
+                    out.push(' ');
+                    out.push('\n');
+                    self.at_bol = true;
+                } else {
+                    Self::push_spaces(out, ch.len_utf8() + esc.len_utf8());
+                    self.at_bol = false;
+                }
+                self.prev_word = false;
+                return i + ch.len_utf8() + esc.len_utf8();
+            }
+        }
+        if ch == '"' {
+            out.push('"');
+            self.in_string = false;
+            self.at_bol = false;
+            self.prev_word = false;
+            return i + 1;
+        }
+        if ch == '\n' {
+            out.push('\n');
+            self.at_bol = true;
+        } else {
+            Self::push_spaces(out, ch.len_utf8());
+            self.at_bol = false;
+        }
+        self.prev_word = false;
+        i + ch.len_utf8()
     }
 }
 
-fn resolve_rule_meta(cap_name: &str, rules: &[DeclarativeRuleSpec]) -> Option<(String, String, String, RuleScope)> {
+pub(crate) fn strip_declarative_comments(
+    raw: &str,
+    line_comment: Option<&str>,
+    block_comment: Option<&[String; 2]>,
+) -> String {
+    let lc = line_comment.unwrap_or("");
+    let (bc_open, bc_close) = block_comment
+        .map(|b| (b[0].as_str(), b[1].as_str()))
+        .unwrap_or(("", ""));
+    if lc.is_empty() && (bc_open.is_empty() || bc_close.is_empty()) {
+        return raw.to_string();
+    }
+    let mut state = CommentStripper {
+        lc,
+        bc_open,
+        bc_close,
+        block_depth: 0,
+        in_line: false,
+        in_string: false,
+        raw_hashes: None,
+        prev_word: false,
+        at_bol: true,
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        i = state.step(raw, i, &mut out);
+    }
+    out
+}
+
+fn collect_text_identifiers(stripped: &str, out: &mut Vec<(usize, String)>) {
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (idx, line) in stripped.lines().enumerate() {
+        let ln = idx + 1;
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !(b.is_ascii_alphabetic() || b == b'_') {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            if seen.insert((ln, tok.to_string())) {
+                out.push((ln, tok.to_string()));
+            }
+        }
+    }
+}
+
+fn build_line_starts(src: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn byte_offset_to_line(line_starts: &[usize], offset: usize) -> usize {
+    match line_starts.binary_search(&offset) {
+        Ok(idx) => idx + 1,
+        Err(idx) => idx.max(1),
+    }
+}
+
+fn match_snippet(src: &str, start: usize, end: usize, line: usize) -> String {
+    if let Some(raw) = src.get(start..end).map(str::trim) {
+        if !raw.is_empty() && !raw.contains('\n') && raw.len() <= 240 {
+            return raw.to_string();
+        }
+    }
+    line_snippet(src, line)
+}
+
+fn rule_meta_from_spec(s: &DeclarativeRuleSpec) -> RuleMeta {
+    RuleMeta {
+        id: s.id.clone(),
+        gate: s.gate.clone(),
+        title: s.title.clone(),
+        scope: s.scope,
+        include_comments: s.include_comments,
+        helper_only: s.helper_only,
+        requires_absent_rule: s.requires_absent_rule.clone(),
+        arg_int_range: s.arg_int_range,
+        requires_enclosing_capture: s.requires_enclosing_capture.clone(),
+        appeasement: s.appeasement,
+    }
+}
+
+fn rule_scope_allows(scope: RuleScope, in_test: bool, path_is_test: bool) -> bool {
+    match scope {
+        RuleScope::NonTest | RuleScope::LoopOrHot => !in_test,
+        RuleScope::TestOnly => in_test || path_is_test,
+        RuleScope::Any => true,
+    }
+}
+
+fn rule_matches_lang(rule: &DeclarativeRuleSpec, lang_id: &str) -> bool {
+    rule.langs.is_empty() || rule.langs.iter().any(|l| l.eq_ignore_ascii_case(lang_id))
+}
+
+fn parse_text_source(
+    source: &str,
+    spec: Option<&DeclarativeLangSpec>,
+    cfg: Option<&TriageConfig>,
+    parsed: &mut ParsedFile,
+) {
+    let lc = spec.and_then(|s| s.line_comment.as_deref());
+    let bc = spec.and_then(|s| s.block_comment.as_ref());
+    let stripped = strip_declarative_comments(source, lc, bc);
+    collect_text_identifiers(&stripped, &mut parsed.identifiers);
+    let Some(rules) = cfg.map(|c| c.rules.as_slice()).filter(|r| !r.is_empty()) else {
+        return;
+    };
+    let path_is_test = is_test_path(&parsed.path)
+        || spec.is_some_and(|s| matches_any_glob(&parsed.path, &s.test_globs));
+    let line_starts = build_line_starts(source);
+    for rule in rules {
+        let Some(pat) = rule.pattern.as_deref() else { continue };
+        if !rule_matches_lang(rule, &parsed.lang_id)
+            || !rule_scope_allows(rule.scope, path_is_test, path_is_test)
+        {
+            continue;
+        }
+        let Ok(re) = Regex::new(pat) else { continue };
+        let haystack = if rule.include_comments { source } else { stripped.as_str() };
+        let meta = rule_meta_from_spec(rule);
+        for m in re.find_iter(haystack) {
+            let line = byte_offset_to_line(&line_starts, m.start());
+            let snip = match_snippet(source, m.start(), m.end(), line);
+            if !snip.is_empty() {
+                record_rule_hit(parsed, &meta, line, snip, false);
+            }
+        }
+    }
+}
+
+fn apply_tier1_pattern_rules(
+    root: Node,
+    src: &str,
+    lang: Lang,
+    rules: &[DeclarativeRuleSpec],
+    parsed: &mut ParsedFile,
+) {
+    let has_pat = rules.iter().any(|r| r.pattern.is_some() && rule_matches_lang(r, &parsed.lang_id));
+    if !has_pat {
+        return;
+    }
+    let file_is_cfg_test = lang == Lang::Rust && rust_file_is_cfg_test(root, src);
+    let path_is_test = is_test_path(&parsed.path);
+    let line_starts = build_line_starts(src);
+    for rule in rules {
+        let Some(pat) = rule.pattern.as_deref() else { continue };
+        if !rule_matches_lang(rule, &parsed.lang_id) {
+            continue;
+        }
+        let Ok(re) = Regex::new(pat) else { continue };
+        let meta = rule_meta_from_spec(rule);
+        for m in re.find_iter(src) {
+            let end_probe = m.end().saturating_sub(1).max(m.start());
+            let node = root.descendant_for_byte_range(m.start(), end_probe);
+            if !meta.include_comments && node.is_some_and(|n| is_inside_comment(Some(n))) {
+                continue;
+            }
+            let in_test = file_is_cfg_test || node.is_some_and(|n| node_in_test_scope(n, lang, src));
+            if !rule_scope_allows(meta.scope, in_test, path_is_test) {
+                continue;
+            }
+            let line = byte_offset_to_line(&line_starts, m.start());
+            let snip = match_snippet(src, m.start(), m.end(), line);
+            if snip.is_empty() {
+                continue;
+            }
+            let in_loop_or_hot = is_line_loop_or_hot(parsed, line);
+            record_rule_hit(parsed, &meta, line, snip, in_loop_or_hot);
+        }
+    }
+}
+
+fn is_line_loop_or_hot(parsed: &ParsedFile, line: usize) -> bool {
+    parsed.loop_ranges.iter().any(|&(s, e)| s <= line && line <= e)
+        || parsed.callables.iter().any(|c| c.has_hot_attr && c.start_line <= line && line <= c.end_line)
+}
+
+// --- Declarative .scm query application ---
+
+struct RuleMeta {
+    id: String,
+    gate: String,
+    title: String,
+    scope: RuleScope,
+    include_comments: bool,
+    helper_only: bool,
+    requires_absent_rule: Option<String>,
+    arg_int_range: Option<[i64; 3]>,
+    requires_enclosing_capture: Option<String>,
+    appeasement: Option<AppeasementKind>,
+}
+
+fn normalize_gate_id(raw: &str) -> String {
+    let up = raw.to_ascii_uppercase();
+    if up.contains('-') {
+        return up;
+    }
+    let split = up.bytes().rposition(|b| !b.is_ascii_digit()).map(|i| i + 1).unwrap_or(0);
+    let (prefix, digits) = up.split_at(split);
+    if prefix.len() >= 2 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if digits.len() == 1 {
+            return format!("{prefix}-0{digits}");
+        }
+        return format!("{prefix}-{digits}");
+    }
+    up
+}
+
+fn resolve_rule_meta(cap_name: &str, rules: &[DeclarativeRuleSpec]) -> Option<RuleMeta> {
     if let Some(rule_id) = cap_name.strip_prefix("rule.") {
         if let Some(s) = rules.iter().find(|r| r.id == rule_id) {
-            return Some((s.id.clone(), s.gate.clone(), s.title.clone(), s.scope));
+            return Some(rule_meta_from_spec(s));
         }
         let gate = rule_id.split_once('.').map(|(p, _)| normalize_gate_id(p)).unwrap_or_else(|| "CG-09".into());
         let scope = if matches!(rule_id, "cg18.hil_open" | "cg18.hil_lock") {
@@ -468,7 +965,27 @@ fn resolve_rule_meta(cap_name: &str, rules: &[DeclarativeRuleSpec]) -> Option<(S
         } else {
             RuleScope::NonTest
         };
-        return Some((rule_id.to_string(), gate, rule_id.to_string(), scope));
+        let (include_comments, helper_only, requires_absent_rule, arg_int_range, requires_enclosing_capture, appeasement) =
+            match rule_id {
+                "cg09.lint_gag" => (true, false, None, None, None, Some(AppeasementKind::LintGag)),
+                "cg09.error_swallow" => (false, false, None, None, None, Some(AppeasementKind::ErrorSwallow)),
+                "cg13.short_poll_wait" => (false, false, None, Some([0, 1, 250]), Some("_wait_fn".into()), None),
+                "cg18.hil_open" => (false, false, Some("cg18.hil_lock".into()), None, None, None),
+                "cg18.hil_lock" => (false, true, None, None, None, None),
+                _ => (false, false, None, None, None, None),
+            };
+        return Some(RuleMeta {
+            id: rule_id.to_string(),
+            gate,
+            title: rule_id.to_string(),
+            scope,
+            include_comments,
+            helper_only,
+            requires_absent_rule,
+            arg_int_range,
+            requires_enclosing_capture,
+            appeasement,
+        });
     }
     let (cg_raw, slug) = cap_name.strip_prefix("gate.")?.split_once('.')?;
     if cg_raw.is_empty() || slug.is_empty() {
@@ -476,21 +993,51 @@ fn resolve_rule_meta(cap_name: &str, rules: &[DeclarativeRuleSpec]) -> Option<(S
     }
     let gate = normalize_gate_id(cg_raw);
     let scope = if gate == "CG-18" { RuleScope::Any } else { RuleScope::NonTest };
-    Some((cap_name.to_string(), gate, format!("Declarative .scm rule ({slug})"), scope))
+    Some(RuleMeta {
+        id: cap_name.to_string(),
+        gate,
+        title: format!("Declarative .scm rule ({slug})"),
+        scope,
+        include_comments: false,
+        helper_only: false,
+        requires_absent_rule: None,
+        arg_int_range: None,
+        requires_enclosing_capture: None,
+        appeasement: None,
+    })
 }
 
-fn collect_wait_callables(root: Node, src: &str, query: &Query, callables: &[CallableNode]) -> BTreeSet<usize> {
+fn collect_enclosing_capture_callables(
+    root: Node,
+    src: &str,
+    query: &Query,
+    callables: &[CallableNode],
+    rules: &[DeclarativeRuleSpec],
+) -> BTreeMap<String, BTreeSet<usize>> {
     let cap_names = query.capture_names();
-    let (mut out, mut cursor) = (BTreeSet::new(), QueryCursor::new());
+    let mut wanted: BTreeSet<&str> = rules
+        .iter()
+        .filter_map(|r| r.requires_enclosing_capture.as_deref())
+        .filter(|name| cap_names.contains(name))
+        .collect();
+    if !rules.iter().any(|r| r.id == "cg13.short_poll_wait") && cap_names.contains(&"_wait_fn") {
+        wanted.insert("_wait_fn");
+    }
+    let mut out: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    if wanted.is_empty() {
+        return out;
+    }
+    let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src.as_bytes());
     while let Some(m) = matches.next() {
         for cap in m.captures {
-            if cap_names.get(cap.index as usize) != Some(&"_wait_fn") {
+            let Some(&cap_name) = cap_names.get(cap.index as usize) else { continue };
+            if !wanted.contains(cap_name) {
                 continue;
             }
             let ln = node_line(cap.node);
             if let Some((idx, _)) = callables.iter().enumerate().find(|(_, c)| c.start_line <= ln && ln <= c.end_line) {
-                out.insert(idx);
+                out.entry(cap_name.to_string()).or_default().insert(idx);
             }
         }
     }
@@ -507,11 +1054,7 @@ fn apply_query_pack(
 ) {
     let file_is_cfg_test = lang == Lang::Rust && rust_file_is_cfg_test(root, src);
     let path_is_test = is_test_path(&parsed.path);
-    let wait_callables = if matches!(lang, Lang::C | Lang::Cpp) {
-        collect_wait_callables(root, src, query, &parsed.callables)
-    } else {
-        BTreeSet::new()
-    };
+    let enclosing_caps = collect_enclosing_capture_callables(root, src, query, &parsed.callables, rules);
     let cap_names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src.as_bytes());
@@ -521,65 +1064,60 @@ fn apply_query_pack(
             if cap_name.starts_with('_') {
                 continue;
             }
-            let Some((rule_id, gate, title, scope)) = resolve_rule_meta(cap_name, rules) else { continue };
+            let Some(meta) = resolve_rule_meta(cap_name, rules) else { continue };
             let node = cap.node;
-            if !(rule_id == "cg09.lint_gag" && is_comment_kind(node.kind())) && is_inside_comment(Some(node)) {
+            if !meta.include_comments && is_inside_comment(Some(node)) {
                 continue;
             }
             let in_test = file_is_cfg_test || node_in_test_scope(node, lang, src);
-            let allowed = match scope {
-                RuleScope::NonTest | RuleScope::LoopOrHot => !in_test,
-                RuleScope::TestOnly => in_test || path_is_test,
-                RuleScope::Any => true,
-            };
-            let line = node_line(node);
-            if !allowed || !passes_precision_filter(&rule_id, node, lang, src, parsed, &wait_callables) {
+            let allowed = rule_scope_allows(meta.scope, in_test, path_is_test);
+            if !allowed || !passes_precision_filter(&meta, node, lang, src, query, parsed, &enclosing_caps) {
                 continue;
             }
+            let line = node_line(node);
             let snip = compact_node_snippet(node, src, line);
             if snip.is_empty() {
                 continue;
             }
-            let in_loop_or_hot = parsed.loop_ranges.iter().any(|&(s, e)| s <= line && line <= e)
-                || parsed.callables.iter().any(|c| c.has_hot_attr && c.start_line <= line && line <= c.end_line);
-            record_rule_hit(parsed, rule_id, gate, title, line, snip, in_loop_or_hot);
+            let in_loop_or_hot = is_line_loop_or_hot(parsed, line);
+            record_rule_hit(parsed, &meta, line, snip, in_loop_or_hot);
         }
     }
 }
 
 fn record_rule_hit(
     parsed: &mut ParsedFile,
-    rule_id: String,
-    gate: String,
-    title: String,
+    meta: &RuleMeta,
     line: usize,
     snip: String,
     in_loop_or_hot: bool,
 ) {
-    if !parsed.rule_hits.iter().any(|h| h.rule_id == rule_id && h.line == line && h.snippet == snip) {
+    if !parsed.rule_hits.iter().any(|h| h.rule_id == meta.id && h.line == line && h.snippet == snip) {
         parsed.rule_hits.push(ScmRuleHit {
-            rule_id: rule_id.clone(), gate, title, line, snippet: snip.clone(), in_loop_or_hot,
+            rule_id: meta.id.clone(),
+            gate: meta.gate.clone(),
+            title: meta.title.clone(),
+            line,
+            snippet: snip.clone(),
+            in_loop_or_hot,
+            helper_only: meta.helper_only,
+            requires_absent_rule: meta.requires_absent_rule.clone(),
+            appeasement: meta.appeasement,
         });
-    }
-    match rule_id.as_str() {
-        "cg09.lint_gag" => push_hit_dedup(&mut parsed.lint_gags, line, snip),
-        "cg09.error_swallow" => push_hit_dedup(&mut parsed.error_swallows, line, snip),
-        "cg18.hil_open" => push_hit_dedup(&mut parsed.hil_open_hits, line, snip),
-        "cg18.hil_lock" => push_hit_dedup(&mut parsed.hil_lock_hits, line, snip),
-        _ => {}
     }
 }
 
 fn passes_precision_filter(
-    rule_id: &str,
+    meta: &RuleMeta,
     node: Node,
     lang: Lang,
     src: &str,
+    query: &Query,
     parsed: &ParsedFile,
-    wait_callables: &BTreeSet<usize>,
+    enclosing_caps: &BTreeMap<String, BTreeSet<usize>>,
 ) -> bool {
     let is_c = matches!(lang, Lang::C | Lang::Cpp);
-    match rule_id {
+    let ast_ok = match meta.id.as_str() {
         "cg09.error_swallow" if is_c && node.kind() == "cast_expression" => {
             node.child_by_field_name("value").is_some_and(|v| unwrap_c_parens(v).kind() == "call_expression")
         }
@@ -593,30 +1131,50 @@ fn passes_precision_filter(
         "cg07.unversioned_dirty" if lang == Lang::Rust && node.kind() == "field_declaration" => {
             node.child_by_field_name("name").is_some_and(|n| is_dirty_busy_ident(node_text(n, src)))
         }
-        "cg13.short_poll_wait" => filter_short_poll_wait(node, is_c, src, parsed, wait_callables),
         _ => true,
+    };
+    if !ast_ok {
+        return false;
     }
+    if let Some(range) = meta.arg_int_range {
+        if !check_arg_int_range(node, is_c, src, range) {
+            return false;
+        }
+    }
+    if let Some(req_cap) = meta.requires_enclosing_capture.as_deref() {
+        if query.capture_names().contains(&req_cap) {
+            let ln = node_line(node);
+            let inside = enclosing_caps.get(req_cap).is_some_and(|set| {
+                parsed.callables.iter().enumerate().any(|(i, c)| set.contains(&i) && c.start_line <= ln && ln <= c.end_line)
+            });
+            if !inside {
+                return false;
+            }
+        }
+    }
+    true
 }
 
-fn filter_short_poll_wait(
-    node: Node,
-    is_c: bool,
-    src: &str,
-    parsed: &ParsedFile,
-    wait_callables: &BTreeSet<usize>,
-) -> bool {
-    let Some(first) = node.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else {
+fn check_arg_int_range(node: Node, is_c: bool, src: &str, range: [i64; 3]) -> bool {
+    let [arg_idx, min_val, max_val] = range;
+    if arg_idx < 0 {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
         return false;
     };
-    let Ok(ms) = eval_int_expr(node_text(first, src), is_c) else { return false };
-    if !(1..=250).contains(&ms) {
+    let mut cursor = args.walk();
+    let Some(arg) = args
+        .named_children(&mut cursor)
+        .filter(|x| !is_comment_kind(x.kind()))
+        .nth(arg_idx as usize)
+    else {
         return false;
-    }
-    if !is_c {
-        return rust_call_arg_count(node) == 1;
-    }
-    let ln = node_line(node);
-    parsed.callables.iter().enumerate().any(|(i, c)| wait_callables.contains(&i) && c.start_line <= ln && ln <= c.end_line)
+    };
+    let Ok(val) = eval_int_expr(node_text(arg, src), is_c) else {
+        return false;
+    };
+    (i128::from(min_val)..=i128::from(max_val)).contains(&val)
 }
 
 fn rust_file_is_cfg_test(root: Node, src: &str) -> bool {

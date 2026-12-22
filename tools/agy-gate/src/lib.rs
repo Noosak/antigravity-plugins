@@ -1,3 +1,4 @@
+pub mod config_spi;
 pub mod cst;
 pub mod dag_z3;
 pub mod formal;

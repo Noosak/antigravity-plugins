@@ -1,9 +1,13 @@
-use crate::cst::{find_lifecycle_counterparts_dir, is_test_path, normalize_slashes};
+use crate::cst::{
+    find_lifecycle_counterparts_dir, is_test_path, matches_any_glob, normalize_slashes,
+    strip_declarative_comments,
+};
 use crate::types::{
-    AppeasementDelta, AppeasementKind, CoupledPeer, LifecyclePairHint, LocalAgyConfig, Lang,
-    ParsedFile, RopeContext, TriageConfig, WeightedRoute,
+    AppeasementDelta, AppeasementKind, ContractGrammarSpec, CoupledPeer, FieldAccess, Lang,
+    LifecyclePairHint, LocalAgyConfig, ParsedFile, RopeContext, TriageConfig, WeightedRoute,
 };
 use globset::Glob;
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -368,45 +372,154 @@ fn detect_test_weakening(
     deltas
 }
 
+const TLC_CFG_ANCHOR_KEYWORDS: &[&str] = &[
+    "SPECIFICATION", "INIT", "NEXT", "INVARIANT", "INVARIANTS",
+    "PROPERTY", "PROPERTIES", "CHECK_DEADLOCK",
+];
+
+fn path_ext_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn is_tlc_cfg_contract(rel_path: &str, raw: Option<&str>) -> bool {
+    let norm = normalize_slashes(rel_path).to_ascii_lowercase();
+    if path_ext_lower(&norm) != "cfg" {
+        return false;
+    }
+    let seg_count = norm.split('/').count();
+    if seg_count > 1
+        && norm
+            .split('/')
+            .take(seg_count - 1)
+            .any(|seg| matches!(seg, "formal" | "specs" | "tla"))
+    {
+        return true;
+    }
+    let Some(text) = raw else {
+        return false;
+    };
+    strip_tla_comments(text).lines().any(|line| {
+        let trimmed = line.trim_start();
+        TLC_CFG_ANCHOR_KEYWORDS.iter().any(|kw| {
+            trimmed
+                .strip_prefix(kw)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+    })
+}
+
+fn contract_grammar_matches(g: &ContractGrammarSpec, norm: &str, raw: Option<&str>) -> bool {
+    let ext = path_ext_lower(norm);
+    let ext_hit = !ext.is_empty()
+        && g.extensions.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext));
+    let glob_hit = matches_any_glob(norm, &g.globs);
+    if !ext_hit && !glob_hit {
+        return false;
+    }
+    let Some(guard) = g.content_guard_regex.as_deref() else {
+        return true;
+    };
+    let Some(text) = raw else {
+        return false;
+    };
+    let clean = strip_declarative_comments(text, g.line_comment.as_deref(), g.block_comment.as_ref());
+    Regex::new(guard).is_ok_and(|re| re.is_match(&clean))
+}
+
+pub fn is_contract_file(rel_path: &str, raw: Option<&str>, grammars: &[ContractGrammarSpec]) -> bool {
+    let norm = normalize_slashes(rel_path);
+    let ext = path_ext_lower(&norm);
+    if matches!(ext.as_str(), "tla" | "smt2") || is_tlc_cfg_contract(&norm, raw) {
+        return true;
+    }
+    grammars.iter().any(|g| contract_grammar_matches(g, &norm, raw))
+}
+
+fn appeasement_kind_tag(kind: AppeasementKind) -> u8 {
+    match kind {
+        AppeasementKind::LintGag => 0,
+        AppeasementKind::ErrorSwallow => 1,
+        AppeasementKind::AssertionWeakening => 2,
+        AppeasementKind::ShallowSplit => 3,
+    }
+}
+
+fn collect_appeasement_hits(parsed: Option<&ParsedFile>, kind: AppeasementKind) -> Vec<(usize, String)> {
+    let Some(p) = parsed else {
+        return Vec::new();
+    };
+    p.rule_hits
+        .iter()
+        .filter(|h| h.appeasement.is_some_and(|k| appeasement_kind_tag(k) == appeasement_kind_tag(kind)))
+        .map(|h| (h.line, h.snippet.clone()))
+        .collect()
+}
+
 pub fn detect_appeasements(
     before: Option<&ParsedFile>,
     after: &ParsedFile,
     before_raw: Option<&str>,
     after_raw: &str,
 ) -> Vec<AppeasementDelta> {
-    let bef_gags = before.map(|b| b.lint_gags.as_slice()).unwrap_or(&[]);
+    detect_appeasements_with_grammars(before, after, before_raw, after_raw, &[])
+}
+
+fn detect_appeasements_with_grammars(
+    before: Option<&ParsedFile>,
+    after: &ParsedFile,
+    before_raw: Option<&str>,
+    after_raw: &str,
+    grammars: &[ContractGrammarSpec],
+) -> Vec<AppeasementDelta> {
+    let bef_gags = collect_appeasement_hits(before, AppeasementKind::LintGag);
+    let aft_gags = collect_appeasement_hits(Some(after), AppeasementKind::LintGag);
     let mut deltas = diff_multiset_hits(
-        bef_gags,
-        &after.lint_gags,
+        &bef_gags,
+        &aft_gags,
         &after.path,
         AppeasementKind::LintGag,
         "new lint suppression",
         |_| false,
     );
     if !is_test_path(&after.path) {
-        let bef_sw = before.map(|b| b.error_swallows.as_slice()).unwrap_or(&[]);
+        let bef_sw = collect_appeasement_hits(before, AppeasementKind::ErrorSwallow);
+        let aft_sw = collect_appeasement_hits(Some(after), AppeasementKind::ErrorSwallow);
         deltas.extend(diff_multiset_hits(
-            bef_sw,
-            &after.error_swallows,
+            &bef_sw,
+            &aft_sw,
             &after.path,
             AppeasementKind::ErrorSwallow,
             "new error swallow",
             is_best_effort_cleanup,
         ));
     }
-    let ext = Path::new(&after.path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(ext.as_str(), "tla" | "cfg" | "smt2") {
-        deltas.extend(detect_formal_contract_weakening(
+    for (kind, label) in [
+        (AppeasementKind::AssertionWeakening, "new assertion weakening"),
+        (AppeasementKind::ShallowSplit, "new shallow split"),
+    ] {
+        let bef_k = collect_appeasement_hits(before, kind);
+        let aft_k = collect_appeasement_hits(Some(after), kind);
+        deltas.extend(diff_multiset_hits(&bef_k, &aft_k, &after.path, kind, label, |_| false));
+    }
+    let ext = path_ext_lower(&after.path);
+    let raw_hint = before_raw.or(Some(after_raw));
+    let is_builtin_contract = matches!(ext.as_str(), "tla" | "smt2") || is_tlc_cfg_contract(&after.path, raw_hint);
+    if is_contract_file(&after.path, raw_hint, grammars) {
+        deltas.extend(detect_formal_contract_weakening_with_config(
             &after.path,
             before_raw,
             Some(after_raw),
+            grammars,
         ));
-    } else if let Some(bef) = before {
-        deltas.extend(detect_test_weakening(bef, after, before_raw, after_raw));
+    }
+    if !is_builtin_contract {
+        if let Some(bef) = before {
+            deltas.extend(detect_test_weakening(bef, after, before_raw, after_raw));
+        }
     }
     deltas
 }
@@ -625,15 +738,18 @@ pub fn find_coupled_field_peers(
     find_coupled_field_peers_weighted(changed, added_lines, neighbors, 0.5)
 }
 
-fn find_coupled_field_peers_weighted(
-    changed: &ParsedFile,
+type NeighborFieldIndex<'a> =
+    BTreeMap<(&'static str, &'a str, &'a str), Vec<(&'a ParsedFile, &'a FieldAccess)>>;
+
+fn query_coupled_field_peers<'a>(
+    changed: &'a ParsedFile,
     added_lines: &BTreeSet<usize>,
-    neighbors: &[ParsedFile],
+    index: &FieldOwnerIndex<'a>,
+    nb_by_key: &NeighborFieldIndex<'a>,
     gamma: f64,
 ) -> Vec<CoupledPeer> {
-    let index = FieldOwnerIndex::build(std::iter::once(changed).chain(neighbors.iter()));
     let fam_changed = changed.lang.namespace_family();
-    let touched: BTreeSet<(&'static str, &str, &str)> = changed
+    let touched: BTreeSet<(&'static str, &'a str, &'a str)> = changed
         .field_accesses
         .iter()
         .filter(|acc| added_lines.contains(&acc.line))
@@ -654,18 +770,11 @@ fn find_coupled_field_peers_weighted(
 
     let mut seen = BTreeSet::new();
     let mut peers = Vec::new();
-    for nb in neighbors {
-        let nb_fam = nb.lang.namespace_family();
-        if nb_fam != fam_changed {
+    for key in touched {
+        let Some(bucket) = nb_by_key.get(&key) else {
             continue;
-        }
-        for acc in &nb.field_accesses {
-            let Some(owner) = index.resolve(nb_fam, acc.receiver_type.as_deref(), &acc.field) else {
-                continue;
-            };
-            if !touched.contains(&(nb_fam, owner, acc.field.as_str())) {
-                continue;
-            }
+        };
+        for &(nb, acc) in bucket {
             if nb.path == changed.path && changed_positions.contains(&(acc.field.as_str(), acc.line)) {
                 continue;
             }
@@ -673,12 +782,12 @@ fn find_coupled_field_peers_weighted(
                 .enclosing_callable
                 .clone()
                 .unwrap_or_else(|| "<module>".to_string());
-            let key = (nb.path.clone(), callable.clone(), owner.to_string(), acc.field.clone());
-            if seen.insert(key) {
+            let dkey = (nb.path.clone(), callable.clone(), key.1.to_string(), acc.field.clone());
+            if seen.insert(dkey) {
                 peers.push(CoupledPeer {
                     file: nb.path.clone(),
                     callable,
-                    owner_type: owner.to_string(),
+                    owner_type: key.1.to_string(),
                     field: acc.field.clone(),
                     line: acc.line,
                     is_write: acc.is_write,
@@ -688,6 +797,36 @@ fn find_coupled_field_peers_weighted(
         }
     }
     peers
+}
+
+fn build_neighbor_field_index<'a>(
+    neighbors: &'a [ParsedFile],
+    index: &FieldOwnerIndex<'a>,
+) -> NeighborFieldIndex<'a> {
+    let mut nb_by_key: NeighborFieldIndex<'a> = BTreeMap::new();
+    for nb in neighbors {
+        let nb_fam = nb.lang.namespace_family();
+        for acc in &nb.field_accesses {
+            if let Some(owner) = index.resolve(nb_fam, acc.receiver_type.as_deref(), &acc.field) {
+                nb_by_key
+                    .entry((nb_fam, owner, acc.field.as_str()))
+                    .or_default()
+                    .push((nb, acc));
+            }
+        }
+    }
+    nb_by_key
+}
+
+fn find_coupled_field_peers_weighted(
+    changed: &ParsedFile,
+    added_lines: &BTreeSet<usize>,
+    neighbors: &[ParsedFile],
+    gamma: f64,
+) -> Vec<CoupledPeer> {
+    let index = FieldOwnerIndex::build(std::iter::once(changed).chain(neighbors.iter()));
+    let nb_by_key = build_neighbor_field_index(neighbors, &index);
+    query_coupled_field_peers(changed, added_lines, &index, &nb_by_key, gamma)
 }
 
 fn collect_hop2_callers(
@@ -961,45 +1100,115 @@ fn check_cfg_weakening(norm: &str, braw: &str, araw: &str, deleted: bool) -> Vec
     deltas
 }
 
+fn check_grammar_weakening(
+    norm: &str,
+    braw: &str,
+    araw: &str,
+    deleted: bool,
+    g: &ContractGrammarSpec,
+) -> Vec<AppeasementDelta> {
+    let b_clean = strip_declarative_comments(braw, g.line_comment.as_deref(), g.block_comment.as_ref());
+    let a_clean = strip_declarative_comments(araw, g.line_comment.as_deref(), g.block_comment.as_ref());
+    let mut deltas = Vec::new();
+    for pat in &g.min_count_patterns {
+        let Ok(re) = Regex::new(&pat.regex) else { continue };
+        let (bc, ac) = (re.find_iter(&b_clean).count(), re.find_iter(&a_clean).count());
+        if ac < bc {
+            let detail = if deleted {
+                format!("{} deleted/emptied ({} {bc} -> 0)", g.id, pat.label)
+            } else {
+                format!("{} {} count decreased: {bc} -> {ac}", g.id, pat.label)
+            };
+            deltas.push(AppeasementDelta {
+                kind: AppeasementKind::AssertionWeakening,
+                file: norm.to_string(),
+                line: 1,
+                detail,
+            });
+        }
+    }
+    for pat in &g.max_count_patterns {
+        let Ok(re) = Regex::new(&pat.regex) else { continue };
+        let (bc, ac) = (re.find_iter(&b_clean).count(), re.find_iter(&a_clean).count());
+        if ac > bc {
+            deltas.push(AppeasementDelta {
+                kind: AppeasementKind::AssertionWeakening,
+                file: norm.to_string(),
+                line: 1,
+                detail: format!("{} {} count increased: {bc} -> {ac}", g.id, pat.label),
+            });
+        }
+    }
+    for pat in &g.forbid_added_patterns {
+        let Ok(re) = Regex::new(&pat.regex) else { continue };
+        let (bc, ac) = (re.find_iter(&b_clean).count(), re.find_iter(&a_clean).count());
+        if ac > bc {
+            deltas.push(AppeasementDelta {
+                kind: AppeasementKind::AssertionWeakening,
+                file: norm.to_string(),
+                line: 1,
+                detail: format!("{} forbidden {} added: {bc} -> {ac}", g.id, pat.label),
+            });
+        }
+    }
+    deltas
+}
+
 pub fn detect_formal_contract_weakening(
     rel_path: &str,
     before_raw: Option<&str>,
     after_raw: Option<&str>,
 ) -> Vec<AppeasementDelta> {
+    detect_formal_contract_weakening_with_config(rel_path, before_raw, after_raw, &[])
+}
+
+pub fn detect_formal_contract_weakening_with_config(
+    rel_path: &str,
+    before_raw: Option<&str>,
+    after_raw: Option<&str>,
+    grammars: &[ContractGrammarSpec],
+) -> Vec<AppeasementDelta> {
     let Some(braw) = before_raw else {
         return Vec::new();
     };
     let norm = normalize_slashes(rel_path);
-    let ext = Path::new(&norm)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = path_ext_lower(&norm);
     let deleted = after_raw.is_none_or(|s| s.trim().is_empty());
     let araw = if deleted { "" } else { after_raw.unwrap_or("") };
 
-    match ext.as_str() {
+    let mut deltas = match ext.as_str() {
         "tla" => check_tla_weakening(&norm, braw, araw, deleted),
-        "cfg" => check_cfg_weakening(&norm, braw, araw, deleted),
+        "cfg" if is_tlc_cfg_contract(&norm, Some(braw)) || is_tlc_cfg_contract(&norm, after_raw) => {
+            check_cfg_weakening(&norm, braw, araw, deleted)
+        }
         "smt2" => {
             let (bc, ac) = (count_smt2_asserts(braw), count_smt2_asserts(araw));
             if ac >= bc {
-                return Vec::new();
-            }
-            let detail = if deleted {
-                format!("SMT2 contract deleted/emptied ((assert ...) {bc} -> 0)")
+                Vec::new()
             } else {
-                format!("SMT2 (assert ...) count decreased: {bc} -> {ac}")
-            };
-            vec![AppeasementDelta {
-                kind: AppeasementKind::AssertionWeakening,
-                file: norm,
-                line: 1,
-                detail,
-            }]
+                let detail = if deleted {
+                    format!("SMT2 contract deleted/emptied ((assert ...) {bc} -> 0)")
+                } else {
+                    format!("SMT2 (assert ...) count decreased: {bc} -> {ac}")
+                };
+                vec![AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm.clone(),
+                    line: 1,
+                    detail,
+                }]
+            }
         }
         _ => Vec::new(),
+    };
+    for g in grammars {
+        if contract_grammar_matches(g, &norm, Some(braw))
+            || (!deleted && contract_grammar_matches(g, &norm, Some(araw)))
+        {
+            deltas.extend(check_grammar_weakening(&norm, braw, araw, deleted, g));
+        }
     }
+    deltas
 }
 
 pub fn build_rope_context(
@@ -1027,6 +1236,14 @@ pub fn build_rope_context_with_config(
     cfg: &TriageConfig,
 ) -> RopeContext {
     let gamma = cfg.thresholds.rope_decay_gamma;
+    let field_index = FieldOwnerIndex::build(
+        changed_pairs
+            .iter()
+            .map(|(_, after, ..)| after)
+            .chain(neighbor_files.iter()),
+    );
+    let nb_by_key = build_neighbor_field_index(neighbor_files, &field_index);
+
     let mut appeasements = Vec::new();
     let mut field_peers = Vec::new();
     let mut lifecycle_pairs = Vec::new();
@@ -1035,14 +1252,15 @@ pub fn build_rope_context_with_config(
     let mut after_files = Vec::new();
 
     for (before, after, before_raw, after_raw, added_lines) in changed_pairs {
-        appeasements.extend(detect_appeasements(
+        appeasements.extend(detect_appeasements_with_grammars(
             before.as_ref(),
             after,
             before_raw.as_deref(),
             after_raw,
+            &cfg.contract_grammars,
         ));
         lifecycle_pairs.extend(find_lifecycle_pairs_with_config(after, added_lines, &cfg.lifecycle_pairs));
-        field_peers.extend(find_coupled_field_peers_weighted(after, added_lines, neighbor_files, gamma));
+        field_peers.extend(query_coupled_field_peers(after, added_lines, &field_index, &nb_by_key, gamma));
         changed_paths.push(after.path.clone());
         if let Some(bef) = before {
             before_files.push(bef.clone());
