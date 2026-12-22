@@ -1,7 +1,7 @@
 use crate::cst::{find_lifecycle_counterpart_name, is_test_path, normalize_slashes};
 use crate::types::{
-    AppeasementDelta, AppeasementKind, CoupledPeer, LifecyclePairHint, LocalAgyConfig, ParsedFile,
-    RopeContext, WeightedRoute,
+    AppeasementDelta, AppeasementKind, CoupledPeer, Lang, LifecyclePairHint, LocalAgyConfig,
+    ParsedFile, RopeContext, WeightedRoute,
 };
 use globset::Glob;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,30 +11,243 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn count_tla_invariants(raw: &str) -> usize {
-    raw.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            if let Some(rest) = t.strip_prefix("INVARIANT") {
-                rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())
-            } else {
-                false
+fn strip_tla_comments(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
             }
-        })
-        .count()
+            if b == b'"' {
+                in_string = false;
+            }
+            out.push(if b == b'\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if bytes[i] == b'(' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b')' {
+                block_depth -= 1;
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn count_tla_spec_contracts(raw: &str) -> (usize, usize) {
+    let stripped = strip_tla_comments(raw);
+    let mut invariants = 0usize;
+    let mut theorems = 0usize;
+    for line in stripped.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("INVARIANT") {
+            if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+                invariants += 1;
+            }
+        } else if let Some(rest) = t.strip_prefix("THEOREM") {
+            if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+                theorems += 1;
+            }
+        }
+    }
+    (invariants, theorems)
+}
+
+fn is_tlc_cfg_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "SPECIFICATION"
+            | "INIT"
+            | "NEXT"
+            | "CONSTRAINT"
+            | "CONSTRAINTS"
+            | "ACTION_CONSTRAINT"
+            | "ACTION_CONSTRAINTS"
+            | "SYMMETRY"
+            | "VIEW"
+            | "CHECK_DEADLOCK"
+            | "CONSTANTS"
+            | "CONSTANT"
+            | "ALIAS"
+            | "POSTCONDITION"
+            | "PROPERTY"
+            | "PROPERTIES"
+            | "INVARIANT"
+            | "INVARIANTS"
+    )
+}
+
+fn count_tla_cfg_contracts(raw: &str) -> (usize, usize) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Invariant,
+        Property,
+    }
+    let stripped = strip_tla_comments(raw);
+    let mut section = Section::None;
+    let mut invariants = 0usize;
+    let mut properties = 0usize;
+    for tok in stripped.split_whitespace() {
+        match tok {
+            "INVARIANT" | "INVARIANTS" => section = Section::Invariant,
+            "PROPERTY" | "PROPERTIES" => section = Section::Property,
+            _ if is_tlc_cfg_keyword(tok) => section = Section::None,
+            _ => match section {
+                Section::Invariant => invariants += 1,
+                Section::Property => properties += 1,
+                Section::None => {}
+            },
+        }
+    }
+    (invariants, properties)
+}
+
+fn strip_smt2_comments_and_strings(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut in_pipe_sym = false;
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        if in_pipe_sym {
+            if bytes[i] == b'|' {
+                in_pipe_sym = false;
+            }
+            out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b';' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                in_string = true;
+                out.push(' ');
+                i += 1;
+            }
+            b'|' => {
+                in_pipe_sym = true;
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn is_smt2_sym_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'~'
+                | b'!'
+                | b'@'
+                | b'$'
+                | b'%'
+                | b'^'
+                | b'&'
+                | b'*'
+                | b'+'
+                | b'='
+                | b'<'
+                | b'>'
+                | b'.'
+                | b'?'
+                | b'/'
+                | b'-'
+        )
 }
 
 fn count_smt2_asserts(raw: &str) -> usize {
-    raw.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            if let Some(rest) = t.strip_prefix("(assert") {
-                rest.starts_with(|c: char| c.is_whitespace())
-            } else {
-                false
+    let cleaned = strip_smt2_comments_and_strings(raw);
+    let bytes = cleaned.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
             }
-        })
-        .count()
+            if bytes[j..].starts_with(b"assert") {
+                let after = j + 6;
+                if after >= bytes.len() || !is_smt2_sym_char(bytes[after]) {
+                    count += 1;
+                    i = after;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 fn count_token_occurrences(raw: &str, token: &str) -> usize {
@@ -97,39 +310,19 @@ pub fn detect_appeasements(
         }
     }
 
-    // 3. AssertionWeakening: test/assertion drop or assert_eq! -> is_ok()/assert!, plus .tla/.smt2.
+    // 3. AssertionWeakening: test/assertion drop or assert_eq! -> is_ok()/assert!, plus .tla/.cfg/.smt2.
     let ext = Path::new(&after.path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if ext == "tla" {
-        if let Some(braw) = before_raw {
-            let bc = count_tla_invariants(braw);
-            let ac = count_tla_invariants(after_raw);
-            if ac < bc {
-                deltas.push(AppeasementDelta {
-                    kind: AppeasementKind::AssertionWeakening,
-                    file: after.path.clone(),
-                    line: 1,
-                    detail: format!("TLA+ INVARIANT count decreased: {bc} -> {ac}"),
-                });
-            }
-        }
-    } else if ext == "smt2" {
-        if let Some(braw) = before_raw {
-            let bc = count_smt2_asserts(braw);
-            let ac = count_smt2_asserts(after_raw);
-            if ac < bc {
-                deltas.push(AppeasementDelta {
-                    kind: AppeasementKind::AssertionWeakening,
-                    file: after.path.clone(),
-                    line: 1,
-                    detail: format!("SMT2 (assert ...) count decreased: {bc} -> {ac}"),
-                });
-            }
-        }
+    if matches!(ext.as_str(), "tla" | "cfg" | "smt2") {
+        deltas.extend(detect_formal_contract_weakening(
+            &after.path,
+            before_raw,
+            Some(after_raw),
+        ));
     } else if let Some(bef) = before {
         let is_test_relevant = is_test_path(&after.path)
             || bef.test_fn_count > 0
@@ -160,8 +353,8 @@ pub fn detect_appeasements(
                 });
             }
             if let Some(braw) = before_raw {
-                let b_eq = count_token_occurrences(braw, "assert_eq!");
-                let a_eq = count_token_occurrences(after_raw, "assert_eq!");
+                let b_eq = bef.eq_assertion_count;
+                let a_eq = after.eq_assertion_count;
                 let b_ok = count_token_occurrences(braw, "is_ok()");
                 let a_ok = count_token_occurrences(after_raw, "is_ok()");
                 let b_as = count_token_occurrences(braw, "assert!(");
@@ -183,37 +376,72 @@ pub fn detect_appeasements(
     deltas
 }
 
+fn parent_dir_key(path: &str) -> String {
+    let norm = normalize_slashes(path);
+    match norm.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => String::new(),
+    }
+}
+
 pub fn detect_shallow_split_appeasement(
     new_sibling_files: &[String],
     before_files: &[ParsedFile],
     after_files: &[ParsedFile],
 ) -> Vec<AppeasementDelta> {
-    if new_sibling_files.is_empty() {
+    detect_shallow_split_appeasement_with_arity(new_sibling_files, before_files, after_files, 8)
+}
+
+pub fn detect_shallow_split_appeasement_with_arity(
+    new_sibling_files: &[String],
+    before_files: &[ParsedFile],
+    after_files: &[ParsedFile],
+    max_arity: usize,
+) -> Vec<AppeasementDelta> {
+    let before_dirs: BTreeSet<String> = before_files
+        .iter()
+        .filter(|f| !is_test_path(&f.path))
+        .map(|f| parent_dir_key(&f.path))
+        .collect();
+    let real_siblings: Vec<String> = new_sibling_files
+        .iter()
+        .filter(|p| {
+            Lang::from_path(Path::new(p.as_str())).is_some()
+                && !is_test_path(p)
+                && before_dirs.contains(&parent_dir_key(p))
+        })
+        .cloned()
+        .collect();
+    if real_siblings.is_empty() {
         return Vec::new();
     }
     let before_pub_super: usize = before_files
         .iter()
+        .filter(|f| !is_test_path(&f.path))
         .flat_map(|f| f.types.iter())
         .map(|t| t.pub_super_fields)
         .sum();
     let after_pub_super: usize = after_files
         .iter()
+        .filter(|f| !is_test_path(&f.path))
         .flat_map(|f| f.types.iter())
         .map(|t| t.pub_super_fields)
         .sum();
     let before_high_arity: usize = before_files
         .iter()
+        .filter(|f| !is_test_path(&f.path))
         .flat_map(|f| f.callables.iter())
-        .filter(|c| c.param_count >= 8)
+        .filter(|c| !c.is_test && c.param_count >= max_arity)
         .count();
     let after_high_arity: usize = after_files
         .iter()
+        .filter(|f| !is_test_path(&f.path))
         .flat_map(|f| f.callables.iter())
-        .filter(|c| c.param_count >= 8)
+        .filter(|c| !c.is_test && c.param_count >= max_arity)
         .count();
 
     let mut deltas = Vec::new();
-    let file = normalize_slashes(&new_sibling_files[0]);
+    let file = normalize_slashes(&real_siblings[0]);
     if after_pub_super > before_pub_super {
         deltas.push(AppeasementDelta {
             kind: AppeasementKind::ShallowSplit,
@@ -230,7 +458,7 @@ pub fn detect_shallow_split_appeasement(
             file,
             line: 1,
             detail: format!(
-                "new sibling file(s) added while >=8-param callables increased: {before_high_arity} -> {after_high_arity}"
+                "new sibling file(s) added while >={max_arity}-param callables increased: {before_high_arity} -> {after_high_arity}"
             ),
         });
     }
@@ -473,6 +701,103 @@ pub type ChangedFilePair = (
     String,
     BTreeSet<usize>,
 );
+
+pub fn detect_formal_contract_weakening(
+    rel_path: &str,
+    before_raw: Option<&str>,
+    after_raw: Option<&str>,
+) -> Vec<AppeasementDelta> {
+    let Some(braw) = before_raw else {
+        return Vec::new();
+    };
+    let norm = normalize_slashes(rel_path);
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let deleted = after_raw.is_none_or(|s| s.trim().is_empty());
+    let araw = if deleted { "" } else { after_raw.unwrap_or("") };
+    let mut deltas = Vec::new();
+
+    match ext.as_str() {
+        "tla" => {
+            let (bi, bt) = count_tla_spec_contracts(braw);
+            let (ai, at) = count_tla_spec_contracts(araw);
+            if ai < bi {
+                deltas.push(AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm.clone(),
+                    line: 1,
+                    detail: if deleted {
+                        format!("TLA+ spec deleted/emptied (INVARIANT {bi} -> 0)")
+                    } else {
+                        format!("TLA+ INVARIANT count decreased: {bi} -> {ai}")
+                    },
+                });
+            }
+            if at < bt {
+                deltas.push(AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm,
+                    line: 1,
+                    detail: if deleted {
+                        format!("TLA+ spec deleted/emptied (THEOREM {bt} -> 0)")
+                    } else {
+                        format!("TLA+ THEOREM count decreased: {bt} -> {at}")
+                    },
+                });
+            }
+        }
+        "cfg" => {
+            let (bi, bp) = count_tla_cfg_contracts(braw);
+            let (ai, ap) = count_tla_cfg_contracts(araw);
+            if ai < bi {
+                deltas.push(AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm.clone(),
+                    line: 1,
+                    detail: if deleted {
+                        format!("TLC cfg deleted/emptied (INVARIANT {bi} -> 0)")
+                    } else {
+                        format!("TLC cfg INVARIANT count decreased: {bi} -> {ai}")
+                    },
+                });
+            }
+            if ap < bp {
+                deltas.push(AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm,
+                    line: 1,
+                    detail: if deleted {
+                        format!("TLC cfg deleted/emptied (PROPERTY {bp} -> 0)")
+                    } else {
+                        format!("TLC cfg PROPERTY count decreased: {bp} -> {ap}")
+                    },
+                });
+            }
+        }
+        "smt2" => {
+            let bc = count_smt2_asserts(braw);
+            let ac = count_smt2_asserts(araw);
+            if ac < bc {
+                deltas.push(AppeasementDelta {
+                    kind: AppeasementKind::AssertionWeakening,
+                    file: norm,
+                    line: 1,
+                    detail: if deleted {
+                        format!("SMT2 contract deleted/emptied ((assert ...) {bc} -> 0)")
+                    } else {
+                        format!("SMT2 (assert ...) count decreased: {bc} -> {ac}")
+                    },
+                });
+            }
+        }
+        _ => {}
+    }
+
+    deltas
+}
 
 pub fn build_rope_context(
     repo_root: &Path,

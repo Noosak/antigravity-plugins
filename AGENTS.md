@@ -17,8 +17,9 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
   in that child repository.
 - Verify, commit under the `Noosak` noreply identity without skipping hooks, and
   push `origin/main` in each modified child before updating superproject gitlinks.
-- Run `python -B scripts/manage_submodules.py sync-pointers` at the root, run triage
-  in a separate command, commit cleanly, and push `origin/main`.
+- Run `./bin/agy-gate-run plugin-sync sync-pointers` (or
+  `bin\agy-gate-run.cmd` on Windows) at the root, run triage in a separate
+  command, commit cleanly, and push `origin/main`.
 - Never record an unpushed child SHA in the superproject.
 
 ## Five Stage-1 Foundation Pillars
@@ -47,18 +48,26 @@ Third-party Marketplace plugins and machine-local plugins stay ignored by `.giti
 
 ## Self-Maintenance and Self-Update Lifecycle
 
-- **Immutable dual-OS launcher cache**: `bin/agy-gate-run` keys compiled binaries by
-  `.src_hash` so Windows and POSIX hosts rebuild automatically when `tools/agy-gate`
-  sources change.
-- **Pre-commit query and canary self-check**: Superproject commits compile all
-  `config/queries/*.scm` files and run paired positive and benign controls in
-  `config/canaries/core_gates.toml` to keep 100% recall and zero false positives.
+- **Immutable dual-OS launcher cache**: `bin/agy-gate-run` and
+  `bin/agy-gate-run.cmd` key compiled binaries by `.src_hash` so Windows and
+  POSIX hosts rebuild automatically when `tools/agy-gate` sources change.
+  Run `self-sync --update-hash` after engine edits so `.src_hash` updates only
+  after the release build and binary install succeed.
+- **Pre-commit query and canary self-check**: Superproject commits run
+  `plugin-verify --superproject` to compile all `config/queries/*.scm` files
+  and run paired positive and benign controls in `config/canaries/core_gates.toml`.
+  This keeps 100% recall and zero false positives across engine changes.
+- **Transition verifier shim**: `scripts/_plugin_verifier.py` is a thin
+  forwarding shim kept strictly until Stage 2 migrates child
+  `.githooks/pre-commit` hooks to invoke `agy-gate-run` directly.
 - **Four-way post-mortem intake valve**: Route every new lesson to its owning home
   instead of appending clauses to existing bullets.
-  1. Put static syntax and diff checks into `tools/agy-gate` and `.scm` queries.
-  2. Put layer ranks, anchors, and proofs into declarative `.toml`, `.smt2`, or `.tla` files.
-  3. Put external spec and errata pointers into `global-skill-router/kb_providers.json`.
-  4. Put semantic judgment and stop boundaries into on-demand `SKILL.md` files.
+  1. Put target-specific routes and exemptions into `workspace .agy.toml`.
+  2. Put structural checks and paired controls into `queries/*.scm` plus
+     `canaries/*.toml`.
+  3. Put external spec and errata pointers into `kb_providers.json`.
+  4. Put semantic judgment and stop boundaries into `SKILL.md` with
+     `1-In, 1-Out` replacement.
 - **Plugin SPI roadmap**: Stage 2 introduces per-plugin `agy_plugin.toml` manifests
   paired with `agy-gate plugin-audit` coupling checks.
   Stage 1 keeps all 9 child submodules untouched while parent tooling stabilizes.

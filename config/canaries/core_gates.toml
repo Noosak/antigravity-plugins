@@ -387,13 +387,17 @@ peer_filename = "src/wrap_b.rs"
 expect_hit = true
 description = "Duplicate logic transforming arguments via self.inner.send_frame(buf.len() + 1) triggers CG-02."
 snippet = """
-pub fn send_frame(&mut self, buf: &[u8]) -> usize {
-    self.inner.send_frame(buf.len() + 1)
+impl WrapA {
+    pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+        self.inner.send_frame(buf.len() + 1)
+    }
 }
 """
 peer_snippet = """
-pub fn send_frame(&mut self, buf: &[u8]) -> usize {
-    self.inner.send_frame(buf.len() + 1)
+impl WrapB {
+    pub fn send_frame(&mut self, buf: &[u8]) -> usize {
+        self.inner.send_frame(buf.len() + 1)
+    }
 }
 """
 
@@ -695,3 +699,304 @@ filename = "hook_command.sh"
 expect_hit = true
 description = "PowerShell script-block clause resolves target repo term before git commit."
 snippet = """& { cd term; git commit -m y }"""
+
+[[cases]]
+id = "formal-smt2-weakening-benign"
+pair_id = "formal-smt2-weakening"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "smt2"
+filename = "formal/bounds.smt2"
+expect_hit = false
+description = "Preserving SMT2 assertions while adding a tighter bound passes formal weakening check."
+before = """
+(declare-const x Int)
+(assert (>= x 0))
+(assert (< x 16))
+(check-sat)
+"""
+after = """
+(declare-const x Int)
+(assert (>= x 0))
+(assert (< x 16))
+(assert (= (mod x 2) 0))
+(check-sat)
+"""
+
+[[cases]]
+id = "formal-smt2-weakening-positive"
+pair_id = "formal-smt2-weakening"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "smt2"
+filename = "formal/bounds.smt2"
+expect_hit = true
+description = "Dropping an SMT2 assertion weakens the formal contract."
+before = """
+(declare-const x Int)
+(assert (>= x 0))
+(assert (< x 16))
+(check-sat)
+"""
+after = """
+(declare-const x Int)
+(assert (>= x 0))
+(check-sat)
+"""
+
+[[cases]]
+id = "formal-cfg-weakening-benign"
+pair_id = "formal-cfg-weakening"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "cfg"
+filename = "formal/Lease.cfg"
+expect_hit = false
+description = "Adding an extra TLC invariant preserves or strengthens the .cfg contract."
+before = """
+SPECIFICATION Spec
+INVARIANT Safety
+"""
+after = """
+SPECIFICATION Spec
+INVARIANT Safety
+INVARIANT MonotonicEpoch
+"""
+
+[[cases]]
+id = "formal-cfg-weakening-positive"
+pair_id = "formal-cfg-weakening"
+category = "formal_weakening"
+gate = "CG-18"
+kind = "diff"
+lang = "cfg"
+filename = "formal/Lease.cfg"
+expect_hit = true
+description = "Removing a TLC INVARIANT or disabling deadlock checking weakens the .cfg contract."
+before = """
+SPECIFICATION Spec
+INVARIANT Safety
+CHECK_DEADLOCK TRUE
+"""
+after = """
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+"""
+
+[[cases]]
+id = "rust-nesting-depth-benign"
+pair_id = "rust-nesting-depth"
+category = "cognitive_nesting"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/parser.rs"
+expect_hit = false
+description = "Callable with nesting depth 3 stays below max_callable_nesting (5)."
+snippet = """
+pub fn parse_hdr(a: bool, b: bool, c: bool) -> u32 {
+    if a {
+        if b {
+            if c {
+                return 3;
+            }
+        }
+    }
+    0
+}
+"""
+
+[[cases]]
+id = "rust-nesting-depth-positive"
+pair_id = "rust-nesting-depth"
+category = "cognitive_nesting"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/parser.rs"
+expect_hit = true
+description = "Callable with nesting depth 5 triggers overloaded_callables (max_callable_nesting = 5)."
+snippet = """
+pub fn parse_hdr(a: bool, b: bool, c: bool, d: bool, e: bool) -> u32 {
+    if a {
+        if b {
+            if c {
+                if d {
+                    if e {
+                        return 5;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+"""
+
+[[cases]]
+id = "rust-state-islands-benign"
+pair_id = "rust-state-islands"
+category = "state_islands"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/wire_codec.rs"
+expect_hit = false
+description = "Stateless two-function wire codec produces fewer than 2 state islands."
+snippet = """
+pub fn encode_hdr(tag: u8, len: u8) -> [u8; 2] {
+    [tag, len]
+}
+pub fn decode_hdr(buf: [u8; 2]) -> (u8, u8) {
+    (buf[0], buf[1])
+}
+"""
+
+[[cases]]
+id = "rust-state-islands-positive"
+pair_id = "rust-state-islands"
+category = "state_islands"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/mixed_state.rs"
+expect_hit = true
+description = "Two disconnected mutable structs with separate methods form 2 state islands."
+snippet = """
+pub struct TxState {
+    seq: u32,
+}
+impl TxState {
+    pub fn bump_tx(&mut self) {
+        self.seq += 1;
+    }
+}
+pub struct RxState {
+    ack: u32,
+}
+impl RxState {
+    pub fn mark_rx(&mut self) {
+        self.ack += 1;
+    }
+}
+"""
+
+[[cases]]
+id = "rust-pub-super-fields-benign"
+pair_id = "rust-pub-super-fields"
+category = "pub_super_fields"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/ctx.rs"
+expect_hit = false
+description = "Struct with 5 pub(super) fields stays below max_pub_super_fields (6)."
+snippet = """
+pub struct EngineCtx {
+    pub(super) f1: u32,
+    pub(super) f2: u32,
+    pub(super) f3: u32,
+    pub(super) f4: u32,
+    pub(super) f5: u32,
+}
+"""
+
+[[cases]]
+id = "rust-pub-super-fields-positive"
+pair_id = "rust-pub-super-fields"
+category = "pub_super_fields"
+gate = "CG-01"
+kind = "source"
+lang = "rust"
+filename = "src/ctx.rs"
+expect_hit = true
+description = "Struct with 6 pub(super) fields triggers scattered_types (max_pub_super_fields = 6)."
+snippet = """
+pub struct EngineCtx {
+    pub(super) f1: u32,
+    pub(super) f2: u32,
+    pub(super) f3: u32,
+    pub(super) f4: u32,
+    pub(super) f5: u32,
+    pub(super) f6: u32,
+}
+"""
+
+[[cases]]
+id = "c-sibling-backend-peers-benign"
+pair_id = "c-sibling-backend-peers"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "src/pal/win/serial_port.c"
+peer_filename = "src/pal/linux/serial_port.c"
+expect_hit = false
+description = "Sibling backend peers win vs linux defining the same free function are exempt from CG-02."
+snippet = """
+int serial_open_port(int fd) {
+    return fd;
+}
+"""
+peer_snippet = """
+int serial_open_port(int fd) {
+    return fd + 1;
+}
+"""
+
+[[cases]]
+id = "c-sibling-backend-peers-positive"
+pair_id = "c-sibling-backend-peers"
+category = "duplicate_scope"
+gate = "CG-02"
+kind = "source"
+lang = "c"
+filename = "src/net/codec_alpha.c"
+peer_filename = "src/net/codec_beta.c"
+expect_hit = true
+description = "Non-peer C files defining the same free function trigger CG-02."
+snippet = """
+int serial_open_port(int fd) {
+    return fd;
+}
+"""
+peer_snippet = """
+int serial_open_port(int fd) {
+    return fd + 2;
+}
+"""
+
+[[cases]]
+id = "c-cg13-rtos-wait-benign"
+pair_id = "c-cg13-rtos-wait"
+category = "cg13_timeout"
+gate = "CG-13"
+kind = "source"
+lang = "c"
+filename = "src/worker.c"
+expect_hit = false
+description = "vTaskDelay pacing does not trigger CG-13 RTOS wait short-timeout detection."
+snippet = """
+void yield_loop(void) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+}
+"""
+
+[[cases]]
+id = "c-cg13-rtos-wait-positive"
+pair_id = "c-cg13-rtos-wait"
+category = "cg13_timeout"
+gate = "CG-13"
+kind = "source"
+lang = "c"
+filename = "src/worker.c"
+expect_hit = true
+description = "xQueueReceive with brittle pdMS_TO_TICKS(10) triggers CG-13 short-timeout detection."
+snippet = """
+int wait_msg(void *q, void *out) {
+    return xQueueReceive(q, out, pdMS_TO_TICKS(10));
+}
+"""

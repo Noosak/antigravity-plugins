@@ -3,11 +3,12 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HANDOFF_REQUIRED_CATEGORIES: &[&str] = &["atomicity", "abstraction"];
 const CFG_ROOT_DIRECTIVES: &[&str] = &[
@@ -1203,14 +1204,80 @@ fi"#,
     None
 }
 
+fn run_cmd_with_timeout(cmd: &mut Command, tool: &str, timeout_sec: u64) -> (i32, String) {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (127, format!("ERROR: failed executing {tool}: {e}")),
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let budget = Duration::from_secs(timeout_sec.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= budget {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (127, format!("ERROR: failed polling {tool}: {e}"));
+            }
+        }
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    let err = String::from_utf8_lossy(&err_bytes);
+    if !err.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err);
+    }
+    if timed_out {
+        return (
+            124,
+            format!("ERROR: {tool} timed out after {timeout_sec}s\n{combined}"),
+        );
+    }
+    (status.and_then(|s| s.code()).unwrap_or(1), combined)
+}
+
 fn run_tlc_tool(
     engine: &TlcEngine,
     tool: &str,
     args: &[String],
     cwd: &Path,
     heap_mb: usize,
+    timeout_sec: u64,
 ) -> (i32, String) {
-    let output = match engine {
+    match engine {
         TlcEngine::JavaJar { java_exe, jar_path } => {
             let main_cls = if tool == "sany" { "tla2sany.SANY" } else { "tlc2.TLC" };
             let mut cmd = Command::new(java_exe);
@@ -1219,11 +1286,13 @@ fn run_tlc_tool(
                 cmd.arg(format!("-Xmx{heap_mb}m"));
             }
             cmd.arg("-cp").arg(jar_path).arg(main_cls).args(args).current_dir(cwd);
-            cmd.output()
+            run_cmd_with_timeout(&mut cmd, tool, timeout_sec)
         }
         TlcEngine::Cli { tlc_exe, sany_exe } => {
             let exe = if tool == "sany" { sany_exe } else { tlc_exe };
-            Command::new(exe).args(args).current_dir(cwd).output()
+            let mut cmd = Command::new(exe);
+            cmd.args(args).current_dir(cwd);
+            run_cmd_with_timeout(&mut cmd, tool, timeout_sec)
         }
         TlcEngine::WslCli { tlc_exe, sany_exe } => {
             let exe = if tool == "sany" { sany_exe } else { tlc_exe };
@@ -1233,7 +1302,9 @@ fn run_tlc_tool(
                 parts.push(sh_quote(a));
             }
             let script = format!("cd {} && {}", sh_quote(&wsl_cwd), parts.join(" "));
-            Command::new("wsl.exe").args(["sh", "-lc", &script]).output()
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args(["sh", "-lc", &script]);
+            run_cmd_with_timeout(&mut cmd, tool, timeout_sec)
         }
         TlcEngine::WslJavaJar { jar_path } => {
             let main_cls = if tool == "sany" { "tla2sany.SANY" } else { "tlc2.TLC" };
@@ -1249,23 +1320,10 @@ fn run_tlc_tool(
                 parts.push(sh_quote(a));
             }
             let script = format!("cd {} && {}", sh_quote(&wsl_cwd), parts.join(" "));
-            Command::new("wsl.exe").args(["sh", "-lc", &script]).output()
+            let mut cmd = Command::new("wsl.exe");
+            cmd.args(["sh", "-lc", &script]);
+            run_cmd_with_timeout(&mut cmd, tool, timeout_sec)
         }
-    };
-
-    match output {
-        Ok(o) => {
-            let mut combined = String::from_utf8_lossy(&o.stdout).into_owned();
-            let err = String::from_utf8_lossy(&o.stderr);
-            if !err.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&err);
-            }
-            (o.status.code().unwrap_or(1), combined)
-        }
-        Err(e) => (127, format!("ERROR: failed executing {tool}: {e}")),
     }
 }
 
@@ -1323,11 +1381,20 @@ fn parse_mutation_arg_4(raw: &str) -> Result<(String, String, String, PathBuf), 
     ))
 }
 
-fn relative_cfg_arg(cfg: &Path, cwd: &Path) -> String {
-    if let Ok(rel) = cfg.strip_prefix(cwd) {
+fn relative_cfg_arg(cfg: &Path, cwd: &Path, is_wsl: bool) -> String {
+    let canon_cfg = fs::canonicalize(cfg).unwrap_or_else(|_| cfg.to_path_buf());
+    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if let Ok(rel) = canon_cfg.strip_prefix(&canon_cwd) {
         return rel.to_string_lossy().replace('\\', "/");
     }
-    cfg.to_string_lossy().replace('\\', "/")
+    let raw = canon_cfg.to_string_lossy().into_owned();
+    if is_wsl {
+        win_to_wsl_path(&raw)
+    } else {
+        raw.strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .replace('\\', "/")
+    }
 }
 
 fn write_json_lf(path: &Path, val: &Value) -> Result<(), String> {
@@ -1402,6 +1469,7 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
     let mut workers = "auto".to_string();
     let mut jobs = 4usize;
     let mut heap_mb = 0usize;
+    let mut timeout_sec = 300u64;
     let mut skip_deadlock = false;
     let mut skip_coverage = false;
     let mut allow_unused_ops = false;
@@ -1437,6 +1505,13 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
             }),
             "--heap-mb" => parse_flag_val(args, &mut i, a).and_then(|v| {
                 heap_mb = v.parse::<usize>().map_err(|_| format!("invalid --heap-mb: {v}"))?;
+                Ok(())
+            }),
+            "--timeout-sec" => parse_flag_val(args, &mut i, a).and_then(|v| {
+                timeout_sec = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout-sec: {v}"))?
+                    .max(1);
                 Ok(())
             }),
             "--redact-prefix" => parse_flag_val(args, &mut i, a).map(|v| redact_prefixes.push(v)),
@@ -1495,7 +1570,7 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
         println!("Using TLA+ engine: {}", engine.describe());
     }
 
-    let (rc_sany, out_sany) = run_tlc_tool(&engine, "sany", std::slice::from_ref(&spec_name), &cwd, 0);
+    let (rc_sany, out_sany) = run_tlc_tool(&engine, "sany", std::slice::from_ref(&spec_name), &cwd, 0, timeout_sec);
     if rc_sany != 0 {
         eprintln!("{out_sany}");
         eprintln!("ERROR: SANY syntax check failed for {spec_name} (exit {rc_sany})");
@@ -1538,6 +1613,7 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
                 eprintln!("ERROR: mutation config not found: {}", m_cfg.display());
                 return 2;
             }
+            let m_cfg = fs::canonicalize(&m_cfg).unwrap_or(m_cfg);
             let name = m_cfg.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
             let txt = match fs::read_to_string(&m_cfg) {
                 Ok(s) => s,
@@ -1565,6 +1641,7 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
             }
             found.sort();
             for p in found {
+                let p = fs::canonicalize(&p).unwrap_or(p);
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
                 let txt = match fs::read_to_string(&p) {
                     Ok(s) => s,
@@ -1626,10 +1703,10 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
         pos_args.push("1".to_string());
     }
     pos_args.push("-config".to_string());
-    pos_args.push(relative_cfg_arg(&cfg_path, &cwd));
+    pos_args.push(relative_cfg_arg(&cfg_path, &cwd, engine.is_wsl()));
     pos_args.push(spec_name.clone());
 
-    let (rc_pos, out_pos) = run_tlc_tool(&engine, "tlc", &pos_args, &cwd, heap_mb);
+    let (rc_pos, out_pos) = run_tlc_tool(&engine, "tlc", &pos_args, &cwd, heap_mb, timeout_sec);
     drop(tmp_pos);
 
     let mut entry = parse_positive_tlc_log(&out_pos);
@@ -1710,14 +1787,14 @@ pub fn run_tlc_cli(args: &[String]) -> i32 {
                                         "-workers".to_string(),
                                         "1".to_string(),
                                         "-config".to_string(),
-                                        relative_cfg_arg(m_cfg, cwd_ref),
+                                        relative_cfg_arg(m_cfg, cwd_ref, engine_ref.is_wsl()),
                                         spec_name_ref.clone(),
                                     ];
                                     // Never let --skip-deadlock mask expected_invariant == "Deadlock".
                                     if skip_deadlock && exp_inv != "Deadlock" {
                                         m_args.push("-deadlock".to_string());
                                     }
-                                    run_tlc_tool(engine_ref, "tlc", &m_args, cwd_ref, heap_mb).1
+                                    run_tlc_tool(engine_ref, "tlc", &m_args, cwd_ref, heap_mb, timeout_sec).1
                                 }
                                 Err(e) => e,
                             };
@@ -2011,9 +2088,11 @@ pub fn run_collect_tlc_cli(args: &[String]) -> i32 {
         }
         for (label, items) in [
             ("Unexecuted orphan _Buggy config(s) on disk", &lint.orphan_buggy_cfgs),
+            ("No-op _Buggy config(s) matching positive config", &lint.noop_buggy_cfgs),
             ("Flag-Echo toggle shortcut(s) detected in .tla actions", &lint.flag_echo_findings),
             ("TLA+ defense/fault toggle(s) missing paired _Buggy.cfg mutation", &lint.unmutated_toggles),
             ("1:N umbrella toggle(s) missing distinct per-action _Buggy.cfg mutations", &lint.umbrella_toggles),
+            ("Unreferenced TLA+ action operator(s) in .tla spec", &lint.unused_actions),
         ] {
             if !items.is_empty() {
                 eprintln!("ERROR: {label}: {}", items.join(", "));
@@ -2127,14 +2206,25 @@ pub fn redact_string(text: &str, prefixes: &[String]) -> String {
             let rest_fwd = &fwd_trim[2..];
             let rest_bck = &bck_trim[2..];
             for d in [drv, drv_lo] {
-                variants.insert(format!("{d}:{rest_fwd}"));
-                variants.insert(format!("{d}:{rest_fwd}/"));
-                variants.insert(format!("{d}:{rest_bck}"));
-                variants.insert(format!("{d}:{rest_bck}\\"));
-                variants.insert(format!("file:///{d}:{rest_fwd}"));
-                variants.insert(format!("file:///{d}:{rest_fwd}/"));
-                variants.insert(format!("file:///{d}:{rest_bck}"));
-                variants.insert(format!("file:///{d}:{rest_bck}\\"));
+                let enc_fwd = rest_fwd.replace('/', "%2F");
+                let enc_fwd_lo = rest_fwd.replace('/', "%2f");
+                let enc_bck = rest_bck.replace('\\', "%5C");
+                let enc_bck_lo = rest_bck.replace('\\', "%5c");
+                for colon in [":", "%3A", "%3a"] {
+                    for (r, trail) in [
+                        (rest_fwd, "/"),
+                        (rest_bck, "\\"),
+                        (enc_fwd.as_str(), "%2F"),
+                        (enc_fwd_lo.as_str(), "%2f"),
+                        (enc_bck.as_str(), "%5C"),
+                        (enc_bck_lo.as_str(), "%5c"),
+                    ] {
+                        variants.insert(format!("{d}{colon}{r}"));
+                        variants.insert(format!("{d}{colon}{r}{trail}"));
+                        variants.insert(format!("file:///{d}{colon}{r}"));
+                        variants.insert(format!("file:///{d}{colon}{r}{trail}"));
+                    }
+                }
             }
         }
         let mut sorted: Vec<String> = variants.into_iter().collect();
@@ -2142,6 +2232,9 @@ pub fn redact_string(text: &str, prefixes: &[String]) -> String {
         for v in sorted {
             let vb = v.as_bytes();
             let ci = (vb.len() >= 2 && vb[0].is_ascii_alphabetic() && vb[1] == b':')
+                || (vb.len() >= 4
+                    && vb[0].is_ascii_alphabetic()
+                    && vb[1..4].eq_ignore_ascii_case(b"%3a"))
                 || v.starts_with("file:///");
             if ci {
                 out = replace_ascii_case_insensitive(&out, &v);
@@ -3178,6 +3271,20 @@ pub fn normalize_bundle(
                 }
             }
         }
+        if let Some(noop) = m.get("noop_buggy_cfgs").and_then(|v| v.as_array()) {
+            for item in noop {
+                if let Some(s) = item.as_str() {
+                    fidelity_gaps.push(format!("{mid}: no-op _Buggy config '{s}'"));
+                }
+            }
+        }
+        if let Some(unused) = m.get("unused_actions").and_then(|v| v.as_array()) {
+            for item in unused {
+                if let Some(s) = item.as_str() {
+                    fidelity_gaps.push(format!("{mid}: unreferenced TLA+ action '{s}'"));
+                }
+            }
+        }
         if !repo_roots.is_empty() {
             if let Some(sp_raw) = m.get("spec").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 let sp = sp_raw.replace('\\', "/");
@@ -3203,6 +3310,59 @@ pub fn normalize_bundle(
                         fidelity_gaps.push(format!(
                             "{mid}: unexecuted orphan _Buggy config on disk '{ocfg}'"
                         ));
+                    }
+                    if let Ok(spec_text) = fs::read_to_string(&spec_on_disk) {
+                        let pos_cfg_text = fs::read_to_string(spec_on_disk.with_extension("cfg")).ok();
+                        let mut mut_pairs = Vec::new();
+                        if let Some(parent) = spec_on_disk.parent() {
+                            for cfg_name in &reg {
+                                let p1 = PathBuf::from(cfg_name);
+                                let leaf = Path::new(&cfg_name.replace('\\', "/"))
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| cfg_name.clone());
+                                let p2 = parent.join(&leaf);
+                                if p1.is_file() {
+                                    if let Ok(t) = fs::read_to_string(&p1) {
+                                        mut_pairs.push((leaf, t));
+                                    }
+                                } else if p2.is_file() {
+                                    if let Ok(t) = fs::read_to_string(&p2) {
+                                        mut_pairs.push((leaf, t));
+                                    }
+                                }
+                            }
+                        }
+                        let disk_lint = lint_tla_spec(
+                            &spec_on_disk,
+                            &spec_text,
+                            pos_cfg_text.as_deref(),
+                            &mut_pairs,
+                        );
+                        let has_noop_json = m
+                            .get("noop_buggy_cfgs")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_noop_json {
+                            for ncfg in disk_lint.noop_buggy_cfgs {
+                                fidelity_gaps.push(format!(
+                                    "{mid}: no-op _Buggy config '{ncfg}' matches positive config"
+                                ));
+                            }
+                        }
+                        let has_unused_json = m
+                            .get("unused_actions")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_unused_json {
+                            for act in disk_lint.unused_actions {
+                                fidelity_gaps.push(format!(
+                                    "{mid}: unreferenced TLA+ action '{act}'"
+                                ));
+                            }
+                        }
                     }
                 }
             }

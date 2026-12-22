@@ -12,7 +12,7 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
 - For future child-plugin changes, verify, commit with the `Noosak` noreply identity
   without skipping hooks, and push `origin/main` in the child repository first.
 - Update superproject gitlinks only after child commits are pushed so
-  `scripts/manage_submodules.py verify` never sees dangling pointers.
+  `bin/agy-gate-run plugin-sync --check` never sees dangling pointers.
 - Use relative submodule URLs (`../<name>.git` on `branch = main`) and match every
   submodule entry in the whitelist `.gitignore`.
 
@@ -39,15 +39,20 @@ and the self-maintenance rules that keep `antigravity-plugins` portable.
 
 ## Self-Maintenance Rules
 
-- **Launcher cache**: Invoke `bin/agy-gate-run` so compiled binaries are cached by
-  `.src_hash` on both Windows and POSIX without stale artifacts.
+- **Launcher cache**: Invoke `bin/agy-gate-run` (or `bin/agy-gate-run.cmd` on
+  Windows) so compiled binaries are cached by `.src_hash` without stale builds.
+  Use `self-sync --update-hash` after editing `tools/agy-gate` so `.src_hash`
+  advances only after build and install succeed.
 - **Paired canaries**: Every detector or router change must add a positive trigger
   and a benign near-miss control to `config/canaries/core_gates.toml`.
-  Keep query syntax valid across all five `config/queries/*.scm` files.
-- **Four-way intake valve**: Route new post-mortem lessons into `agy-gate` CST
-  rules, declarative configs, `kb_providers.json` pointers, or semantic `SKILL.md`
-  guidance.
-  Replace weaker prose instead of piling extra clauses onto existing bullets.
+  Run `bin/agy-gate-run plugin-verify --superproject` to validate all
+  `config/queries/*.scm` files and paired controls.
+- **Transition verifier shim**: Keep `scripts/_plugin_verifier.py` strictly as a
+  thin forwarding shim until Stage 2 migrates child `.githooks/pre-commit`.
+- **Four-way intake valve**: Route new post-mortem lessons into
+  `workspace .agy.toml`, `queries/*.scm` plus paired `canaries/*.toml`,
+  `kb_providers.json`, or `SKILL.md` guidance.
+  Use `1-In, 1-Out` replacement instead of piling extra clauses onto bullets.
 - **Plugin SPI roadmap**: Per-plugin `agy_plugin.toml` manifests and
   `agy-gate plugin-audit` checks roll out after Stage 1 lands at the superproject
   root.

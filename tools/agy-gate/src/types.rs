@@ -178,6 +178,8 @@ pub struct ParsedFile {
     pub lint_gags: Vec<(usize, String)>,
     pub error_swallows: Vec<(usize, String)>,
     pub assertion_count: usize,
+    #[serde(default)]
+    pub eq_assertion_count: usize,
     pub test_fn_count: usize,
     pub cg07_dirty_hits: Vec<(usize, String)>,
     pub cg06_abort_hits: Vec<(usize, String)>,
@@ -188,6 +190,12 @@ pub struct ParsedFile {
     pub cg09_panic_hits: Vec<(usize, String)>,
     pub cg18_sleep_hits: Vec<(usize, String)>,
     pub cg18_bare_err_asserts: Vec<(usize, String)>,
+    #[serde(default)]
+    pub hil_open_hits: Vec<(usize, String)>,
+    #[serde(default)]
+    pub hil_lock_hits: Vec<(usize, String)>,
+    #[serde(default)]
+    pub scm_gate_hits: Vec<(String, String, usize, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,10 +430,22 @@ pub struct TriageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateFinding {
     pub gate: String,
+    #[serde(default)]
+    pub rule: String,
     pub reason: String,
     pub evidence: String,
     #[serde(default)]
     pub is_appeasement: bool,
+}
+
+impl GateFinding {
+    pub fn group_key(&self) -> &str {
+        if self.rule.is_empty() {
+            &self.reason
+        } else {
+            &self.rule
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +453,8 @@ pub struct RoutedSkill {
     pub skill: String,
     pub score: f64,
     pub evidence: String,
+    #[serde(default)]
+    pub mcp_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,10 +472,14 @@ pub struct TriageReport {
     pub changed_files: Vec<String>,
     pub policy_overrides: Vec<String>,
     pub exempt_gates: BTreeMap<String, String>,
+    #[serde(default)]
+    pub push_on_commit: Option<bool>,
     pub dirty_submodules: Vec<String>,
     pub routed_skills: Vec<RoutedSkill>,
     pub wave_split_hint: Option<String>,
     pub local_docs: Vec<String>,
+    #[serde(default)]
+    pub compile_dbs: Vec<String>,
     pub findings: Vec<GateFinding>,
     pub rope: RopeContext,
     pub cognitive: Vec<CognitiveReport>,

@@ -1,16 +1,29 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ ! -f "$ROOT/tools/agy-gate/.src_hash" ]; then
+  echo "ERROR: missing tools/agy-gate/.src_hash" >&2
+  exit 2
+fi
 HASH=$(tr -d ' \t\r\n' < "$ROOT/tools/agy-gate/.src_hash")
-case "$(uname -s)" in Darwin) OS="macos" ;; *) OS="linux" ;; esac
+if [ -z "$HASH" ]; then
+  echo "ERROR: empty tools/agy-gate/.src_hash" >&2
+  exit 2
+fi
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) OS="win"; EXT=".exe" ;;
+  Darwin) OS="macos"; EXT="" ;;
+  *) OS="linux"; EXT="" ;;
+esac
 case "$(uname -m)" in aarch64|arm64) ARCH="arm64" ;; *) ARCH="x64" ;; esac
 CACHE="$HOME/.gemini/cache/agy-gate"
-BIN="$CACHE/$OS-$ARCH/agy-gate-$HASH"
-if [ ! -x "$BIN" ]; then
+BIN="$CACHE/$OS-$ARCH/agy-gate-$HASH$EXT"
+if [ ! -f "$BIN" ] || { [ -z "$EXT" ] && [ ! -x "$BIN" ]; }; then
   mkdir -p "$CACHE/$OS-$ARCH"
   cargo build --release --locked --manifest-path "$ROOT/tools/agy-gate/Cargo.toml" --target-dir "$CACHE/build-$OS-$ARCH"
-  cp "$CACHE/build-$OS-$ARCH/release/agy-gate" "$BIN.tmp.$$"
-  chmod +x "$BIN.tmp.$$"
+  cp "$CACHE/build-$OS-$ARCH/release/agy-gate$EXT" "$BIN.tmp.$$"
+  [ -z "$EXT" ] && chmod +x "$BIN.tmp.$$"
   mv -f "$BIN.tmp.$$" "$BIN"
+  "$BIN" self-sync --gc-only >/dev/null 2>&1 || true
 fi
 exec "$BIN" "$@"

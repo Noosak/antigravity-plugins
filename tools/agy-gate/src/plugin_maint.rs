@@ -129,10 +129,10 @@ fn gc_old_binaries(dir: &Path, keep_exe_name: &str) {
             .unwrap_or(UNIX_EPOCH);
         bins.push((mtime, name.to_string(), p));
     }
-    bins.sort_by_key(|a| std::cmp::Reverse(a.0));
+    bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut kept = 0usize;
     for (_, name, p) in bins {
-        if name == keep_exe_name {
+        if !keep_exe_name.is_empty() && name == keep_exe_name {
             kept += 1;
             continue;
         }
@@ -145,26 +145,33 @@ fn gc_old_binaries(dir: &Path, keep_exe_name: &str) {
     }
 }
 
-pub fn run_self_sync_cli(args: &[String]) -> i32 {
-    let mut root = PathBuf::from(".");
-    let mut update_hash = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match parse_flag_val(args, &mut i, "--root") {
-                Ok(v) => root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            "--update-hash" => update_hash = true,
-            other => {
-                eprintln!("ERROR: unknown flag for self-sync: {other}");
-                return 2;
-            }
+fn write_src_hash_atomic(crate_dir: &Path, hash: &str) -> Result<(), String> {
+    let hash_path = crate_dir.join(".src_hash");
+    let tmp_path = crate_dir.join(format!(".src_hash.{}.tmp", std::process::id()));
+    fs::write(&tmp_path, format!("{hash}\n"))
+        .map_err(|e| format!("failed writing '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, &hash_path) {
+        let _ = fs::remove_file(&hash_path);
+        if let Err(e2) = fs::rename(&tmp_path, &hash_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed updating '{}': {e} / {e2}", hash_path.display()));
         }
-        i += 1;
+    }
+    Ok(())
+}
+
+pub fn self_sync_crate(root: &Path, cache_root: &Path, update_hash: bool, gc_only: bool) -> i32 {
+    let plat = platform_cache_dir_name();
+    let bin_dir = cache_root.join(plat);
+    if gc_only {
+        if bin_dir.is_dir() {
+            let keep = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            gc_old_binaries(&bin_dir, &keep);
+        }
+        return 0;
     }
 
     let crate_dir = root.join("tools").join("agy-gate");
@@ -179,24 +186,6 @@ pub fn run_self_sync_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    if update_hash {
-        let hash_path = crate_dir.join(".src_hash");
-        if let Err(e) = fs::write(&hash_path, format!("{hash}\n")) {
-            eprintln!("ERROR: failed writing '{}': {e}", hash_path.display());
-            return 2;
-        }
-    }
-
-    let home = match user_home_dir() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("ERROR: {e}");
-            return 2;
-        }
-    };
-    let plat = platform_cache_dir_name();
-    let cache_root = home.join(".gemini").join("cache").join("agy-gate");
-    let bin_dir = cache_root.join(plat);
     if let Err(e) = fs::create_dir_all(&bin_dir) {
         eprintln!("ERROR: failed creating '{}': {e}", bin_dir.display());
         return 2;
@@ -206,6 +195,12 @@ pub fn run_self_sync_cli(args: &[String]) -> i32 {
     let cached_exe = bin_dir.join(&exe_name);
 
     if cached_exe.is_file() && cached_exe.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if update_hash {
+            if let Err(e) = write_src_hash_atomic(&crate_dir, &hash) {
+                eprintln!("ERROR: {e}");
+                return 2;
+            }
+        }
         gc_old_binaries(&bin_dir, &exe_name);
         println!("self-sync: cache hit {} ({hash})", cached_exe.display());
         return 0;
@@ -214,12 +209,7 @@ pub fn run_self_sync_cli(args: &[String]) -> i32 {
     let target_dir = cache_root.join(format!("build-{plat}"));
     let manifest_path = crate_dir.join("Cargo.toml");
     let status = Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--manifest-path",
-        ])
+        .args(["build", "--release", "--locked", "--manifest-path"])
         .arg(&manifest_path)
         .arg("--target-dir")
         .arg(&target_dir)
@@ -258,7 +248,6 @@ pub fn run_self_sync_cli(args: &[String]) -> i32 {
         }
     }
     if let Err(e) = fs::rename(&tmp_dest, &cached_exe) {
-        // Handle Windows existing-file rename race gracefully.
         let _ = fs::remove_file(&cached_exe);
         if let Err(e2) = fs::rename(&tmp_dest, &cached_exe) {
             let _ = fs::remove_file(&tmp_dest);
@@ -266,9 +255,54 @@ pub fn run_self_sync_cli(args: &[String]) -> i32 {
             return 2;
         }
     }
+    // Update .src_hash only after build and atomic install succeed.
+    if update_hash {
+        if let Err(e) = write_src_hash_atomic(&crate_dir, &hash) {
+            eprintln!("ERROR: {e}");
+            return 2;
+        }
+    }
     gc_old_binaries(&bin_dir, &exe_name);
     println!("self-sync: built & cached {} ({hash})", cached_exe.display());
     0
+}
+
+pub fn run_self_sync_cli(args: &[String]) -> i32 {
+    let mut root = PathBuf::from(".");
+    let mut update_hash = false;
+    let mut gc_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => match parse_flag_val(args, &mut i, "--root") {
+                Ok(v) => root = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
+            s if s.starts_with("--root=") => {
+                root = PathBuf::from(s.trim_start_matches("--root="));
+            }
+            "--update-hash" => update_hash = true,
+            "--gc-only" => gc_only = true,
+            other => {
+                eprintln!("ERROR: unknown flag for self-sync: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let home = match user_home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return 2;
+        }
+    };
+    let cache_root = home.join(".gemini").join("cache").join("agy-gate");
+    self_sync_crate(&root, &cache_root, update_hash, gc_only)
 }
 
 // ---------- Gitmodules & Anti-Telegraph ----------
@@ -306,13 +340,16 @@ fn strip_inline_backticks(line: &str) -> String {
     let mut in_bt = false;
     for ch in line.chars() {
         if ch == '`' {
+            if !in_bt {
+                out.push_str("CODE");
+            }
             in_bt = !in_bt;
-            out.push(' ');
-        } else if in_bt {
-            out.push(' ');
-        } else {
+        } else if !in_bt {
             out.push(ch);
         }
+    }
+    while out.contains("CODE / CODE") {
+        out = out.replace("CODE / CODE", "CODE");
     }
     out
 }
@@ -329,28 +366,120 @@ fn is_md_bullet(trimmed: &str) -> bool {
     i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' '
 }
 
-/// Flag markdown bullets containing `>= max_clauses` `;` or ` / ` separators in one sentence.
+fn is_md_rule_or_block_break(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('>')
+        || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-' || b == b' '))
+        || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'*' || b == b' '))
+        || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'_' || b == b' '))
+}
+
+fn check_bullet_anti_telegraph(
+    start_line: usize,
+    buf: &str,
+    max_clauses: usize,
+    hits: &mut Vec<(usize, usize, String)>,
+) {
+    let cleaned = strip_inline_backticks(buf);
+    for sent in cleaned.split(". ") {
+        let semis = sent.matches(';').count();
+        let slashes = sent.matches(" / ").count();
+        let total = semis + slashes;
+        if total >= max_clauses {
+            let preview: String = buf.chars().take(120).collect();
+            hits.push((start_line, total, preview));
+            break;
+        }
+    }
+}
+
+/// Flag markdown bullets (including wrapped continuation lines) with `>= max_clauses` `;` or ` / ` separators in one sentence.
 pub fn find_anti_telegraph_lines(md_text: &str, max_clauses: usize) -> Vec<(usize, usize, String)> {
     let mut hits = Vec::new();
     let mut in_fence = false;
+    let mut active_bullet: Option<(usize, String)> = None;
+
     for (idx, line) in md_text.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if let Some((ln, buf)) = active_bullet.take() {
+                check_bullet_anti_telegraph(ln, &buf, max_clauses, &mut hits);
+            }
             in_fence = !in_fence;
             continue;
         }
-        if in_fence || !is_md_bullet(trimmed) {
+        if in_fence {
             continue;
         }
-        let cleaned = strip_inline_backticks(trimmed);
-        for sent in cleaned.split(". ") {
-            let semis = sent.matches(';').count();
-            let slashes = sent.matches(" / ").count();
-            let total = semis + slashes;
-            if total >= max_clauses {
-                let preview: String = trimmed.chars().take(120).collect();
-                hits.push((idx + 1, total, preview));
-                break;
+        if is_md_bullet(trimmed) {
+            if let Some((ln, buf)) = active_bullet.take() {
+                check_bullet_anti_telegraph(ln, &buf, max_clauses, &mut hits);
+            }
+            active_bullet = Some((idx + 1, trimmed.trim_end().to_string()));
+            continue;
+        }
+        if is_md_rule_or_block_break(trimmed) {
+            if let Some((ln, buf)) = active_bullet.take() {
+                check_bullet_anti_telegraph(ln, &buf, max_clauses, &mut hits);
+            }
+            continue;
+        }
+        if let Some((_, ref mut buf)) = active_bullet {
+            buf.push(' ');
+            buf.push_str(trimmed.trim_end());
+        }
+    }
+    if let Some((ln, buf)) = active_bullet.take() {
+        check_bullet_anti_telegraph(ln, &buf, max_clauses, &mut hits);
+    }
+    hits
+}
+
+/// Flag markdown prose lines with length `>= max_chars`, skipping frontmatter, fences, tables, URLs, and indented code lines.
+pub fn find_long_prose_lines(md_text: &str, max_chars: usize) -> Vec<(usize, usize)> {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").expect("re"));
+
+    let norm = md_text.replace("\r\n", "\n");
+    let mut offset = 0usize;
+    let mut body = norm.as_str();
+    if let Some(rest) = norm.strip_prefix("---\n") {
+        if let Some(end_fm) = rest.find("\n---\n") {
+            let cut = 4 + end_fm + 5;
+            offset = norm[..cut].matches('\n').count();
+            body = &norm[cut..];
+        }
+    }
+    let mut hits = Vec::new();
+    let mut in_fence = false;
+    let mut in_bullet = false;
+    for (idx, line) in body.lines().enumerate() {
+        let stripped = line.trim_start();
+        if stripped.starts_with("```") || stripped.starts_with("~~~") {
+            in_fence = !in_fence;
+            in_bullet = false;
+            continue;
+        }
+        if in_fence || stripped.starts_with('|') {
+            continue;
+        }
+        if stripped.is_empty() {
+            in_bullet = false;
+            continue;
+        }
+        if is_md_bullet(stripped) {
+            in_bullet = true;
+        } else if !in_bullet && (line.starts_with("    ") || line.starts_with('\t')) {
+            // Indented code block outside a list item.
+            continue;
+        }
+        let raw_len = line.chars().count();
+        if raw_len >= max_chars {
+            let sans_urls = url_re.replace_all(line, "");
+            if sans_urls.chars().count() >= max_chars {
+                hits.push((offset + idx + 1, raw_len));
             }
         }
     }
@@ -382,10 +511,38 @@ fn infer_scm_lang(path: &Path, src: &str) -> Option<Lang> {
     None
 }
 
+fn eval_shell_clause_canary(tbl: &toml::map::Map<String, toml::Value>, code: &str) -> bool {
+    let clauses = cst::parse_shell_clauses(code);
+    let exec_clauses: Vec<String> = clauses
+        .into_iter()
+        .filter(|c| !c.starts_with('\0'))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if let Some(exp_arr) = tbl.get("expect_clauses").and_then(|v| v.as_array()) {
+        let expected: Vec<&str> = exp_arr.iter().filter_map(|v| v.as_str()).collect();
+        return !expected.is_empty()
+            && expected
+                .iter()
+                .all(|e| exec_clauses.iter().any(|c| c.eq_ignore_ascii_case(e) || c.contains(e)));
+    }
+    let has_cd = exec_clauses.iter().any(|c| {
+        let l = c.to_ascii_lowercase();
+        l.starts_with("cd ") || l.starts_with("set-location ") || l.starts_with("pushd ")
+    });
+    let has_commit = exec_clauses.iter().any(|c| {
+        let l = c.to_ascii_lowercase();
+        l.starts_with("git commit") || l.starts_with("git -c ") && l.contains(" commit")
+    });
+    has_cd && has_commit
+}
+
 fn eval_rich_canary(
     tbl: &toml::map::Map<String, toml::Value>,
     lang: Lang,
     thresholds: &TriageThresholds,
+    compiler_macros: &[String],
+    queries: &cst::QueryPack,
 ) -> Result<bool, String> {
     let category = tbl.get("category").and_then(|v| v.as_str()).unwrap_or("");
     let kind = tbl.get("kind").and_then(|v| v.as_str()).unwrap_or("source");
@@ -404,19 +561,35 @@ fn eval_rich_canary(
     let peer_snippet = tbl.get("peer_snippet").and_then(|v| v.as_str());
 
     if kind == "shell" || category == "shell_clauses" {
-        let clauses = cst::parse_shell_clauses(code);
-        return Ok(clauses.len() > 1);
+        return Ok(eval_shell_clause_canary(tbl, code));
+    }
+    if category == "formal_weakening" {
+        let before_raw = tbl.get("before").and_then(|v| v.as_str()).unwrap_or("");
+        let after_raw = tbl.get("after").and_then(|v| v.as_str()).unwrap_or("");
+        let deltas = crate::graph_rope::detect_formal_contract_weakening(
+            filename,
+            Some(before_raw),
+            Some(after_raw),
+        );
+        return Ok(!deltas.is_empty());
     }
     if kind == "diff" || category == "appeasement" {
         let before_raw = tbl.get("before").and_then(|v| v.as_str()).unwrap_or("");
         let after_raw = tbl.get("after").and_then(|v| v.as_str()).unwrap_or("");
-        let before_parsed = cst::parse_source(filename, lang, before_raw);
-        let after_parsed = cst::parse_source(filename, lang, after_raw);
-        let mut deltas =
-            crate::graph_rope::detect_appeasements(Some(&before_parsed), &after_parsed, Some(before_raw), after_raw);
+        let before_parsed =
+            cst::parse_source_with_config(filename, lang, before_raw, compiler_macros, Some(queries));
+        let after_parsed =
+            cst::parse_source_with_config(filename, lang, after_raw, compiler_macros, Some(queries));
+        let mut deltas = crate::graph_rope::detect_appeasements(
+            Some(&before_parsed),
+            &after_parsed,
+            Some(before_raw),
+            after_raw,
+        );
         if let (Some(pf), Some(ps)) = (peer_filename, peer_snippet) {
             let plang = Lang::from_path(Path::new(pf)).unwrap_or(lang);
-            let peer_parsed = cst::parse_source(pf, plang, ps);
+            let peer_parsed =
+                cst::parse_source_with_config(pf, plang, ps, compiler_macros, Some(queries));
             deltas.extend(crate::graph_rope::detect_shallow_split_appeasement(
                 &[pf.to_string()],
                 std::slice::from_ref(&before_parsed),
@@ -427,21 +600,53 @@ fn eval_rich_canary(
     }
     match category {
         "cognitive_arity" | "cst_signature" => {
-            let parsed = cst::parse_source(filename, lang, code);
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
             let cog = cst::analyze_cognitive(&parsed, thresholds);
             Ok(!cog.high_arity_callables.is_empty())
         }
+        "cognitive_nesting" => {
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
+            let cog = cst::analyze_cognitive(&parsed, thresholds);
+            Ok(!cog.overloaded_callables.is_empty())
+        }
+        "state_islands" => {
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
+            let cog = cst::analyze_cognitive(&parsed, thresholds);
+            Ok(cog.state_islands.len() >= 2)
+        }
+        "pub_super_fields" | "scattered_types" => {
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
+            let cog = cst::analyze_cognitive(&parsed, thresholds);
+            Ok(!cog.scattered_types.is_empty())
+        }
         "duplicate_scope" => {
-            let mut files = vec![cst::parse_source(filename, lang, code)];
+            let mut files = vec![cst::parse_source_with_config(
+                filename,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            )];
             if let (Some(pf), Some(ps)) = (peer_filename, peer_snippet) {
                 let plang = Lang::from_path(Path::new(pf)).unwrap_or(lang);
-                files.push(cst::parse_source(pf, plang, ps));
+                files.push(cst::parse_source_with_config(
+                    pf,
+                    plang,
+                    ps,
+                    compiler_macros,
+                    Some(queries),
+                ));
             }
             let dups = cst::detect_cg02_duplicates(&files, &[]);
             Ok(!dups.is_empty())
         }
         "error_handling" | "cfg_visibility" => {
-            let parsed = cst::parse_source(filename, lang, code);
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
             let has_cfg = category != "cfg_visibility"
                 || parsed
                     .guards
@@ -450,27 +655,27 @@ fn eval_rich_canary(
             Ok(has_cfg && (!parsed.error_swallows.is_empty() || !parsed.cg09_panic_hits.is_empty()))
         }
         "atomic_dirty" => {
-            let parsed = cst::parse_source(filename, lang, code);
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
             Ok(!parsed.cg07_dirty_hits.is_empty())
         }
+        "cg13_timeout" => {
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
+            Ok(!parsed.cg13_short_timeout_hits.is_empty())
+        }
         "guard_isolation" => {
-            let parsed = cst::parse_source(filename, lang, code);
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
             Ok(parsed
                 .guards
                 .iter()
                 .any(|g| !g.is_header_include_guard && !g.is_compiler_capability_only))
         }
         "hil_isolation" => {
-            static LOCK_RE: OnceLock<Regex> = OnceLock::new();
-            static HW_RE: OnceLock<Regex> = OnceLock::new();
-            let lock_re = LOCK_RE.get_or_init(|| {
-                Regex::new(r"(?i)\b(?:hil|bench|hw|target)_[a-z0-9_]*lock\b|\bflock\b|\bmsvcrt\.locking\b|\bFileLock\b")
-                    .expect("re")
-            });
-            let hw_re = HW_RE.get_or_init(|| {
-                Regex::new(r"(?i)serial\.Serial|openocd|probe-rs|esptool|libusb|WinUSB").expect("re")
-            });
-            Ok(hw_re.is_match(code) && !lock_re.is_match(code))
+            let parsed =
+                cst::parse_source_with_config(filename, lang, code, compiler_macros, Some(queries));
+            Ok(!parsed.hil_open_hits.is_empty() && parsed.hil_lock_hits.is_empty())
         }
         other => Err(format!("unknown canary category '{other}'")),
     }
@@ -482,14 +687,22 @@ fn eval_canary_case(
     code: &str,
     file_hint: &str,
     thresholds: &TriageThresholds,
+    compiler_macros: &[String],
+    queries: &cst::QueryPack,
 ) -> Result<bool, String> {
     match detector {
         "shell_clauses" => {
-            let clauses = cst::parse_shell_clauses(code);
-            Ok(clauses.len() > 1)
+            let empty_tbl = toml::map::Map::new();
+            Ok(eval_shell_clause_canary(&empty_tbl, code))
         }
         "cg01_arity" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             let cog = cst::analyze_cognitive(&parsed, thresholds);
             Ok(!cog.high_arity_callables.is_empty())
         }
@@ -498,52 +711,103 @@ fn eval_canary_case(
             let mut parsed_files = Vec::new();
             for (idx, chunk) in parts.iter().enumerate() {
                 let name = format!("canary_{idx}_{file_hint}");
-                parsed_files.push(cst::parse_source(&name, lang, chunk));
+                parsed_files.push(cst::parse_source_with_config(
+                    &name,
+                    lang,
+                    chunk,
+                    compiler_macros,
+                    Some(queries),
+                ));
             }
             let dups = cst::detect_cg02_duplicates(&parsed_files, &[]);
             Ok(!dups.is_empty())
         }
         "cg03_guard" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             Ok(parsed
                 .guards
                 .iter()
                 .any(|g| !g.is_header_include_guard && !g.is_compiler_capability_only))
         }
         "cg07_dirty" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             Ok(!parsed.cg07_dirty_hits.is_empty())
         }
         "cg09_swallow" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             Ok(!parsed.error_swallows.is_empty() || !parsed.cg09_panic_hits.is_empty())
         }
         "cg17_guard" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             Ok(!parsed.cg18_sleep_hits.is_empty()
                 || !parsed.cg13_short_timeout_hits.is_empty()
                 || !parsed.guards.is_empty())
         }
         "appeasement" => {
-            let parsed = cst::parse_source(file_hint, lang, code);
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
             Ok(!parsed.lint_gags.is_empty() || !parsed.error_swallows.is_empty())
         }
         "hil_lock" => {
-            let clauses = cst::parse_shell_clauses(code);
-            let hit = clauses.iter().any(|c| {
-                let l = c.to_ascii_lowercase();
-                l.contains("flash") || l.contains("openocd") || l.contains("probe-rs") || l.contains("esptool")
-            });
-            Ok(hit)
+            let parsed = cst::parse_source_with_config(
+                file_hint,
+                lang,
+                code,
+                compiler_macros,
+                Some(queries),
+            );
+            Ok(!parsed.hil_open_hits.is_empty() && parsed.hil_lock_hits.is_empty())
         }
         other => Err(format!("unknown canary detector '{other}'")),
     }
+}
+
+fn is_valid_gate_id(gate: &str) -> bool {
+    if let Some(rest) = gate.strip_prefix("CG-") {
+        if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<u8>() {
+                return (1..=18).contains(&n);
+            }
+        }
+    }
+    false
 }
 
 fn verify_canary_file(
     path: &Path,
     default_detector: &str,
     thresholds: &TriageThresholds,
+    compiler_macros: &[String],
+    queries: &cst::QueryPack,
 ) -> Result<usize, Vec<String>> {
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -569,6 +833,7 @@ fn verify_canary_file(
     }
     let mut errs = Vec::new();
     let mut checked = 0usize;
+    let mut pair_stats: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
         let Some(tbl) = item.as_table() else {
             errs.push(format!("{}: cases[{idx}] must be a table", path.display()));
@@ -579,14 +844,36 @@ fn verify_canary_file(
             .or_else(|| tbl.get("name"))
             .and_then(|v| v.as_str())
             .unwrap_or("unnamed");
+        let category = tbl.get("category").and_then(|v| v.as_str());
         let detector = tbl
             .get("detector")
             .and_then(|v| v.as_str())
             .unwrap_or(file_detector);
+        if let Some(gate) = tbl.get("gate").and_then(|v| v.as_str()) {
+            if !is_valid_gate_id(gate) {
+                errs.push(format!(
+                    "{}: canary '{id}' has invalid gate '{gate}' (expected CG-01..CG-18)",
+                    path.display()
+                ));
+            }
+        } else if category.is_some() {
+            errs.push(format!(
+                "{}: canary '{id}' missing required gate field (CG-01..CG-18)",
+                path.display()
+            ));
+        }
         let lang_s = tbl.get("lang").and_then(|v| v.as_str()).unwrap_or("rust");
-        let Some(lang) = Lang::from_name(lang_s) else {
-            errs.push(format!("{}: case '{id}' unknown lang '{lang_s}'", path.display()));
-            continue;
+        let lang = match Lang::from_name(lang_s) {
+            Some(l) => l,
+            None if category == Some("formal_weakening")
+                && matches!(lang_s.to_ascii_lowercase().as_str(), "tla" | "cfg" | "smt2") =>
+            {
+                Lang::Bash
+            }
+            None => {
+                errs.push(format!("{}: case '{id}' unknown lang '{lang_s}'", path.display()));
+                continue;
+            }
         };
         let ext = match lang {
             Lang::Rust => "rs",
@@ -603,10 +890,31 @@ fn verify_canary_file(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let expect_hit = tbl.get("expect_hit").and_then(|v| v.as_bool()).unwrap_or(true);
-        let result = if tbl.contains_key("category") {
-            eval_rich_canary(tbl, lang, thresholds)
+        if let Some(pid) = tbl.get("pair_id").and_then(|v| v.as_str()) {
+            let entry = pair_stats.entry(pid.to_string()).or_insert((false, false));
+            if expect_hit {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
+            }
+        } else if category.is_some() {
+            errs.push(format!(
+                "{}: canary '{id}' missing required pair_id",
+                path.display()
+            ));
+        }
+        let result = if category.is_some() {
+            eval_rich_canary(tbl, lang, thresholds, compiler_macros, queries)
         } else {
-            eval_canary_case(detector, lang, code, &file_hint, thresholds)
+            eval_canary_case(
+                detector,
+                lang,
+                code,
+                &file_hint,
+                thresholds,
+                compiler_macros,
+                queries,
+            )
         };
         match result {
             Ok(actual) => {
@@ -625,7 +933,18 @@ fn verify_canary_file(
             .or_else(|| tbl.get("pair_code"))
             .and_then(|v| v.as_str())
         {
-            match eval_canary_case(detector, lang, benign, &file_hint, thresholds) {
+            if let Some(pid) = tbl.get("pair_id").and_then(|v| v.as_str()) {
+                pair_stats.entry(pid.to_string()).or_insert((false, false)).1 = true;
+            }
+            match eval_canary_case(
+                detector,
+                lang,
+                benign,
+                &file_hint,
+                thresholds,
+                compiler_macros,
+                queries,
+            ) {
                 Ok(actual) => {
                     checked += 1;
                     if actual {
@@ -637,6 +956,14 @@ fn verify_canary_file(
                 }
                 Err(e) => errs.push(format!("{}: canary '{id}' benign: {e}", path.display())),
             }
+        }
+    }
+    for (pid, (has_pos, has_ben)) in pair_stats {
+        if !has_pos || !has_ben {
+            errs.push(format!(
+                "{}: pair_id '{pid}' must include >=1 expect_hit=true and >=1 expect_hit=false case (pos={has_pos}, benign={has_ben})",
+                path.display()
+            ));
         }
     }
     if errs.is_empty() {
@@ -653,8 +980,31 @@ fn abs_path_content_rules() -> &'static [(&'static str, Regex)] {
             ("WIN_ABS_PATH", Regex::new(r"[A-Za-z]:[\\/][A-Za-z0-9._\\/\-]+").expect("re")),
             ("UNIX_HOME_PATH", Regex::new(r"/(?:home|Users)/[A-Za-z0-9._-]+/[^\s\x22'<>|]+").expect("re")),
             ("WIN_URL_ABS_PATH", Regex::new(r"file:///[A-Za-z][^\s\x22'<>|]+").expect("re")),
+            ("WIN_URL_ENCODED_ABS_PATH", Regex::new(r"(?i)[A-Za-z]%3A(?:%5C|%2F|/|\\)[^\s\x22'<>|]+").expect("re")),
+            ("CREDENTIAL_TOKEN", Regex::new(r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{35}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)").expect("re")),
         ]
     })
+}
+
+fn walk_files_fallback(dir: &Path, sub_names: &BTreeSet<String>, root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if p.is_dir() {
+            if matches!(name, ".git" | "target" | "node_modules" | "venvs" | ".venv" | "__pycache__") {
+                continue;
+            }
+            if dir == root && sub_names.contains(name) {
+                continue;
+            }
+            walk_files_fallback(&p, sub_names, root, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
 }
 
 fn is_allowed_path_example(rel: &str) -> bool {
@@ -689,12 +1039,126 @@ fn superproject_tracked_files(root: &Path, sub_names: &BTreeSet<String>) -> Vec<
             return files;
         }
     }
-    Vec::new()
+    let mut files = Vec::new();
+    walk_files_fallback(root, sub_names, root, &mut files);
+    files.sort();
+    files
+}
+
+fn validate_kb_providers_json(path: &Path, label: &str, errors: &mut Vec<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!("unreadable {label}: {e}"));
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("invalid {label}: {e}"));
+            return;
+        }
+    };
+    let providers = if let Some(arr) = val.as_array() {
+        arr
+    } else if let Some(arr) = val.get("providers").and_then(|v| v.as_array()) {
+        arr
+    } else {
+        errors.push(format!("{label}: expected top-level array or object with 'providers' array"));
+        return;
+    };
+    for (idx, item) in providers.iter().enumerate() {
+        let ok = item
+            .as_object()
+            .and_then(|obj| obj.get("id").or_else(|| obj.get("name")))
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !ok {
+            errors.push(format!(
+                "{label}: providers[{idx}] must be an object with non-empty 'id' or 'name'"
+            ));
+        }
+    }
+}
+
+fn validate_skill_md(skill_name: &str, skill_md: &Path, exempt_boundary: &BTreeSet<String>, errors: &mut Vec<String>) {
+    let text = match fs::read_to_string(skill_md) {
+        Ok(s) => s,
+        Err(e) => {
+            errors.push(format!("unreadable skills/{skill_name}/SKILL.md: {e}"));
+            return;
+        }
+    };
+    let Some(rest) = text.strip_prefix("---\n") else {
+        errors.push(format!("skills/{skill_name}/SKILL.md: missing YAML frontmatter start '---'"));
+        return;
+    };
+    let Some((fm, body)) = rest.split_once("\n---\n").or_else(|| rest.strip_suffix("\n---").map(|s| (s, ""))) else {
+        errors.push(format!("skills/{skill_name}/SKILL.md: missing YAML frontmatter closing '---'"));
+        return;
+    };
+    let mut has_name = false;
+    let mut has_desc = false;
+    for line in fm.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("name:") {
+            if !v.trim().is_empty() {
+                has_name = true;
+            }
+        } else if let Some(v) = t.strip_prefix("description:") {
+            if !v.trim().is_empty() {
+                has_desc = true;
+            }
+        }
+    }
+    if !has_name {
+        errors.push(format!("skills/{skill_name}/SKILL.md: YAML frontmatter missing non-empty 'name'"));
+    }
+    if !has_desc {
+        errors.push(format!("skills/{skill_name}/SKILL.md: YAML frontmatter missing non-empty 'description'"));
+    }
+    if !exempt_boundary.contains(skill_name) {
+        let has_boundary = body
+            .lines()
+            .any(|l| l.trim().starts_with("## Boundary & Stop Conditions"));
+        if !has_boundary {
+            errors.push(format!(
+                "skills/{skill_name}/SKILL.md: missing '## Boundary & Stop Conditions' heading"
+            ));
+        }
+    }
+}
+
+fn dir_has_python_tests(tests_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(tests_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name.starts_with("test_") && name.ends_with(".py") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
     let mut root = PathBuf::from(".");
     let mut superproject = false;
+    let mut allow_rules_agents_md = false;
+    let mut rules_max_bytes = 4500usize;
+    let mut exempt_boundary: BTreeSet<String> = BTreeSet::new();
+    let mut test_python: Option<PathBuf> = None;
+    let mut skip_cargo_test = false;
+    let mut skip_tests = false;
+    let mut check_prose_stdin = false;
+    let mut max_chars = 360usize;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -705,13 +1169,88 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            s if s.starts_with("--root=") => {
+                root = PathBuf::from(s.trim_start_matches("--root="));
+            }
             "--superproject" => superproject = true,
+            "--allow-rules-agents-md" => allow_rules_agents_md = true,
+            "--rules-max-bytes" => match parse_flag_val(args, &mut i, "--rules-max-bytes") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) => rules_max_bytes = n,
+                    Err(_) => {
+                        eprintln!("ERROR: invalid --rules-max-bytes: {v}");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
+            s if s.starts_with("--rules-max-bytes=") => {
+                let v = s.trim_start_matches("--rules-max-bytes=");
+                match v.parse::<usize>() {
+                    Ok(n) => rules_max_bytes = n,
+                    Err(_) => {
+                        eprintln!("ERROR: invalid --rules-max-bytes: {v}");
+                        return 2;
+                    }
+                }
+            }
+            "--exempt-boundary-skill" => match parse_flag_val(args, &mut i, "--exempt-boundary-skill") {
+                Ok(v) => { exempt_boundary.insert(v); }
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
+            s if s.starts_with("--exempt-boundary-skill=") => {
+                exempt_boundary.insert(s.trim_start_matches("--exempt-boundary-skill=").to_string());
+            }
+            "--test-python" => match parse_flag_val(args, &mut i, "--test-python") {
+                Ok(v) => test_python = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
+            s if s.starts_with("--test-python=") => {
+                test_python = Some(PathBuf::from(s.trim_start_matches("--test-python=")));
+            }
+            "--skip-cargo-test" => skip_cargo_test = true,
+            "--skip-tests" => skip_tests = true,
+            "--check-prose-stdin" => check_prose_stdin = true,
+            "--max-chars" => match parse_flag_val(args, &mut i, "--max-chars") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) => max_chars = n,
+                    Err(_) => {
+                        eprintln!("ERROR: invalid --max-chars: {v}");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
             other => {
                 eprintln!("ERROR: unknown flag for plugin-verify: {other}");
                 return 2;
             }
         }
         i += 1;
+    }
+
+    if check_prose_stdin {
+        let mut buf = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+            eprintln!("ERROR: failed reading stdin: {e}");
+            return 2;
+        }
+        for (ln, len) in find_long_prose_lines(&buf, max_chars) {
+            println!("{ln}:{len}");
+        }
+        return 0;
     }
 
     let mut errors: Vec<String> = Vec::new();
@@ -744,14 +1283,24 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
     }
 
     let mut triage_cfg = TriageConfig::default();
-    let triage_path = root.join("config").join("triage_rules.toml");
-    if triage_path.is_file() {
-        match fs::read_to_string(&triage_path).and_then(|s| {
+    let local_triage = root.join("config").join("triage_rules.toml");
+    let parent_triage = root
+        .parent()
+        .map(|p| p.join("config").join("triage_rules.toml"));
+    let triage_path = if local_triage.is_file() {
+        Some(local_triage)
+    } else if !superproject {
+        parent_triage.filter(|p| p.is_file())
+    } else {
+        None
+    };
+    if let Some(ref tp) = triage_path {
+        match fs::read_to_string(tp).and_then(|s| {
             toml::from_str::<TriageConfig>(&s)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }) {
             Ok(c) => triage_cfg = c,
-            Err(e) => errors.push(format!("invalid config/triage_rules.toml: {e}")),
+            Err(e) => errors.push(format!("invalid {}: {e}", tp.display())),
         }
     }
 
@@ -776,7 +1325,7 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
 
     let queries_dir = root.join("config").join("queries");
     let mut queries_compiled = 0usize;
-    if queries_dir.is_dir() {
+    let query_pack = if queries_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&queries_dir) {
             let mut paths: Vec<PathBuf> = entries
                 .flatten()
@@ -805,7 +1354,16 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
                 }
             }
         }
-    }
+        match cst::QueryPack::load_from_dir(&queries_dir) {
+            Ok(pack) => pack,
+            Err(e) => {
+                errors.push(format!("failed loading QueryPack from '{}': {e}", queries_dir.display()));
+                cst::QueryPack::empty()
+            }
+        }
+    } else {
+        cst::QueryPack::empty()
+    };
 
     let canaries_dir = root.join("config").join("canaries");
     let mut canaries_checked = 0usize;
@@ -823,11 +1381,27 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                match verify_canary_file(&cp, &stem, &triage_cfg.thresholds) {
+                match verify_canary_file(
+                    &cp,
+                    &stem,
+                    &triage_cfg.thresholds,
+                    &triage_cfg.compiler_capability_macros,
+                    &query_pack,
+                ) {
                     Ok(n) => canaries_checked += n,
                     Err(es) => errors.extend(es),
                 }
             }
+        }
+    }
+
+    // Reject tracked mcp_config.json at root or nested paths.
+    if let Ok(o) = clean_git_cmd(&root)
+        .args(["ls-files", "--error-unmatch", "mcp_config.json"])
+        .output()
+    {
+        if o.status.success() {
+            errors.push("tracked mcp_config.json is forbidden (use mcp_config.example.json)".to_string());
         }
     }
 
@@ -867,7 +1441,8 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
             .unwrap_or_default();
         let check_lf = LF_REQUIRED_EXTS.contains(&ext.as_str())
             || LF_REQUIRED_NAMES.contains(&name)
-            || rel.contains(".githooks/");
+            || rel.contains(".githooks/")
+            || rel == "bin/agy-gate-run.cmd";
         if check_lf {
             if let Ok(bytes) = fs::read(&path) {
                 if bytes.contains(&b'\r') {
@@ -875,7 +1450,9 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
                 }
             }
         }
-        let is_text = LF_REQUIRED_EXTS.contains(&ext.as_str()) || LF_REQUIRED_NAMES.contains(&name);
+        let is_text = LF_REQUIRED_EXTS.contains(&ext.as_str())
+            || LF_REQUIRED_NAMES.contains(&name)
+            || rel.contains(".githooks/");
         if is_text && !is_allowed_path_example(&rel) {
             if let Ok(text) = fs::read_to_string(&path) {
                 for (lineno, line) in text.lines().enumerate() {
@@ -894,13 +1471,21 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
                         if let Some(m) = pat.find(line) {
                             let prev_ok = m.start() == 0
                                 || !line.as_bytes()[m.start() - 1].is_ascii_alphanumeric();
-                            if prev_ok || *rid == "WIN_URL_ABS_PATH" {
+                            if prev_ok
+                                || *rid == "WIN_URL_ABS_PATH"
+                                || *rid == "CREDENTIAL_TOKEN"
+                            {
                                 errors.push(format!("{rid} in {rel}:{ln}: '{}'", m.as_str()));
                             }
                         }
                     }
                 }
                 if ext == "md" {
+                    for (ln, len) in find_long_prose_lines(&text, 360) {
+                        errors.push(format!(
+                            "markdown prose line >= 360 chars ({len}) in {rel}:{ln}"
+                        ));
+                    }
                     for (ln, count, preview) in find_anti_telegraph_lines(&text, max_clauses) {
                         errors.push(format!(
                             "anti-telegraph bullet ({count} >= {max_clauses} clauses) in {rel}:{ln}: {preview}"
@@ -911,15 +1496,123 @@ pub fn run_plugin_verify_cli(args: &[String]) -> i32 {
         }
     }
 
-    let kb_path = root.join("global-skill-router").join("kb_providers.json");
-    if kb_path.is_file() {
-        match fs::read_to_string(&kb_path) {
-            Ok(s) => {
-                if let Err(e) = serde_json::from_str::<serde_json::Value>(&s) {
-                    errors.push(format!("invalid global-skill-router/kb_providers.json: {e}"));
+    if !superproject {
+        let rules_dir = root.join("rules");
+        if rules_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&rules_dir) {
+                let mut rule_files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md"))
+                    .collect();
+                rule_files.sort();
+                for rf in rule_files {
+                    let rname = rf.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if !allow_rules_agents_md {
+                        errors.push(format!("domain plugin must not contain rules/{rname}"));
+                    } else if rname != "AGENTS.md" {
+                        errors.push(format!("only rules/AGENTS.md is allowed, found rules/{rname}"));
+                    } else {
+                        let sz = rf.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                        if sz > rules_max_bytes {
+                            errors.push(format!(
+                                "rules/AGENTS.md size {sz} bytes exceeds limit {rules_max_bytes}"
+                            ));
+                        }
+                    }
                 }
             }
-            Err(e) => errors.push(format!("unreadable global-skill-router/kb_providers.json: {e}")),
+        }
+
+        let skills_dir = root.join("skills");
+        if skills_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&skills_dir) {
+                let mut sdirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                sdirs.sort();
+                for sd in sdirs {
+                    let sname = sd.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    let skill_md = sd.join("SKILL.md");
+                    if skill_md.is_file() {
+                        validate_skill_md(sname, &skill_md, &exempt_boundary, &mut errors);
+                    }
+                }
+            }
+        }
+    }
+
+    let kb_local = root.join("kb_providers.json");
+    if kb_local.is_file() {
+        validate_kb_providers_json(&kb_local, "kb_providers.json", &mut errors);
+    }
+    let kb_sub = root.join("global-skill-router").join("kb_providers.json");
+    if kb_sub.is_file() {
+        validate_kb_providers_json(&kb_sub, "global-skill-router/kb_providers.json", &mut errors);
+    }
+
+    if !superproject && !skip_tests {
+        let tests_dir = root.join("tests");
+        if dir_has_python_tests(&tests_dir) {
+            let py_opt = test_python
+                .clone()
+                .or_else(|| crate::formal::find_in_path(&["python3", "python", "python.exe"]));
+            match py_opt {
+                Some(py) => {
+                    match Command::new(&py)
+                        .args(["-B", "-m", "unittest", "discover", "-s"])
+                        .arg(&tests_dir)
+                        .arg("-v")
+                        .env("PYTHONDONTWRITEBYTECODE", "1")
+                        .current_dir(&root)
+                        .status()
+                    {
+                        Ok(st) if st.success() => {}
+                        Ok(st) => errors.push(format!(
+                            "python unittest failed (exit {:?})",
+                            st.code()
+                        )),
+                        Err(e) => errors.push(format!("failed running python unittest: {e}")),
+                    }
+                }
+                None => errors.push("python executable not found for tests/ unittest discover".to_string()),
+            }
+        }
+    }
+
+    if superproject && !skip_cargo_test {
+        let dirty = clean_git_cmd(&root)
+            .args(["status", "--porcelain", "--", "tools/agy-gate"])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false);
+        if dirty {
+            match user_home_dir() {
+                Ok(home) => {
+                    let plat = platform_cache_dir_name();
+                    let tdir = home
+                        .join(".gemini")
+                        .join("cache")
+                        .join("agy-gate")
+                        .join(format!("build-{plat}"));
+                    match Command::new("cargo")
+                        .args(["test", "--locked", "--manifest-path"])
+                        .arg(crate_dir.join("Cargo.toml"))
+                        .env("CARGO_TARGET_DIR", &tdir)
+                        .status()
+                    {
+                        Ok(st) if st.success() => {}
+                        Ok(st) => errors.push(format!(
+                            "cargo test failed (exit {:?})",
+                            st.code()
+                        )),
+                        Err(e) => errors.push(format!("failed running cargo test: {e}")),
+                    }
+                }
+                Err(e) => errors.push(format!("cannot resolve cache target dir for cargo test: {e}")),
+            }
         }
     }
 
@@ -965,29 +1658,7 @@ fn gitlink_sha(root: &Path, name: &str) -> String {
     String::new()
 }
 
-pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
-    let mut root = PathBuf::from(".");
-    let mut check_only = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--root" => match parse_flag_val(args, &mut i, "--root") {
-                Ok(v) => root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            },
-            "--check" => check_only = true,
-            "sync-pointers" => check_only = false,
-            other => {
-                eprintln!("ERROR: unknown flag for plugin-sync: {other}");
-                return 2;
-            }
-        }
-        i += 1;
-    }
-
+pub fn plugin_sync_with_options(root: &Path, check_only: bool, install_hooks: bool) -> i32 {
     let gm_path = root.join(".gitmodules");
     let gm_text = match fs::read_to_string(&gm_path) {
         Ok(s) => s,
@@ -996,14 +1667,55 @@ pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let subs: Vec<String> = parse_gitmodules(&gm_text).into_keys().collect();
-    let root_ref = &root;
+    let subs: Vec<(String, String)> = parse_gitmodules(&gm_text)
+        .into_iter()
+        .map(|(k, v)| {
+            let branch = v
+                .get("branch")
+                .cloned()
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            (k, branch)
+        })
+        .collect();
 
+    if install_hooks {
+        let mut all_ok = true;
+        let targets = std::iter::once((".".to_string(), root.to_path_buf())).chain(
+            subs.iter()
+                .map(|(name, _)| (name.clone(), root.join(name))),
+        );
+        for (label, dir) in targets {
+            if !dir.is_dir() {
+                eprintln!("ERROR: missing repo dir '{label}'");
+                all_ok = false;
+                continue;
+            }
+            match clean_git_cmd(&dir)
+                .args(["config", "core.hooksPath", ".githooks"])
+                .status()
+            {
+                Ok(st) if st.success() => println!("hooksPath=.githooks set in {label}"),
+                Ok(st) => {
+                    eprintln!("ERROR: git config failed in {label} (exit {:?})", st.code());
+                    all_ok = false;
+                }
+                Err(e) => {
+                    eprintln!("ERROR: failed invoking git in {label}: {e}");
+                    all_ok = false;
+                }
+            }
+        }
+        return if all_ok { 0 } else { 2 };
+    }
+
+    let root_ref = root;
     let statuses: Vec<SubmoduleStatus> = thread::scope(|s| {
         let handles: Vec<_> = subs
             .iter()
-            .map(|name| {
+            .map(|(name, branch)| {
                 let name = name.as_str();
+                let branch = branch.as_str();
                 s.spawn(move || {
                     let sub_dir = root_ref.join(name);
                     if !sub_dir.is_dir() {
@@ -1030,8 +1742,9 @@ pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
                         .output()
                         .map(|o| o.status.success() && o.stdout.is_empty())
                         .unwrap_or(false);
+                    let remote_ref = format!("refs/remotes/origin/{branch}");
                     let pushed = clean_git_cmd(&sub_dir)
-                        .args(["merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"])
+                        .args(["merge-base", "--is-ancestor", "HEAD", &remote_ref])
                         .output()
                         .map(|o| o.status.success())
                         .unwrap_or(false);
@@ -1088,9 +1801,9 @@ pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
         return 2;
     }
     if !check_only && !subs.is_empty() {
-        let mut cmd = clean_git_cmd(&root);
+        let mut cmd = clean_git_cmd(root);
         cmd.arg("add").arg("--");
-        for name in &subs {
+        for (name, _) in &subs {
             cmd.arg(name);
         }
         match cmd.status() {
@@ -1108,9 +1821,39 @@ pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
     0
 }
 
+pub fn run_plugin_sync_cli(args: &[String]) -> i32 {
+    let mut root = PathBuf::from(".");
+    let mut check_only = true;
+    let mut install_hooks = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => match parse_flag_val(args, &mut i, "--root") {
+                Ok(v) => root = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    return 2;
+                }
+            },
+            s if s.starts_with("--root=") => {
+                root = PathBuf::from(s.trim_start_matches("--root="));
+            }
+            "--check" => check_only = true,
+            "sync-pointers" => check_only = false,
+            "--install-hooks" | "install-hooks" => install_hooks = true,
+            other => {
+                eprintln!("ERROR: unknown flag for plugin-sync: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    plugin_sync_with_options(&root, check_only, install_hooks)
+}
+
 // ---------- Plugin Audit (Read-Only Coupling Scanner) ----------
 
-fn collect_audit_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_audit_files(sub_dir: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1121,18 +1864,70 @@ fn collect_audit_files(dir: &Path, out: &mut Vec<PathBuf>) {
             if matches!(name, ".git" | "venvs" | ".venv" | "node_modules" | "__pycache__" | "target") {
                 continue;
             }
-            collect_audit_files(&p, out);
+            collect_audit_files(sub_dir, &p, out);
         } else if p.is_file() {
+            let rel = p
+                .strip_prefix(sub_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
             let ext = p
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "md" | "py" | "sh" | "toml" | "json" | "rs" | "c" | "h") {
+            if rel.starts_with(".githooks/")
+                || rel.contains("/.githooks/")
+                || matches!(
+                    ext.as_str(),
+                    "md" | "py" | "sh" | "toml" | "json" | "rs" | "c" | "h" | "yaml" | "yml"
+                )
+            {
                 out.push(p);
             }
         }
     }
+}
+
+fn find_upward_parent_escape(line: &str, file_depth: usize) -> Option<String> {
+    static DOTDOT_RE: OnceLock<Regex> = OnceLock::new();
+    static FILE_PARENT_RE: OnceLock<Regex> = OnceLock::new();
+    static ROOT_PARENT_RE: OnceLock<Regex> = OnceLock::new();
+    static PY_REL_IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    let dotdot_re = DOTDOT_RE
+        .get_or_init(|| Regex::new(r"(?:(?:\.\./)+)([A-Za-z0-9._/\-]*)").expect("re"));
+    let file_parent_re = FILE_PARENT_RE
+        .get_or_init(|| Regex::new(r"Path\(__file__\)(?:\.resolve\(\))?((?:\.parent)+)").expect("re"));
+    let root_parent_re = ROOT_PARENT_RE
+        .get_or_init(|| Regex::new(r"\b(?:REPO_ROOT|PLUGIN_ROOT|ROOT)((?:\.parent)+)").expect("re"));
+    let py_rel_re = PY_REL_IMPORT_RE
+        .get_or_init(|| Regex::new(r"^\s*from\s+(\.{2,})([A-Za-z0-9_.]*)").expect("re"));
+
+    for m in dotdot_re.find_iter(line) {
+        let matched = m.as_str();
+        let hops = matched.matches("../").count();
+        if matched.contains("../scripts/_plugin_verifier") || hops > file_depth {
+            return Some(matched.to_string());
+        }
+    }
+    if let Some(c) = file_parent_re.captures(line) {
+        let parents = c[1].matches(".parent").count();
+        if parents > file_depth + 1 {
+            return Some(c[0].to_string());
+        }
+    }
+    if let Some(c) = root_parent_re.captures(line) {
+        if c[1].matches(".parent").count() >= 1 {
+            return Some(c[0].to_string());
+        }
+    }
+    if let Some(c) = py_rel_re.captures(line) {
+        let dots = c[1].len();
+        if dots.saturating_sub(1) > file_depth {
+            return Some(c[0].trim().to_string());
+        }
+    }
+    None
 }
 
 pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
@@ -1152,10 +1947,34 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
                 .map(|r| (n.clone(), r))
         })
         .collect();
-    static UPWARD_RE: OnceLock<Regex> = OnceLock::new();
-    let upward_re = UPWARD_RE.get_or_init(|| {
-        Regex::new(r#"(?:\.\./[A-Za-z0-9._-]+|from\s+\.\.[A-Za-z0-9_.]*|parent\.parent)"#).expect("re")
-    });
+
+    // Index all submodules' skills/<skill_name> directories for cross-plugin skill-name coupling checks.
+    let mut skill_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for sub in &sub_names {
+        let sdir = root.join(sub).join("skills");
+        if let Ok(entries) = fs::read_dir(&sdir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() && p.join("SKILL.md").is_file() {
+                    if let Some(sn) = p.file_name().and_then(|s| s.to_str()) {
+                        skill_owners
+                            .entry(sn.to_string())
+                            .or_default()
+                            .insert(sub.clone());
+                    }
+                }
+            }
+        }
+    }
+    let skill_pats: Vec<(String, BTreeSet<String>, Regex)> = skill_owners
+        .into_iter()
+        .filter(|(sn, _)| !sub_names.contains(sn))
+        .filter_map(|(sn, owners)| {
+            Regex::new(&format!(r"\b{}\b", regex::escape(&sn)))
+                .ok()
+                .map(|r| (sn, owners, r))
+        })
+        .collect();
 
     for sub in &sub_names {
         let sub_dir = root.join(sub);
@@ -1183,13 +2002,10 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
             }
         }
 
-        // (d) MCP server multi-entry check
-        for cfg_name in ["mcp_config.example.json", "mcp_config.json"] {
-            let mcp_p = sub_dir.join(cfg_name);
-            if !mcp_p.is_file() {
-                continue;
-            }
-            if let Ok(s) = fs::read_to_string(&mcp_p) {
+        // (d) Deterministic multi_domain_mcp from tracked files only (never gitignored mcp_config.json)
+        let mcp_ex = sub_dir.join("mcp_config.example.json");
+        if mcp_ex.is_file() {
+            if let Ok(s) = fs::read_to_string(&mcp_ex) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
                     if let Some(servers) = v.get("mcpServers").and_then(|x| x.as_object()) {
                         if servers.len() > 1 {
@@ -1198,18 +2014,73 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
                                 submodule: sub.clone(),
                                 kind: "multi_domain_mcp".into(),
                                 target: names.join(","),
-                                file: cfg_name.into(),
+                                file: "mcp_config.example.json".into(),
                                 line: 1,
-                                snippet: format!("{} servers in {cfg_name}", servers.len()),
+                                snippet: format!("{} servers in mcp_config.example.json", servers.len()),
                             });
                         }
                     }
                 }
             }
         }
+        let kb_p = sub_dir.join("kb_providers.json");
+        if kb_p.is_file() {
+            if let Ok(s) = fs::read_to_string(&kb_p) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                    let mut plugins: BTreeSet<String> = BTreeSet::new();
+                    if let Some(provs) = v.get("providers").and_then(|x| x.as_array()) {
+                        for prov in provs {
+                            if let Some(srcs) = prov.get("sources").and_then(|x| x.as_array()) {
+                                for src in srcs {
+                                    let kind = src.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+                                    if matches!(kind, "mcp_tool" | "mcp_repo") {
+                                        if let Some(p) = src.get("plugin").and_then(|x| x.as_str()) {
+                                            plugins.insert(p.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if plugins.len() > 1 {
+                        let list: Vec<String> = plugins.into_iter().collect();
+                        sub_findings.push(SubmoduleCouplingFinding {
+                            submodule: sub.clone(),
+                            kind: "multi_domain_mcp".into(),
+                            target: list.join(","),
+                            file: "kb_providers.json".into(),
+                            line: 1,
+                            snippet: format!("{} MCP plugin domains in kb_providers.json", list.len()),
+                        });
+                    }
+                }
+            }
+        }
+        let rules_agents = sub_dir.join("rules").join("AGENTS.md");
+        if rules_agents.is_file() {
+            if let Ok(s) = fs::read_to_string(&rules_agents) {
+                let mut refs: BTreeSet<String> = BTreeSet::new();
+                for (other, pat) in &name_pats {
+                    if other != sub && pat.is_match(&s) {
+                        refs.insert(other.clone());
+                    }
+                }
+                if refs.len() > 1 {
+                    let list: Vec<String> = refs.into_iter().collect();
+                    sub_findings.push(SubmoduleCouplingFinding {
+                        submodule: sub.clone(),
+                        kind: "multi_domain_mcp".into(),
+                        target: list.join(","),
+                        file: "rules/AGENTS.md".into(),
+                        line: 1,
+                        snippet: format!("{} plugin domains referenced in rules/AGENTS.md", list.len()),
+                    });
+                }
+            }
+        }
 
         let mut files = Vec::new();
-        collect_audit_files(&sub_dir, &mut files);
+        collect_audit_files(&sub_dir, &sub_dir, &mut files);
         files.sort();
         for f in files {
             let rel = f
@@ -1217,6 +2088,7 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
                 .unwrap_or(&f)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let file_depth = rel.matches('/').count();
             let ext = f
                 .extension()
                 .and_then(|s| s.to_str())
@@ -1228,7 +2100,7 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
             for (idx, line) in text.lines().enumerate() {
                 let ln = idx + 1;
                 let snip: String = line.trim().chars().take(120).collect();
-                // (a) cross_plugin_ref
+                // (a) cross_plugin_ref (submodule names + sibling skill names)
                 for (other, pat) in &name_pats {
                     if other == sub {
                         continue;
@@ -1244,22 +2116,33 @@ pub fn audit_submodules(root: &Path) -> Result<CouplingAuditReport, String> {
                         });
                     }
                 }
-                // (b) upward_parent_import
-                if let Some(m) = upward_re.find(line) {
-                    let matched = m.as_str();
-                    let is_safe_same_plugin = matched == "../README.md"
-                        || matched == "../references"
-                        || matched == "../scripts";
-                    if !is_safe_same_plugin {
-                        sub_findings.push(SubmoduleCouplingFinding {
-                            submodule: sub.clone(),
-                            kind: "upward_parent_import".into(),
-                            target: matched.to_string(),
-                            file: rel.clone(),
-                            line: ln,
-                            snippet: snip,
-                        });
+                for (skill_name, owners, pat) in &skill_pats {
+                    if owners.contains(sub) {
+                        continue;
                     }
+                    if pat.is_match(line) {
+                        for owner in owners {
+                            sub_findings.push(SubmoduleCouplingFinding {
+                                submodule: sub.clone(),
+                                kind: "cross_plugin_ref".into(),
+                                target: format!("{owner}:{skill_name}"),
+                                file: rel.clone(),
+                                line: ln,
+                                snippet: snip.clone(),
+                            });
+                        }
+                    }
+                }
+                // (b) depth-aware upward_parent_import
+                if let Some(matched) = find_upward_parent_escape(line, file_depth) {
+                    sub_findings.push(SubmoduleCouplingFinding {
+                        submodule: sub.clone(),
+                        kind: "upward_parent_import".into(),
+                        target: matched,
+                        file: rel.clone(),
+                        line: ln,
+                        snippet: snip,
+                    });
                 }
             }
             // (e) anti_telegraph

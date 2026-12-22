@@ -1,9 +1,11 @@
 use agy_gate::cst::{
     analyze_cognitive, build_focal_slice, compile_scm_query, detect_cg02_duplicates,
-    extract_constant_value, is_sibling_backend_peer, parse_shell_clauses, parse_source,
+    extract_constant_value, is_duplicate_symbol_pair, is_sibling_backend_peer, parse_shell_clauses,
+    parse_source, parse_source_with_config, QueryPack,
 };
 use agy_gate::graph_rope::{
-    build_rope_context, detect_appeasements, detect_shallow_split_appeasement,
+    build_rope_context, detect_appeasements, detect_formal_contract_weakening,
+    detect_shallow_split_appeasement, detect_shallow_split_appeasement_with_arity,
     discover_ancestor_configs, find_coupled_field_peers, find_lifecycle_pairs,
     match_weighted_routes,
 };
@@ -843,4 +845,540 @@ struct S5 { int e; };
         .all(|g| g.is_header_include_guard || g.is_compiler_capability_only));
     let cog = analyze_cognitive(&hdr_parsed, &TriageThresholds::default());
     assert!(cog.state_islands.len() < 2);
+}
+
+#[test]
+fn query_pack_loads_all_five_and_detects_hil_and_custom_gate() {
+    let qdir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("config")
+        .join("queries");
+    let pack = QueryPack::load_from_dir(&qdir).expect("all 5 config/queries/*.scm must compile");
+    for lang in [Lang::Rust, Lang::C, Lang::Cpp, Lang::Python, Lang::Bash] {
+        assert!(pack.get(lang).is_some(), "missing query for {lang:?}");
+    }
+
+    // Comments must NOT trigger @cg18.hil_open or @cg18.hil_lock, while code in test/bench files MUST.
+    let py_src = r#"
+# serial.Serial('/dev/ttyUSB0')
+# hil_probe_lock
+def test_flash_hw():
+    with open(hil_probe_lock):
+        ser = serial.Serial('/dev/ttyUSB0')
+        usb.core.find(idVendor=0x1234)
+        hid.device()
+        esptool.main()
+        subprocess.run("openocd -f board.cfg", shell=True)
+        return ser
+"#;
+    let py_parsed = parse_source_with_config("tests/test_hil.py", Lang::Python, py_src, &[], Some(&pack));
+    assert!(
+        !py_parsed.hil_open_hits.iter().any(|(l, _)| *l == 2),
+        "comment must not trigger hil_open: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        !py_parsed.hil_lock_hits.iter().any(|(l, _)| *l == 3),
+        "comment must not trigger hil_lock: {:?}",
+        py_parsed.hil_lock_hits
+    );
+    assert!(
+        py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("serial.Serial")),
+        "expected serial.Serial hit: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("usb.core.find")),
+        "expected usb.core.find hit: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("hid.device")),
+        "expected hid.device hit: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("esptool.main")),
+        "expected esptool.main hit: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        py_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("openocd -f board.cfg")),
+        "expected subprocess string openocd hit: {:?}",
+        py_parsed.hil_open_hits
+    );
+    assert!(
+        py_parsed.hil_lock_hits.iter().any(|(_, s)| s.contains("hil_probe_lock")),
+        "expected hil_probe_lock hit: {:?}",
+        py_parsed.hil_lock_hits
+    );
+
+    let sh_src = "# openocd -f board.cfg\n# target_bench_lock\nopenocd -f board.cfg\nLOCK=/tmp/target_bench_lock\nsleep 1\n";
+    let sh_parsed = parse_source_with_config("hil/run.sh", Lang::Bash, sh_src, &[], Some(&pack));
+    assert!(!sh_parsed.hil_open_hits.iter().any(|(l, _)| *l == 1));
+    assert!(!sh_parsed.hil_lock_hits.iter().any(|(l, _)| *l == 2));
+    assert!(sh_parsed.hil_open_hits.iter().any(|(l, s)| *l == 3 && s.contains("openocd")));
+    assert!(sh_parsed.hil_lock_hits.iter().any(|(l, s)| *l == 4 && s.contains("target_bench_lock")));
+    assert_eq!(sh_parsed.cg18_sleep_hits.len(), 1, "sleep should be deduped: {:?}", sh_parsed.cg18_sleep_hits);
+
+    let rs_hil = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn probe_check() {
+        let _l = "bench_usb_lock";
+        let _ = std::process::Command::new("probe-rs");
+    }
+}
+"#;
+    let rs_hil_parsed = parse_source_with_config("src/lib.rs", Lang::Rust, rs_hil, &[], Some(&pack));
+    assert!(
+        rs_hil_parsed.hil_open_hits.iter().any(|(_, s)| s.contains("probe-rs")),
+        "hil_open must remain active in #[cfg(test)]: {:?}",
+        rs_hil_parsed.hil_open_hits
+    );
+    assert!(
+        rs_hil_parsed.hil_lock_hits.iter().any(|(_, s)| s.contains("bench_usb_lock")),
+        "hil_lock must remain active in #[cfg(test)]: {:?}",
+        rs_hil_parsed.hil_lock_hits
+    );
+
+    // Hot-reload custom @gate.cg10.blocking_fs rule from a temp dir.
+    let tmp = common::make_temp_dir("s11a", "scm_hot_reload");
+    fs::write(
+        tmp.join("rust.scm"),
+        r#"
+((call_expression
+  function: (_) @_fn) @gate.cg10.blocking_fs
+  (#match? @_fn "std::fs::read"))
+"#,
+    )
+    .unwrap();
+    let custom = QueryPack::load_from_dir(&tmp).unwrap();
+    let rs_src = r#"
+// std::fs::read("ignored")
+fn prod_hot() {
+    let _ = std::fs::read("a.bin");
+}
+#[test]
+fn test_reads_fixture() {
+    let _ = std::fs::read("b.bin");
+}
+"#;
+    let p = parse_source_with_config("src/hot.rs", Lang::Rust, rs_src, &[], Some(&custom));
+    assert_eq!(
+        p.scm_gate_hits.len(),
+        1,
+        "expected only prod std::fs::read hit: {:?}",
+        p.scm_gate_hits
+    );
+    assert_eq!(p.scm_gate_hits[0].0, "CG-10");
+    assert_eq!(p.scm_gate_hits[0].1, "Declarative .scm rule (blocking_fs)");
+    assert_eq!(p.scm_gate_hits[0].2, 4);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn compiler_macros_injection_and_c_qualifier_comment_stripping() {
+    let hdr = r#"
+#if defined(MY_CUSTOM_COMPILER_CAP)
+#define FAST_HINT 1
+#endif
+int /* inline note */ plain_api(int x) {
+    return x;
+}
+"#;
+    let without = parse_source_with_config("include/cap.h", Lang::C, hdr, &[], None);
+    let g_without = without
+        .guards
+        .iter()
+        .find(|g| g.raw_text.contains("MY_CUSTOM_COMPILER_CAP"))
+        .unwrap();
+    assert!(!g_without.is_compiler_capability_only);
+    let f = without.callables.iter().find(|c| c.name == "plain_api").unwrap();
+    assert!(!f.is_inline, "/* inline note */ comment must not set is_inline");
+
+    let with = parse_source_with_config(
+        "include/cap.h",
+        Lang::C,
+        hdr,
+        &["MY_CUSTOM_COMPILER_CAP".to_string()],
+        None,
+    );
+    let g_with = with
+        .guards
+        .iter()
+        .find(|g| g.raw_text.contains("MY_CUSTOM_COMPILER_CAP"))
+        .unwrap();
+    assert!(g_with.is_compiler_capability_only);
+}
+
+#[test]
+fn rust_braced_use_tree_expansion() {
+    let src = "use crate::a::{b, c::{d, e as f, self}};\nuse crate::x::y as z;\n";
+    let parsed = parse_source("src/u.rs", Lang::Rust, src);
+    let targets: Vec<&str> = parsed.imports.iter().map(|i| i.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec![
+            "crate::a::b",
+            "crate::a::c::d",
+            "crate::a::c::e",
+            "crate::a::c",
+            "crate::x::y",
+        ]
+    );
+}
+
+#[test]
+fn formal_contract_weakening_tla_cfg_smt2_and_shallow_split() {
+    // .tla with \* and (* ... *) comments (comments must not inflate before count).
+    let tla_bef = r#"
+\* INVARIANT FakeLineComment
+(* INVARIANT FakeBlockComment
+   (* nested comment *)
+*)
+INVARIANT SafetyA
+THEOREM ThmOne == TRUE
+"#;
+    let tla_aft = "INVARIANT SafetyA\n";
+    let d_tla = detect_formal_contract_weakening("spec/m.tla", Some(tla_bef), Some(tla_aft));
+    assert_eq!(d_tla.len(), 1, "only THEOREM decreased: {d_tla:?}");
+    assert!(d_tla[0].detail.contains("THEOREM"));
+
+    // Whole-file deletion / empty file.
+    let d_tla_del = detect_formal_contract_weakening("spec/m.tla", Some(tla_bef), None);
+    assert_eq!(d_tla_del.len(), 2, "expected INVARIANT + THEOREM drop: {d_tla_del:?}");
+    let d_tla_empty = detect_formal_contract_weakening("spec/m.tla", Some(tla_bef), Some("   \n"));
+    assert_eq!(d_tla_empty.len(), 2);
+
+    // .cfg single-line and multi-line INVARIANTS/PROPERTIES bounded by TLC keywords.
+    let cfg_bef = r#"
+SPECIFICATION Spec
+INVARIANTS
+  InvOne
+  \* INVARIANT CommentedOut
+  InvTwo
+PROPERTIES
+  PropLive
+CHECK_DEADLOCK FALSE
+"#;
+    let cfg_aft = r#"
+SPECIFICATION Spec
+INVARIANT InvOne
+CHECK_DEADLOCK FALSE
+"#;
+    let d_cfg = detect_formal_contract_weakening("spec/m.cfg", Some(cfg_bef), Some(cfg_aft));
+    assert_eq!(d_cfg.len(), 2, "expected INVARIANT + PROPERTY drop: {d_cfg:?}");
+    assert!(d_cfg.iter().any(|d| d.detail.contains("INVARIANT") && d.detail.contains("2 -> 1")));
+    assert!(d_cfg.iter().any(|d| d.detail.contains("PROPERTY") && d.detail.contains("1 -> 0")));
+
+    // .smt2 compact delimiter, multi-assert line, comments, strings, deletion.
+    let smt_bef = "; (assert (> z 0))\n(echo \"(assert (> q 0))\")\n(assert(> x 0)) (assert (< x 8))\n(assert_eq x y)\n";
+    let smt_aft = "(assert(> x 0))\n";
+    let d_smt = detect_formal_contract_weakening("spec/p.smt2", Some(smt_bef), Some(smt_aft));
+    assert_eq!(d_smt.len(), 1);
+    assert!(d_smt[0].detail.contains("2 -> 1"), "detail={}", d_smt[0].detail);
+    let d_smt_del = detect_formal_contract_weakening("spec/p.smt2", Some(smt_bef), None);
+    assert_eq!(d_smt_del.len(), 1);
+    assert!(d_smt_del[0].detail.contains("2 -> 0"));
+
+    // CST eq_assertion_count catches assert_eq! moved into comment.
+    let eq_bef = "#[test]\nfn t() { assert_eq!(1, 1); }\n";
+    let eq_aft = "#[test]\nfn t() { // assert_eq!(1, 1);\n assert!(Ok::<(), ()>(()).is_ok()); }\n";
+    let bp = parse_source("tests/eq.rs", Lang::Rust, eq_bef);
+    let ap = parse_source("tests/eq.rs", Lang::Rust, eq_aft);
+    assert_eq!(bp.eq_assertion_count, 1);
+    assert_eq!(ap.eq_assertion_count, 0);
+    let d_eq = detect_appeasements(Some(&bp), &ap, Some(eq_bef), eq_aft);
+    assert!(d_eq.iter().any(|d| d.kind == AppeasementKind::AssertionWeakening));
+
+    // detect_shallow_split_appeasement_with_arity filters non-code, test paths, other dirs, test callables.
+    let bef = parse_source("src/core/a.rs", Lang::Rust, "fn ok() {}\n");
+    let aft = parse_source(
+        "src/core/a.rs",
+        Lang::Rust,
+        "fn wide(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) {}\n#[test]\nfn test_wide(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) {}\n",
+    );
+    assert!(detect_shallow_split_appeasement_with_arity(
+        &["src/core/notes.md".to_string(), "tests/new_test.rs".to_string(), "src/other/b.rs".to_string()],
+        std::slice::from_ref(&bef),
+        std::slice::from_ref(&aft),
+        6,
+    )
+    .is_empty());
+    let hit = detect_shallow_split_appeasement_with_arity(
+        &["src/core/b.rs".to_string()],
+        &[bef],
+        &[aft],
+        6,
+    );
+    assert_eq!(hit.len(), 1);
+    assert!(hit[0].detail.contains("0 -> 1"), "test fn must be excluded: {hit:?}");
+}
+
+#[test]
+fn shell_clauses_windows_powershell_wsl_and_fail_closed() {
+    assert_eq!(
+        parse_shell_clauses(r#"cd "R:\workSpace\A2DP\"; git commit -m "ship""#),
+        vec![r#"cd "R:\workSpace\A2DP\""#, r#"git commit -m "ship""#]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"if ($true) { git commit -m x }"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"$null = git commit -m x"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"$(git commit -m x)"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses("# Don't\n[void](git commit -m x)"),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"wsl git commit -m x"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"wsl -d Ubuntu -u root --cd /mnt/r/repo -- git commit -m x"#),
+        vec![
+            "\0AGY_SUBSHELL_BEGIN",
+            "Set-Location \"/mnt/r/repo\"",
+            "git commit -m x",
+            "\0AGY_SUBSHELL_END"
+        ]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"&"git" commit -m x"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"& 'git' commit -m x"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"try { cd sub; git commit -m x } catch { echo err } finally { echo done }"#),
+        vec!["cd sub", "git commit -m x", "echo err", "echo done"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"foreach ($d in $dirs) { cd $d; git commit -m x }"#),
+        vec!["cd $d", "git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"while ($n) { git commit -m x }"#),
+        vec!["git commit -m x"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"pwsh -Command "cd \"host\"; git commit""#),
+        vec![
+            "\0AGY_SUBSHELL_BEGIN",
+            "cd \"host\"",
+            "git commit",
+            "\0AGY_SUBSHELL_END"
+        ]
+    );
+
+    // Dynamic execution fail-closed markers.
+    assert_eq!(
+        parse_shell_clauses(r#"iex "git commit -m x""#),
+        vec!["\0AGY_DYNAMIC_COMMIT"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"Invoke-Expression $payload"#),
+        vec!["\0AGY_DYNAMIC_COMMIT"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"pwsh -enc ZQBjAGgAbwAgAGgAaQA="#),
+        vec!["\0AGY_DYNAMIC_COMMIT"]
+    );
+    assert!(parse_shell_clauses(r#""git commit" | iex"#).contains(&"\0AGY_DYNAMIC_COMMIT".to_string()));
+
+    // Unbalanced quote fail-closed, without false-triggering benign commands.
+    assert_eq!(
+        parse_shell_clauses(r#"echo "unclosed; git commit -m x"#),
+        vec!["\0AGY_UNPARSED_GIT_COMMIT"]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"echo "git commit""#),
+        vec![r#"echo "git commit""#]
+    );
+    assert_eq!(
+        parse_shell_clauses(r#"git commit -m "ok""#),
+        vec![r#"git commit -m "ok""#]
+    );
+}
+
+#[test]
+fn cg02_inherent_thin_vs_non_thin_and_precision_fixes() {
+    // Thin delegation across impl WrapA / impl WrapB -> false; non-thin -> true.
+    let thin_a = parse_source(
+        "src/wrap_a.rs",
+        Lang::Rust,
+        "impl WrapA { pub fn send_frame(&mut self, buf: &[u8]) -> usize { self.inner.send_frame(buf) } }",
+    );
+    let thin_b = parse_source(
+        "src/wrap_b.rs",
+        Lang::Rust,
+        "impl WrapB { pub fn send_frame(&mut self, buf: &[u8]) -> usize { self.inner.send_frame(buf) } }",
+    );
+    assert!(!is_duplicate_symbol_pair(&thin_a.callables[0], &thin_b.callables[0]));
+    assert!(detect_cg02_duplicates(&[thin_a, thin_b], &[]).is_empty());
+
+    let fat_a = parse_source(
+        "src/wrap_a.rs",
+        Lang::Rust,
+        "impl WrapA { pub fn send_frame(&mut self, buf: &[u8]) -> usize { self.inner.send_frame(buf.len() + 1) } }",
+    );
+    let fat_b = parse_source(
+        "src/wrap_b.rs",
+        Lang::Rust,
+        "impl WrapB { pub fn send_frame(&mut self, buf: &[u8]) -> usize { self.inner.send_frame(buf.len() + 1) } }",
+    );
+    assert!(fat_a.callables[0].calls.contains(&"send_frame".to_string()));
+    assert!(fat_a.callables[0].touched_fields.contains(&"inner".to_string()));
+    assert!(is_duplicate_symbol_pair(&fat_a.callables[0], &fat_b.callables[0]));
+    assert_eq!(detect_cg02_duplicates(&[fat_a, fat_b], &[]).len(), 1);
+
+    // Same-TU #if/#else C definitions, test/bench paths, and Python _private helpers skipped.
+    let same_tu = parse_source(
+        "src/duel.c",
+        Lang::C,
+        "#ifdef A\nint handle_packet(int x) { return x; }\n#else\nint handle_packet(int x) { return x + 1; }\n#endif\n",
+    );
+    assert!(detect_cg02_duplicates(&[same_tu], &[]).is_empty());
+
+    let bench_a = parse_source("benches/bench_io.rs", Lang::Rust, "fn encode_frame(x: u32) -> u32 { x }");
+    let bench_b = parse_source("hil/check.rs", Lang::Rust, "fn encode_frame(x: u32) -> u32 { x }");
+    assert!(detect_cg02_duplicates(&[bench_a, bench_b], &[]).is_empty());
+
+    let py_a = parse_source("scripts/a.py", Lang::Python, "def _helper_parse(x):\n    return x\n");
+    let py_b = parse_source("scripts/b.py", Lang::Python, "def _helper_parse(x):\n    return x + 1\n");
+    assert!(detect_cg02_duplicates(&[py_a, py_b], &[]).is_empty());
+
+    // Stateless wire codec has 0 state islands; unrelated structs sharing field name stay separate.
+    let codec_src = r#"
+struct WireHeader {
+    version: u8,
+    len: u16,
+}
+impl WireHeader {
+    fn payload_len(&self) -> u16 {
+        self.len
+    }
+}
+"#;
+    let codec = parse_source("src/codec.rs", Lang::Rust, codec_src);
+    let codec_cog = analyze_cognitive(&codec, &TriageThresholds::default());
+    assert!(
+        codec_cog.state_islands.is_empty(),
+        "read-only wire codec must have 0 state islands: {:?}",
+        codec_cog.state_islands
+    );
+
+    let two_structs = r#"
+struct StateA { state: u8 }
+struct StateB { state: u8 }
+impl StateA { fn step_a(&mut self) { self.state = 1; } }
+impl StateB { fn step_b(&mut self) { self.state = 2; } }
+"#;
+    let ts_parsed = parse_source("src/two.rs", Lang::Rust, two_structs);
+    let ts_cog = analyze_cognitive(&ts_parsed, &TriageThresholds::default());
+    assert_eq!(ts_cog.state_islands.len(), 2, "must not merge unrelated structs: {:?}", ts_cog.state_islands);
+
+    let py_cls = "class Conn:\n    def __init__(self):\n        self.phase = 0\n";
+    let py_cls_p = parse_source("src/conn.py", Lang::Python, py_cls);
+    assert_eq!(py_cls_p.types[0].fields, vec!["phase"]);
+
+    // Bound Option::unwrap_or_default() and .ok() are NOT error_swallows; discarded ones ARE.
+    let rs_swallow = r#"
+fn sample(opt: Option<String>, res: Result<u32, u32>) -> u32 {
+    let s = opt.unwrap_or_default();
+    let v = res.ok();
+    res.ok();
+    let _ = res.ok();
+    let _ = (s, v);
+    0
+}
+"#;
+    let sw_parsed = parse_source("src/sw.rs", Lang::Rust, rs_swallow);
+    assert!(
+        !sw_parsed.error_swallows.iter().any(|(_, s)| s.contains("unwrap_or_default")),
+        "bound unwrap_or_default() must not flag: {:?}",
+        sw_parsed.error_swallows
+    );
+    assert!(
+        !sw_parsed.error_swallows.iter().any(|(l, _)| *l == 4),
+        "bound res.ok() must not flag: {:?}",
+        sw_parsed.error_swallows
+    );
+    assert!(sw_parsed.error_swallows.iter().any(|(l, _)| *l == 5));
+    assert!(sw_parsed.error_swallows.iter().any(|(l, _)| *l == 6));
+
+    // Rust CG-10 thread::Builder chained spawn fires once instead of 4x.
+    let rs_spawn = r#"
+fn launch() {
+    let _ = std::thread::Builder::new()
+        .name("w".into())
+        .stack_size(1024)
+        .spawn(|| {});
+    let _ = std::thread::spawn(|| {}).join();
+}
+"#;
+    let sp_parsed = parse_source("src/sp.rs", Lang::Rust, rs_spawn);
+    assert_eq!(
+        sp_parsed.cg10_spawn_hits.len(),
+        2,
+        "expected exactly 1 builder spawn + 1 direct spawn: {:?}",
+        sp_parsed.cg10_spawn_hits
+    );
+
+    // C CG-13 does not leak pending short timeout from fn_a into fn_b.
+    let c_cg13 = r#"
+void fn_a(void) {
+    unsigned t = pdMS_TO_TICKS(50);
+    (void)t;
+}
+void fn_b(void) {
+    xQueueReceive(q, buf, portMAX_DELAY);
+}
+"#;
+    let c13_parsed = parse_source("src/q.c", Lang::C, c_cg13);
+    assert!(
+        c13_parsed.cg13_short_timeout_hits.is_empty(),
+        "CG-13 must not leak across C functions: {:?}",
+        c13_parsed.cg13_short_timeout_hits
+    );
+
+    // build_focal_slice off-by-1 "..." budget accounting & enclosing struct start_line.
+    // ModelTier::Lite max_lines = 120; construct struct spanning 3 lines + fn spanning 117 lines (t_span + c_span == 120).
+    let mut lines = vec![
+        "struct Holder {".to_string(),
+        "    x: u32,".to_string(),
+        "}".to_string(),
+        "".to_string(),
+        "impl Holder {".to_string(),
+        "    fn big(&mut self) {".to_string(),
+    ];
+    for i in 0..115 {
+        lines.push(format!("        let _v{i} = {i};"));
+    }
+    lines.push("    }".to_string());
+    lines.push("}".to_string());
+    let src = lines.join("\n");
+    let fp = parse_source("src/holder.rs", Lang::Rust, &src);
+    let slice = build_focal_slice(&PathBuf::from("."), "src/holder.rs", "big", ModelTier::Lite, &fp, &src).unwrap();
+    assert_eq!(slice.start_line, 1, "start_line must point to enclosing struct start");
+    assert!(
+        slice.content.trim_end().ends_with('}'),
+        "closing brace of big() must not be truncated; tail={:?}",
+        slice.content.lines().last()
+    );
+    assert!(slice.content.lines().count() <= ModelTier::Lite.focal_max_lines());
 }

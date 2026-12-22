@@ -40,8 +40,12 @@ whitelist `.gitignore`.
 
 ## Repository Layout
 
-- `bin/agy-gate-run`: Dual-OS launcher managing an immutable `.src_hash`-keyed
-  binary cache so builds stay fresh after engine changes.
+- `bin/agy-gate-run` and `bin/agy-gate-run.cmd`: Dual-OS launchers managing an
+  immutable `.src_hash`-keyed binary cache.
+  Run `self-sync --update-hash` after modifying `tools/agy-gate`.
+- `scripts/_plugin_verifier.py`: Thin transition shim forwarding child
+  `verify_plugin.py` calls to `agy-gate plugin-verify` until Stage 2 migrates
+  child `.githooks/pre-commit`.
 - `config/triage_rules.toml`: Thresholds, 18 canonical gate checklists, compiler
   capability macros, and boilerplate exemptions.
 - `config/coarse_routes.toml`: Universal extension, manifest, glob, and topic-tag
@@ -56,10 +60,11 @@ whitelist `.gitignore`.
 
 ## Self-Maintenance Lifecycle
 
-- Run `.scm` query compilation and paired canary checks before committing changes to
-  parent rules or engine code.
-- Route new lessons through the four-way intake valve into `agy-gate`, declarative
-  configs, `global-skill-router/kb_providers.json`, or semantic `SKILL.md` guidance.
+- Run `.scm` query compilation and paired canary checks via
+  `plugin-verify --superproject` before committing engine or rule changes.
+- Route new lessons through the four-way intake valve: `workspace .agy.toml`,
+  `queries/*.scm` plus paired `canaries/*.toml`, `kb_providers.json`, or
+  `SKILL.md` with `1-In, 1-Out` replacement.
 - Stage 1 keeps all 9 child submodules untouched while parent-level infrastructure
   is verified.
 - A follow-up Stage 2 roadmap adds per-plugin `agy_plugin.toml` SPI manifests and
@@ -70,9 +75,11 @@ whitelist `.gitignore`.
 ```sh
 git clone --recurse-submodules https://github.com/Noosak/antigravity-plugins.git
 cd antigravity-plugins
-python -B scripts/manage_submodules.py install-hooks
-python -B scripts/manage_submodules.py status
+./bin/agy-gate-run plugin-sync --install-hooks
+./bin/agy-gate-run plugin-sync --check
 ```
+
+On Windows, substitute `bin\agy-gate-run.cmd` for `./bin/agy-gate-run`.
 
 ## Routine Update Workflow
 
@@ -82,8 +89,9 @@ python -B scripts/manage_submodules.py status
 - Return to the superproject root and run:
 
 ```sh
-python -B scripts/manage_submodules.py verify
-python -B scripts/manage_submodules.py sync-pointers
+./bin/agy-gate-run plugin-verify --superproject
+./bin/agy-gate-run plugin-sync --check
+./bin/agy-gate-run plugin-sync sync-pointers
 git commit -m "chore: bump submodule pointers"
 git push origin main
 ```
