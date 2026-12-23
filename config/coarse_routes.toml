@@ -1,6 +1,53 @@
 schema_version = 1
 max_rules = 12
 
+[[repo_fingerprints]]
+id = "rust-crate"
+files = ["Cargo.toml"]
+skill = "rust-c-cpp-engineering"
+kb = "systems-codegen-and-bench"
+
+[[repo_fingerprints]]
+id = "c-cpp-cmake"
+files = ["CMakeLists.txt", "Makefile", "meson.build"]
+skill = "rust-c-cpp-engineering"
+kb = "systems-codegen-and-bench"
+
+[[repo_fingerprints]]
+id = "esp-idf"
+files = ["sdkconfig", "sdkconfig.defaults", "idf_component.yml"]
+skill = "esp-idf-dev"
+kb = "espressif-soc-and-freertos"
+
+[[repo_fingerprints]]
+id = "zephyr"
+files = ["prj.conf", "west.yml"]
+skill = "zephyr-dev"
+kb = "zephyr-and-linux-systems"
+
+[[repo_fingerprints]]
+id = "kicad-pcb"
+globs = ["*.kicad_pro", "spec/board_spec.yaml", "spec/power_tree.yaml"]
+skill = "hardware-architecture"
+kb = "hardware-pcb-and-analog"
+
+[[repo_fingerprints]]
+id = "formal-spec"
+globs = ["formal/certify.toml", "**/*.tla", "**/*.smt2"]
+skill = "formal-verification"
+kb = "systems-arch-patterns"
+
+[[repo_fingerprints]]
+id = "adr-arch"
+globs = ["docs/adr/*.md", "adr/*.md", "ARCHITECTURE.md"]
+skill = "systems-architecture"
+kb = "systems-arch-patterns"
+
+[[repo_fingerprints]]
+id = "ts-js-app"
+files = ["package.json", "tsconfig.json"]
+skill = "systems-architecture"
+
 [[routes]]
 id = "rust-c-cpp"
 extensions = [".rs", ".c", ".cc", ".cpp", ".h", ".hpp"]
