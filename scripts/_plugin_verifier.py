@@ -19,8 +19,9 @@ import sys
 from pathlib import Path
 
 COMBINED_RULES_MAX_BYTES = 3072
-SELF_MAX_LINES = 400
+SELF_MAX_LINES = 450
 SKIP_DIRS = {".git", "target", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", "build"}
+_PATH_LEAK_RE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][A-Za-z0-9._\\/\-]+|/(?:home|Users)/[A-Za-z0-9._-]+/\S+)")
 FORBIDDEN_SUPERPROJECT_PATHS = (
     "tools/agy-gate",
     "bin/agy-gate-run",
@@ -83,6 +84,20 @@ def _validate_skill_md(path: Path, label: str, errors: list[str]) -> None:
         errors.append(f"frontmatter missing name/description in {label}")
 
 
+def _check_leaks(root: Path, errors: list[str]) -> None:
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for fname in files:
+            lo = fname.lower()
+            if lo == ".env" or lo.startswith(".env.") or lo.endswith((".key", ".token", ".pem")):
+                errors.append(f"forbidden secret file: {(Path(cur) / fname).relative_to(root).as_posix()}")
+    for md in list(root.glob("rules/*.md")) + list(root.glob("skills/*/SKILL.md")):
+        txt = md.read_text(encoding="utf-8", errors="replace")
+        m = _PATH_LEAK_RE.search(txt)
+        if m:
+            errors.append(f"local path leak in {md.relative_to(root).as_posix()}: {m.group(0)}")
+
+
 def check_repo(
     repo_root,
     allow_rules_agents_md: bool = False,
@@ -108,6 +123,7 @@ def check_repo(
     if skills_dir.is_dir():
         for smd in sorted(skills_dir.glob("*/SKILL.md")):
             _validate_skill_md(smd, smd.relative_to(root).as_posix(), errors)
+    _check_leaks(root, errors)
     return errors
 
 
