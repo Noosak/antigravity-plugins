@@ -1,6 +1,6 @@
 # Antigravity Plugins Superproject
 
-Applies only inside `Noosak/antigravity-plugins`. Tracks 9 portable `Noosak/*`
+Applies only inside `Noosak/antigravity-plugins`. Tracks 11 portable `Noosak/*`
 Git submodules (`branch = main`); third-party and local plugins stay gitignored.
 
 ## Scope: Index + Domain Engineering Assets Only

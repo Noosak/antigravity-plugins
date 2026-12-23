@@ -18,14 +18,6 @@
 	path = esp-idf-freertos-dev
 	url = ../esp-idf-freertos-dev.git
 	branch = main
-[submodule "zephyr-linux-dev"]
-	path = zephyr-linux-dev
-	url = ../zephyr-linux-dev.git
-	branch = main
-[submodule "embedded-debug-re"]
-	path = embedded-debug-re
-	url = ../embedded-debug-re.git
-	branch = main
 [submodule "pstack-essentials"]
 	path = pstack-essentials
 	url = ../pstack-essentials.git
@@ -33,4 +25,20 @@
 [submodule "global-skill-router"]
 	path = global-skill-router
 	url = ../global-skill-router.git
+	branch = main
+[submodule "zephyr-dev"]
+	path = zephyr-dev
+	url = ../zephyr-dev.git
+	branch = main
+[submodule "linux-dev"]
+	path = linux-dev
+	url = ../linux-dev.git
+	branch = main
+[submodule "embedded-usb-debug"]
+	path = embedded-usb-debug
+	url = ../embedded-usb-debug.git
+	branch = main
+[submodule "rea-re"]
+	path = rea-re
+	url = ../rea-re.git
 	branch = main

@@ -17,8 +17,10 @@
 !/hardware-pcb-dev
 !/systems-lang-dev
 !/esp-idf-freertos-dev
-!/zephyr-linux-dev
-!/embedded-debug-re
+!/zephyr-dev
+!/linux-dev
+!/embedded-usb-debug
+!/rea-re
 !/pstack-essentials
 !/global-skill-router
 target/

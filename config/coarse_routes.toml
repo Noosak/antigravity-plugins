@@ -23,7 +23,7 @@ kb = "espressif-soc-and-freertos"
 id = "zephyr"
 files = ["prj.conf", "west.yml"]
 skill = "zephyr-dev"
-kb = "zephyr-and-linux-systems"
+kb = "zephyr-rtos-systems"
 
 [[repo_fingerprints]]
 id = "kicad-pcb"
