@@ -290,6 +290,10 @@ def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str
                 mcps.add(src["server"])
             for srv in src.get("servers", []):
                 mcps.add(srv)
+    canonical_mcps = {
+        m for m in mcps
+        if not any(other != m and other.endswith(f"_{m}") for other in mcps)
+    }
     skill_map: dict[str, str] = {}
     for smd in sorted(plugins_root.glob("*/skills/*/SKILL.md")):
         skill_map.setdefault(smd.parent.name, smd.as_posix())
@@ -298,7 +302,7 @@ def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str
         "repo": repo.as_posix(),
         "fingerprints": fps,
         "skills": skill_entries,
-        "mcp_hints": sorted(mcps),
+        "mcp_hints": sorted(canonical_mcps),
         "kb_providers": [{"id": kp["id"], "sources": kp.get("sources", [])} for kp in kb_hits],
     }
     if as_json:
@@ -310,8 +314,8 @@ def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str
         for e in skill_entries:
             if e["path"]:
                 print(f"  - {e['name']}: {e['path']}")
-        if mcps:
-            print(f"MCP [{', '.join(sorted(mcps))}]")
+        if canonical_mcps:
+            print(f"MCP [{', '.join(sorted(canonical_mcps))}]")
         if kb_hits:
             print(f"KB [{', '.join(kp['id'] for kp in kb_hits)}]")
     return 0
