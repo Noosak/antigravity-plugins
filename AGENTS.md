@@ -3,17 +3,14 @@
 Applies only inside `Noosak/antigravity-plugins`. Tracks 9 portable `Noosak/*`
 Git submodules (`branch = main`); third-party and local plugins stay gitignored.
 
-## Scope: Index + Pitfall Cards Only
+## Scope: Index + Domain Engineering Assets Only
 - **Index tables**: `config/coarse_routes.toml` and `global-skill-router/kb_providers.json`.
-- **Short domain pitfall cards**: on-demand `skills/*/SKILL.md` across plugins, plus
-  combined active `rules/AGENTS.md` (`architecture-review` + `global-skill-router`)
-  strictly `<= 3,072` bytes.
-- **No global static-analysis platform or project hooks**: builds, tests, lints,
-  formal solvers, and git hooks live strictly inside each project repository's own
-  native toolchain.
+- **Domain skills & cross-review**: `*/skills/*/SKILL.md`, `architecture-review/agents/gate-auditor.md`,
+  and combined active `rules/AGENTS.md` (`architecture-review` + `global-skill-router`) `<= 3,072` bytes.
+- **Parent helper**: pure stdlib `scripts/_plugin_verifier.py` (`< 500 L`) providing
+  `--superproject`, `--route`, and `--sync-status`. Zero global static-analysis engines or project hooks.
 
 ## Maintenance Discipline
 - Keep strict LF (`\n`), zero credentials, and zero hardcoded local paths.
-- Verify parent with `python -B scripts/_plugin_verifier.py --superproject .`.
 - Commit and `git push origin main` in modified child submodules first before
-  updating superproject gitlinks. Never record an unpushed child SHA.
+  updating superproject gitlinks. Verify with `--superproject .` and `--sync-status .`.

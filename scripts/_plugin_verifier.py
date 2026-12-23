@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Pure-stdlib plugin self-verifier for `Noosak/antigravity-plugins`.
+"""Pure-stdlib plugin verifier, zero-diff route lookup, and submodule sync checker.
 
-Validates only plugin metadata, LF hygiene, rule byte caps, index config syntax,
-and optional plugin self-tests. Never hosts or gates external user projects.
+Modes:
+  _plugin_verifier.py --superproject <root>
+  _plugin_verifier.py --route --repo <dir> [--query <topic>] [--files f1,f2] [--json]
+  _plugin_verifier.py --sync-status <root>
 """
 
 from __future__ import annotations
 
+import argparse
+import fnmatch
 import json
 import os
 import subprocess
@@ -14,6 +18,8 @@ import sys
 from pathlib import Path
 
 COMBINED_RULES_MAX_BYTES = 3072
+SELF_MAX_LINES = 500
+SKIP_DIRS = {".git", "target", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", "build"}
 FORBIDDEN_SUPERPROJECT_PATHS = (
     "tools/agy-gate",
     "bin/agy-gate-run",
@@ -104,10 +110,6 @@ def check_repo(
     return errors
 
 
-def _dir_has_py_tests(tests_dir: Path) -> bool:
-    return tests_dir.is_dir() and any(tests_dir.glob("test_*.py"))
-
-
 def run_verification(
     repo_root,
     allow_rules_agents_md: bool = False,
@@ -120,14 +122,13 @@ def run_verification(
     root = Path(repo_root)
     errors = check_repo(root, allow_rules_agents_md, rules_max_bytes, exempt_boundary_skills)
     tests_dir = root / "tests"
-    if _dir_has_py_tests(tests_dir):
-        py_exe = str(test_python) if test_python else sys.executable
+    if tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if extra_test_env:
             env.update({str(k): str(v) for k, v in extra_test_env.items()})
         rc = subprocess.run(
-            [py_exe, "-B", "-m", "unittest", "discover", "-s", str(tests_dir), "-v"],
+            [str(test_python) if test_python else sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests_dir), "-v"],
             cwd=str(root),
             env=env,
             check=False,
@@ -145,26 +146,29 @@ def run_verification(
     return 0
 
 
+def _load_toml(path: Path) -> dict:
+    import tomllib  # Python 3.11+
+
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
 def verify_superproject(root: Path) -> int:
     errors: list[str] = []
+    self_lines = len(Path(__file__).read_text(encoding="utf-8").splitlines())
+    if self_lines >= SELF_MAX_LINES:
+        errors.append(f"scripts/_plugin_verifier.py lines={self_lines} >= {SELF_MAX_LINES}")
     for rel in FORBIDDEN_SUPERPROJECT_PATHS:
         if (root / rel).exists():
             errors.append(f"forbidden global engine/hook path present: {rel}")
     for rel in SUPERPROJECT_LF_FILES:
-        p = root / rel
-        if p.is_file():
-            _validate_lf(p, rel, errors)
+        if (root / rel).is_file():
+            _validate_lf(root / rel, rel, errors)
     routes_path = root / "config" / "coarse_routes.toml"
     if not routes_path.is_file():
         errors.append("missing config/coarse_routes.toml")
     else:
         try:
-            import tomllib  # Python 3.11+
-
-            tomllib.loads(routes_path.read_text(encoding="utf-8"))
-        except ModuleNotFoundError:
-            if "schema_version" not in routes_path.read_text(encoding="utf-8"):
-                errors.append("invalid config/coarse_routes.toml (missing schema_version)")
+            _load_toml(routes_path)
         except Exception as exc:
             errors.append(f"invalid config/coarse_routes.toml: {exc}")
     kb_path = root / "global-skill-router" / "kb_providers.json"
@@ -173,11 +177,11 @@ def verify_superproject(root: Path) -> int:
             json.loads(kb_path.read_text(encoding="utf-8"))
         except Exception as exc:
             errors.append(f"invalid global-skill-router/kb_providers.json: {exc}")
-    rules_bytes = 0
-    for rel in ("architecture-review/rules/AGENTS.md", "global-skill-router/rules/AGENTS.md"):
-        p = root / rel
-        if p.is_file():
-            rules_bytes += p.stat().st_size
+    rules_bytes = sum(
+        (root / rel).stat().st_size
+        for rel in ("architecture-review/rules/AGENTS.md", "global-skill-router/rules/AGENTS.md")
+        if (root / rel).is_file()
+    )
     if rules_bytes > COMBINED_RULES_MAX_BYTES:
         errors.append(f"combined active rules/AGENTS.md={rules_bytes}B > {COMBINED_RULES_MAX_BYTES}B")
     if errors:
@@ -185,14 +189,141 @@ def verify_superproject(root: Path) -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 2
-    print(f"SUPERPROJECT VERIFY PASSED | root={root} | rules_bytes={rules_bytes}/{COMBINED_RULES_MAX_BYTES} | errors=0")
+    print(f"SUPERPROJECT VERIFY PASSED | root={root} | self_lines={self_lines} | rules_bytes={rules_bytes}/{COMBINED_RULES_MAX_BYTES} | errors=0")
     return 0
+
+
+def _glob_match(rel: str, pattern: str) -> bool:
+    pat = pattern.replace("\\", "/")
+    if pat.startswith("**/"):
+        sub = pat[3:]
+        return fnmatch.fnmatch(rel, sub) or fnmatch.fnmatch(rel, pat)
+    return fnmatch.fnmatch(rel, pat)
+
+
+def _walk_shallow(root: Path, max_depth: int = 3, max_files: int = 4096) -> list[str]:
+    out: list[str] = []
+    for cur, dirs, files in os.walk(root):
+        rel_dir = Path(cur).relative_to(root)
+        depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+        for fname in sorted(files):
+            out.append((rel_dir / fname).as_posix() if str(rel_dir) != "." else fname)
+            if len(out) >= max_files:
+                return out
+    return out
+
+
+def _git_changed_files(repo: Path) -> list[str]:
+    p = subprocess.run(["git", "-C", str(repo), "diff", "--name-only", "HEAD"], capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        return []
+    return [ln.strip().replace("\\", "/") for ln in p.stdout.splitlines() if ln.strip()]
+
+
+def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str | None, as_json: bool) -> int:
+    cfg = _load_toml(plugins_root / "config" / "coarse_routes.toml")
+    kb_path = plugins_root / "global-skill-router" / "kb_providers.json"
+    kb_all = json.loads(kb_path.read_text(encoding="utf-8")).get("providers", []) if kb_path.is_file() else []
+    shallow = _walk_shallow(repo)
+    root_files = {p for p in shallow if "/" not in p}
+    fps, skills, mcps, kb_ids = [], set(), set(), set()
+    for fp in cfg.get("repo_fingerprints", []):
+        hit = any(f in root_files for f in fp.get("files", [])) or any(
+            _glob_match(p, g) for g in fp.get("globs", []) for p in shallow
+        )
+        if hit:
+            fps.append(fp["id"])
+            skills.add(fp["skill"])
+            if fp.get("kb"):
+                kb_ids.add(fp["kb"])
+    files = [x.strip().replace("\\", "/") for x in files_arg.split(",") if x.strip()] if files_arg else _git_changed_files(repo)
+    for r in cfg.get("routes", []):
+        if any(
+            f.rsplit("/", 1)[-1] in r.get("filenames", [])
+            or any(f.endswith(ext) for ext in r.get("extensions", []))
+            or any(_glob_match(f, g) for g in r.get("globs", []))
+            for f in files
+        ):
+            skills.add(r["skill"])
+            if r.get("mcp_hint"):
+                mcps.add(r["mcp_hint"])
+    q_low = (query or "").lower()
+    if q_low:
+        for k, vs in cfg.get("query_routes", {}).items():
+            if k.lower() in q_low:
+                skills.update(vs)
+    kb_hits = [
+        kp for kp in kb_all
+        if kp["id"] in kb_ids or (q_low and (q_low in kp["id"].lower() or any(t.lower() in q_low for t in kp.get("query_tags", []))))
+    ]
+    skill_map: dict[str, str] = {}
+    for smd in sorted(plugins_root.glob("*/skills/*/SKILL.md")):
+        skill_map.setdefault(smd.parent.name, smd.as_posix())
+    skill_entries = [{"name": s, "path": skill_map.get(s)} for s in sorted(skills)]
+    result = {
+        "repo": repo.as_posix(),
+        "fingerprints": fps,
+        "skills": skill_entries,
+        "mcp_hints": sorted(mcps),
+        "kb_providers": [{"id": kp["id"], "sources": kp.get("sources", [])} for kp in kb_hits],
+    }
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"ROUTE repo={result['repo']}")
+        print(f"FINGERPRINTS [{', '.join(fps)}]")
+        print(f"SKILLS [{', '.join(e['name'] for e in skill_entries)}]")
+        for e in skill_entries:
+            if e["path"]:
+                print(f"  - {e['name']}: {e['path']}")
+        if mcps:
+            print(f"MCP [{', '.join(sorted(mcps))}]")
+        if kb_hits:
+            print(f"KB [{', '.join(kp['id'] for kp in kb_hits)}]")
+    return 0
+
+
+def sync_status(root: Path) -> int:
+    p = subprocess.run(["git", "-C", str(root), "submodule", "status"], capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        print(f"ERROR: git submodule status failed: {p.stderr.strip()}", file=sys.stderr)
+        return 2
+    ok = True
+    for raw in p.stdout.splitlines():
+        if not raw.strip():
+            continue
+        parts = raw[1:].split()
+        link_flag, link_sha, sub_rel = raw[0], parts[0], parts[1]
+        sub_dir = root / sub_rel
+        head = subprocess.run(["git", "-C", str(sub_dir), "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
+        dirty = len([ln for ln in subprocess.run(["git", "-C", str(sub_dir), "status", "--porcelain"], capture_output=True, text=True, check=False).stdout.splitlines() if ln.strip()])
+        lr = subprocess.run(["git", "-C", str(sub_dir), "rev-list", "--left-right", "--count", "HEAD...@{upstream}"], capture_output=True, text=True, check=False)
+        ahead = int(lr.stdout.split()[0]) if lr.returncode == 0 and lr.stdout.split() else 0
+        aligned = link_flag == " " and head == link_sha and dirty == 0 and ahead == 0
+        if not aligned:
+            ok = False
+        print(f"{sub_rel:<24} link={link_sha[:8]} head={head[:8]} dirty={dirty} ahead={ahead} {'OK' if aligned else 'DRIFT'}")
+    return 0 if ok else 2
 
 
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "--superproject":
         return verify_superproject(Path(argv[1]).resolve())
-    print("usage: _plugin_verifier.py --superproject <root>", file=sys.stderr)
+    if len(argv) == 2 and argv[0] == "--sync-status":
+        return sync_status(Path(argv[1]).resolve())
+    if argv and argv[0] == "--route":
+        ap = argparse.ArgumentParser(prog="_plugin_verifier.py --route")
+        ap.add_argument("--repo", required=True)
+        ap.add_argument("--query")
+        ap.add_argument("--files")
+        ap.add_argument("--json", action="store_true")
+        a = ap.parse_args(argv[1:])
+        return route_repo(Path(__file__).resolve().parent.parent, Path(a.repo).resolve(), a.query, a.files, a.json)
+    print("usage: _plugin_verifier.py <--superproject <root> | --sync-status <root> | --route --repo <dir> [--query q] [--files a,b] [--json]>", file=sys.stderr)
     return 2
 
 
