@@ -13,12 +13,13 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 COMBINED_RULES_MAX_BYTES = 3072
-SELF_MAX_LINES = 500
+SELF_MAX_LINES = 400
 SKIP_DIRS = {".git", "target", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", "build"}
 FORBIDDEN_SUPERPROJECT_PATHS = (
     "tools/agy-gate",
@@ -252,14 +253,27 @@ def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str
             if r.get("mcp_hint"):
                 mcps.add(r["mcp_hint"])
     q_low = (query or "").lower()
-    if q_low:
+    q_tokens = set(re.findall(r"[a-z0-9_+-]+", q_low))
+    if q_tokens:
         for k, vs in cfg.get("query_routes", {}).items():
-            if k.lower() in q_low:
+            if k.lower() in q_tokens:
                 skills.update(vs)
+    for r in cfg.get("routes", []):
+        if r["skill"] in skills and r.get("mcp_hint"):
+            mcps.add(r["mcp_hint"])
+    files_low = [f.lower() for f in files]
     kb_hits = [
         kp for kp in kb_all
-        if kp["id"] in kb_ids or (q_low and (q_low in kp["id"].lower() or any(t.lower() in q_low for t in kp.get("query_tags", []))))
+        if kp["id"] in kb_ids
+        or any(mp.lower() in f for mp in kp.get("match_paths", []) for f in files_low)
+        or (q_tokens and (q_low == kp["id"].lower() or any(t.lower() in q_tokens for t in kp.get("query_tags", []))))
     ]
+    for kp in kb_hits:
+        for src in kp.get("sources", []):
+            if src.get("server"):
+                mcps.add(src["server"])
+            for srv in src.get("servers", []):
+                mcps.add(srv)
     skill_map: dict[str, str] = {}
     for smd in sorted(plugins_root.glob("*/skills/*/SKILL.md")):
         skill_map.setdefault(smd.parent.name, smd.as_posix())
@@ -302,11 +316,16 @@ def sync_status(root: Path) -> int:
         head = subprocess.run(["git", "-C", str(sub_dir), "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
         dirty = len([ln for ln in subprocess.run(["git", "-C", str(sub_dir), "status", "--porcelain"], capture_output=True, text=True, check=False).stdout.splitlines() if ln.strip()])
         lr = subprocess.run(["git", "-C", str(sub_dir), "rev-list", "--left-right", "--count", "HEAD...@{upstream}"], capture_output=True, text=True, check=False)
-        ahead = int(lr.stdout.split()[0]) if lr.returncode == 0 and lr.stdout.split() else 0
-        aligned = link_flag == " " and head == link_sha and dirty == 0 and ahead == 0
+        lr_parts = lr.stdout.split() if lr.returncode == 0 else []
+        if len(lr_parts) < 2:
+            ok = False
+            print(f"{sub_rel:<24} link={link_sha[:8]} head={head[:8]} dirty={dirty} upstream=NONE DRIFT")
+            continue
+        ahead, behind = int(lr_parts[0]), int(lr_parts[1])
+        aligned = link_flag == " " and head == link_sha and dirty == 0 and ahead == 0 and behind == 0
         if not aligned:
             ok = False
-        print(f"{sub_rel:<24} link={link_sha[:8]} head={head[:8]} dirty={dirty} ahead={ahead} {'OK' if aligned else 'DRIFT'}")
+        print(f"{sub_rel:<24} link={link_sha[:8]} head={head[:8]} dirty={dirty} ahead={ahead} behind={behind} {'OK' if aligned else 'DRIFT'}")
     return 0 if ok else 2
 
 
