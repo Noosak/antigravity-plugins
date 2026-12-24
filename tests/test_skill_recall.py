@@ -38,7 +38,7 @@ class TestSkillRecall(unittest.TestCase):
             self.assertIn("CONFIG_RMT_RX_ISR_CACHE_SAFE", chunks[0]["text"])
             self.assertEqual(chunks[0]["heading"], "IRAM")
 
-    def test_binary_cache_roundtrip_and_min_score_cutoff(self) -> None:
+    def test_binary_cache_roundtrip_corrupt_recovery_and_cutoff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td)
             chunks = [
@@ -51,9 +51,52 @@ class TestSkillRecall(unittest.TestCase):
             self.assertIsNotNone(loaded)
             model, dim, hashes, c2, v2 = loaded  # type: ignore[misc]
             self.assertEqual((model, dim, len(c2), len(hashes)), ("mock-emb", 3, 2, 2))
-            hits = sr.rank_top_k([1.0, 0.0, 0.0], c2, v2, top_k=3, min_score=0.55)
+            hits = sr.rank_top_k([1.0, 0.0, 0.0], c2, v2, top_k=3, min_score=0.52)
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0][1]["source"], "a/s:L1")
+
+            # Corrupt meta.json or non-4B-aligned index.bin must return None (never crash)
+            (cache / "index.bin").write_bytes(b"\x01\x02\x03")
+            self.assertIsNone(sr._load_cache(cache))
+            (cache / "meta.json").write_text("{corrupt", encoding="utf-8")
+            self.assertIsNone(sr._load_cache(cache))
+
+    def test_sync_index_incremental_and_dim_mismatch_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "plugins"
+            cache = Path(td) / "cache"
+            sdir = root / "p1" / "skills" / "s1"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text("# S1\n- First concrete pitfall line longer than 25 chars.\n", encoding="utf-8")
+            with mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0]]):
+                chunks, vecs, newly = sr.sync_index(root, cache, "mock-emb")
+                self.assertEqual((len(chunks), len(vecs), newly), (1, 1, 1))
+            # Unchanged file -> 0 newly embedded
+            with mock.patch.object(sr, "embed_texts", side_effect=AssertionError("should not re-embed")):
+                chunks2, vecs2, newly2 = sr.sync_index(root, cache, "mock-emb")
+                self.assertEqual((len(chunks2), len(vecs2), newly2), (1, 1, 0))
+            # Dimension mismatch must raise RuntimeError
+            (sdir / "SKILL.md").write_text("# S1\n- Modified concrete pitfall line longer than 25 chars.\n", encoding="utf-8")
+            with mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0, 0.0]]):
+                with self.assertRaises(RuntimeError):
+                    sr.sync_index(root, cache, "mock-emb")
+
+    def test_filter_diff_text_preserves_pointer_deref_and_drops_noise_only_hunks(self) -> None:
+        diff = (
+            "diff --git a/only_inc.c b/only_inc.c\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+#include <stdint.h>\n"
+            "+// comment only\n"
+            "diff --git a/real.c b/real.c\n"
+            "@@ -10,2 +10,3 @@ void f(int *ptr)\n"
+            "+*ptr = 42;\n"
+            "+ * comment bullet\n"
+        )
+        out = sr.filter_diff_text(diff)
+        self.assertNotIn("only_inc.c", out)
+        self.assertIn("real.c", out)
+        self.assertIn("+*ptr = 42;", out)
+        self.assertNotIn("comment bullet", out)
 
     def test_main_fails_soft_when_server_offline(self) -> None:
         with mock.patch.object(sr, "detect_embed_model", return_value=None):

@@ -157,15 +157,21 @@ def _load_cache(cache_dir: Path) -> tuple[str, int, dict[str, str], list[dict], 
     bin_path, meta_path = cache_dir / "index.bin", cache_dir / "meta.json"
     if not (bin_path.is_file() and meta_path.is_file()):
         return None
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    dim = int(meta.get("dim", 0))
-    chunks = meta.get("chunks", [])
-    raw = array.array("f")
-    raw.frombytes(bin_path.read_bytes())
-    if dim <= 0 or len(raw) != len(chunks) * dim:
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        dim = int(meta.get("dim", 0))
+        chunks = meta.get("chunks", [])
+        raw_bytes = bin_path.read_bytes()
+        if not isinstance(chunks, list) or dim <= 0 or (len(raw_bytes) % 4) != 0:
+            return None
+        raw = array.array("f")
+        raw.frombytes(raw_bytes)
+        if len(raw) != len(chunks) * dim:
+            return None
+        vecs = [list(raw[i * dim : (i + 1) * dim]) for i in range(len(chunks))]
+        return meta.get("model", ""), dim, meta.get("hashes", {}), chunks, vecs
+    except Exception:
         return None
-    vecs = [list(raw[i * dim : (i + 1) * dim]) for i in range(len(chunks))]
-    return meta.get("model", ""), dim, meta.get("hashes", {}), chunks, vecs
 
 
 def sync_index(
@@ -210,10 +216,14 @@ def sync_index(
         for i in range(0, len(to_embed), bs):
             batch = to_embed[i : i + bs]
             embs = embed_texts([t for _, t in batch], model=model, url=embed_url)
+            if len(embs) != len(batch):
+                raise RuntimeError(f"Embedding count mismatch: got {len(embs)} for {len(batch)} inputs")
             for (idx, _), v in zip(batch, embs):
-                vecs[idx] = v
                 if dim == 0:
                     dim = len(v)
+                elif len(v) != dim:
+                    raise RuntimeError(f"Embedding dim mismatch: got {len(v)}, expected {dim}")
+                vecs[idx] = v
     if to_embed or set(old_hashes) != set(cur_hashes):
         _save_cache(cache_dir, model, dim, cur_hashes, chunks, vecs)
     return chunks, vecs, len(to_embed)
@@ -235,22 +245,43 @@ def rank_top_k(query_vec: list[float], chunks: list[dict], vecs: list[list[float
     return scored[:top_k]
 
 
+def filter_diff_text(diff_text: str, max_chars: int = 3000) -> str:
+    kept: list[str] = []
+    pending_file: str | None = None
+    pending_hunk: str | None = None
+    for ln in diff_text.splitlines():
+        if ln.startswith("diff --git "):
+            pending_file = ln
+            pending_hunk = None
+        elif ln.startswith("@@ "):
+            pending_hunk = ln
+        elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
+            body = ln[1:].strip()
+            if not body or body.startswith(("#include", "//", "/*", "*/", "* ", "# ")):
+                continue
+            if pending_file:
+                kept.append(pending_file)
+                pending_file = None
+            if pending_hunk:
+                kept.append(pending_hunk)
+                pending_hunk = None
+            kept.append(ln)
+    return "\n".join(kept)[:max_chars]
+
+
 def read_git_diff_query(repo: Path, max_chars: int = 3000) -> str:
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    kept: list[str] = []
+    parts: list[str] = []
     for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"]):
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False, env=clean_env)
-        if r.returncode != 0 or not r.stdout:
-            continue
-        for ln in r.stdout.splitlines():
-            if ln.startswith(("diff --git ", "@@ ")):
-                kept.append(ln)
-            elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
-                body = ln[1:].strip()
-                if not body or body.startswith(("#include", "//", "/*", "*", "# ")):
-                    continue
-                kept.append(ln)
-    return "\n".join(kept)[:max_chars]
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env,
+        )
+        if r.returncode == 0 and r.stdout:
+            filtered = filter_diff_text(r.stdout, max_chars=max_chars)
+            if filtered:
+                parts.append(filtered)
+    return "\n".join(parts)[:max_chars]
 
 
 def main(argv: list[str] | None = None) -> int:
