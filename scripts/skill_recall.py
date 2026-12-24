@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--query", default="", help="Query text or code snippet")
     ap.add_argument("--git-diff", type=Path, default=None, help="Extract query from unstaged+staged git diff of repo")
     ap.add_argument("--top-k", type=int, default=3, help="Max results (default 3)")
-    ap.add_argument("--min-score", type=float, default=0.55, help="Minimum cosine similarity (default 0.55)")
+    ap.add_argument("--min-score", type=float, default=0.52, help="Minimum cosine similarity (default 0.52)")
     ap.add_argument("--model", default=None, help="Preferred local embedding model ID")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Binary vector cache directory")
     ap.add_argument("--build-only", action="store_true", help="Refresh vector cache without running a query")
