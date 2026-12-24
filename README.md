@@ -13,4 +13,25 @@ each project repository's own native toolchain and git hooks.
 python -B scripts/_plugin_verifier.py --superproject .
 python -B scripts/_plugin_verifier.py --route --repo <dir> [--query <topic>] [--files a,b] [--json]
 python -B scripts/_plugin_verifier.py --sync-status .
+python -B scripts/skill_recall.py --git-diff <repo>
 ```
+
+## New-Machine Bootstrap Checklist (Machine-Local State, Not Committed)
+1. **Toolchain `PATH`**: Ensure `clang` (LLVM) is on user `PATH` so `fw-context` macro extraction (`clang -dM -E`) runs cleanly.
+2. **Local Embedding Runtime (Optional)**: Install LM Studio (`lms`) and download `text-embedding-qwen3-embedding-8b` (`Q4_K_M`, 4096-d). Start headless when needed:
+   ```sh
+   lms daemon up && lms server start
+   lms load text-embedding-qwen3-embedding-8b --ttl 300 --yes
+   ```
+3. **Global `~/.fw-context/config.toml`**: Set `analyze_symbols = false`, `embed_profile = "lmstudio"`, `embed_model = "text-embedding-qwen3-embedding-8b"`, and add:
+   ```toml
+   [llm.profiles.lmstudio]
+   provider = "openai_compatible"
+   url = "http://127.0.0.1:1234/v1"
+   model = "text-embedding-qwen3-embedding-8b"
+   embed_context = 40960
+   ```
+4. **Per-Repo Onboarding (Zero Git Pollution)**: Run once per C/C++ firmware/OS repo:
+   ```sh
+   python -B systems-lang-dev/scripts/fw_context_sync.py --repo <dir> --setup --cc <compile_commands.json> --include-dirs <src_dirs>
+   ```

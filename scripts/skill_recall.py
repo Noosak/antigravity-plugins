@@ -237,12 +237,20 @@ def rank_top_k(query_vec: list[float], chunks: list[dict], vecs: list[list[float
 
 def read_git_diff_query(repo: Path, max_chars: int = 3000) -> str:
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    parts: list[str] = []
+    kept: list[str] = []
     for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"]):
         r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False, env=clean_env)
-        if r.returncode == 0 and r.stdout.strip():
-            parts.append(r.stdout.strip())
-    return "\n".join(parts)[:max_chars]
+        if r.returncode != 0 or not r.stdout:
+            continue
+        for ln in r.stdout.splitlines():
+            if ln.startswith(("diff --git ", "@@ ")):
+                kept.append(ln)
+            elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
+                body = ln[1:].strip()
+                if not body or body.startswith(("#include", "//", "/*", "*", "# ")):
+                    continue
+                kept.append(ln)
+    return "\n".join(kept)[:max_chars]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -258,7 +266,10 @@ def main(argv: list[str] | None = None) -> int:
 
     model = detect_embed_model(preferred=a.model)
     if not model:
-        print("[SKIP] Local embedding server (127.0.0.1:1234) unreachable; skipping skill recall")
+        print(
+            "[NOTICE] Local LM Studio embedding server (127.0.0.1:1234) is not running — "
+            "skill pitfall recall skipped. Start headless when needed: lms daemon up && lms server start"
+        )
         return 0
 
     chunks, vecs, newly = sync_index(PLUGINS_ROOT, a.cache_dir, model)
