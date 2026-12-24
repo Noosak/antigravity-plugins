@@ -4,13 +4,13 @@ max_rules = 12
 [[repo_fingerprints]]
 id = "rust-crate"
 files = ["Cargo.toml"]
-skill = "rust-c-cpp-engineering"
+skill = "rust-engineering"
 kb = "systems-codegen-and-bench"
 
 [[repo_fingerprints]]
 id = "c-cpp-cmake"
 files = ["CMakeLists.txt", "Makefile", "meson.build"]
-skill = "rust-c-cpp-engineering"
+skill = "c-cpp-engineering"
 kb = "systems-codegen-and-bench"
 
 [[repo_fingerprints]]
@@ -49,10 +49,16 @@ files = ["package.json", "tsconfig.json"]
 skill = "systems-architecture"
 
 [[routes]]
-id = "rust-c-cpp"
-extensions = [".rs", ".c", ".cc", ".cpp", ".h", ".hpp"]
-skill = "rust-c-cpp-engineering"
+id = "rust"
+extensions = [".rs"]
+skill = "rust-engineering"
 mcp_hint = "serena"
+
+[[routes]]
+id = "c-cpp"
+extensions = [".c", ".cc", ".cpp", ".h", ".hpp"]
+skill = "c-cpp-engineering"
+mcp_hint = "fw_context"
 
 [[routes]]
 id = "tla-model"
@@ -112,10 +118,10 @@ skill = "simulation-testing"
 [query_routes]
 architecture = ["systems-architecture", "blast-radius"]
 formal = ["formal-verification", "smt-proof-z3", "protocol-model-checking"]
-rust = ["rust-c-cpp-engineering"]
-c = ["rust-c-cpp-engineering"]
-cpp = ["rust-c-cpp-engineering"]
-"c++" = ["rust-c-cpp-engineering"]
+rust = ["rust-engineering"]
+c = ["c-cpp-engineering"]
+cpp = ["c-cpp-engineering"]
+"c++" = ["c-cpp-engineering"]
 z3 = ["smt-proof-z3"]
 tla = ["protocol-model-checking"]
 esp-idf = ["esp-idf-dev", "freertos-dev"]
@@ -128,7 +134,7 @@ winusb = ["embedded-usb-debug"]
 tinyusb = ["embedded-usb-debug"]
 swd = ["embedded-usb-debug"]
 jtag = ["embedded-usb-debug"]
-ffi = ["rust-c-cpp-engineering"]
+ffi = ["rust-engineering", "c-cpp-engineering"]
 concurrency = ["systems-architecture", "protocol-model-checking"]
 re = ["reverse-engineer-anything"]
 hardware = ["hardware-architecture", "pcb-cross-verification"]
