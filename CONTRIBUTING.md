@@ -8,9 +8,10 @@
   project-hosting `hooks.json` files to this superproject.
 - Verify, commit, and push modified child submodules to `origin/main` before
   updating submodule pointers in the superproject.
-- **Surprise-gated admission (Write Gate)**: Only add a pitfall to a domain `SKILL.md`
-  after a real build/test/hardware/solver failure disproves a confident default assumption
-  and the root cause is cross-project (human confirms 1-2 lines; skip repo-local quirks).
-- **Generation-change decay (GC)**: On major primary-model upgrades, prune procedural
-  step rules that the new model now follows natively (zero surprise), while retaining
-  timeless hardware, ABI, OS, and toolchain pitfalls.
+- **Pitfall admission rule**: Only add an entry to a domain `SKILL.md` when a real
+  build, test, hardware, or solver failure catches a non-obvious, cross-project trap
+  that the model got wrong on its own (keep to 1-2 lines after human approval; skip
+  basic API docs and single-repo quirks).
+- **Model-upgrade cleanup**: When upgrading to a stronger primary model, delete
+  step-by-step workflow rules the new model already follows without prompting; keep
+  timeless hardware, ABI, OS, and toolchain traps.
