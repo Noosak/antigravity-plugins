@@ -34,11 +34,15 @@
 	path = linux-dev
 	url = ../linux-dev.git
 	branch = main
-[submodule "embedded-usb-debug"]
-	path = embedded-usb-debug
-	url = ../embedded-usb-debug.git
-	branch = main
 [submodule "rea-re"]
 	path = rea-re
 	url = ../rea-re.git
+	branch = main
+[submodule "protocol-engineering"]
+	path = protocol-engineering
+	url = ../protocol-engineering.git
+	branch = main
+[submodule "embedded-core"]
+	path = embedded-core
+	url = ../embedded-core.git
 	branch = main
