@@ -173,7 +173,17 @@ def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[
     status, body = _http_json(f"{endpoint.rstrip('/')}/chat/completions", payload=payload, timeout_s=timeout_s)
     ctx = f"{win['file']}:L{win['start_line']}-L{win['end_line']}"
     if status in (400, 422):
-        raise BlockedError("[BLOCKED_SCHEMA_UNSUPPORTED]", f"{ctx}: HTTP {status} (rejected json_schema; try another model/8B): {body[:200]}")
+        try:
+            err = json.loads(body).get("error")
+        except (ValueError, AttributeError):
+            err = None
+        detail = str(err.get("message") or body) if isinstance(err, dict) else body
+        low = detail.lower()
+        if (isinstance(err, dict) and err.get("param") == "model") or "failed to load model" in low or "load model" in low:
+            raise BlockedError("[BLOCKED_MODEL_LOAD_FAILED]", f"{ctx}: HTTP {status}: {detail[:300]}")
+        if any(tok in low for tok in ("response_format", "json_schema", "schema", "grammar")):
+            raise BlockedError("[BLOCKED_SCHEMA_UNSUPPORTED]", f"{ctx}: HTTP {status} (rejected json_schema; try another model/8B): {detail[:300]}")
+        raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {detail[:300]}")
     if status != 200:
         raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {body[:200]}")
     try:

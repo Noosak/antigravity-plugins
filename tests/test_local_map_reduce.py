@@ -181,6 +181,8 @@ class TestLocalMapReduce(unittest.TestCase):
     def test_stage1_fail_fast_variants_and_request_contract(self) -> None:
         cases = [
             ("http400", lambda i, p: (400, {"error": "json_schema unsupported"}), "[BLOCKED_SCHEMA_UNSUPPORTED]"),
+            ("loadfail", lambda i, p: (400, {"error": {"message": 'Failed to load model "gemma-4".', "param": "model"}}), "[BLOCKED_MODEL_LOAD_FAILED]"),
+            ("http400other", lambda i, p: (400, {"error": {"message": "context length exceeded"}}), "[BLOCKED_ENDPOINT_ERROR]"),
             ("badjson", lambda i, p: (200, "not-json"), "[BLOCKED_INVALID_JSON]"),
             ("truncated", lambda i, p: _chat_ok({"relevant": False, "items": []}, finish_reason="length"), "[BLOCKED_OUTPUT_TRUNCATED]"),
             ("think", lambda i, p: (200, {"choices": [{"finish_reason": "stop", "message": {"content": "<think>hmm</think>{}"}}]}), "[BLOCKED_THINKING_IN_CONTENT]"),
