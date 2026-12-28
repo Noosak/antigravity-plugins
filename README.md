@@ -14,14 +14,16 @@ python -B scripts/_plugin_verifier.py --superproject .
 python -B scripts/_plugin_verifier.py --route --repo <dir> [--query <topic>] [--files a,b] [--json]
 python -B scripts/_plugin_verifier.py --sync-status .
 python -B scripts/skill_recall.py --git-diff <repo>
+python -B scripts/local_map_reduce.py --inputs <dir> --goal "<objective>" --model <4b-or-8b-id> --out <report.md>
 ```
 
 ## New-Machine Bootstrap Checklist (Machine-Local State, Not Committed)
 1. **Toolchain `PATH`**: Ensure `clang` (LLVM) is on user `PATH` so `fw-context` macro extraction (`clang -dM -E`) runs cleanly.
-2. **Local Embedding Runtime (Optional)**: Install LM Studio (`lms`) and download `text-embedding-qwen3-embedding-8b` (`Q4_K_M`, 4096-d). Start headless when needed:
+2. **Local Model Runtime (Optional, On-Demand)**: Install LM Studio (`lms`) and download an embedding model (e.g., `text-embedding-qwen3-embedding-8b`, `Q4_K_M`, 4096-d) plus a normal chat model (4B-8B) for `local_map_reduce.py`. Both mount on demand with `--ttl 300` so GPU VRAM is released when idle:
    ```sh
    lms daemon up && lms server start
    lms load text-embedding-qwen3-embedding-8b --ttl 300 --yes
+   lms load <chat-4b-or-8b-id> --ttl 300 --yes
    ```
 3. **Global `~/.fw-context/config.toml`**: Set `analyze_symbols = false`, `embed_profile = "lmstudio"`, `embed_model = "text-embedding-qwen3-embedding-8b"`, and add:
    ```toml

@@ -2,7 +2,7 @@
 """Read-only local-embedding Top-K pitfall recall across enabled plugin SKILL.md files.
 
 Anti-babysitter invariants:
-- Pure read-only query utility (zero hooks, zero PASS/FAIL gates, zero always-on rule bloat).
+- Pure read-only query utility (zero PASS/FAIL gates, zero always-on rule bloat).
 - Fail-soft: exits 0 cleanly if local LM Studio embedding server (127.0.0.1:1234) is offline.
 - Stores compact binary float32 vectors in `~/.cache/agy-skill-recall/` (never inside Git).
 """
@@ -28,7 +28,7 @@ STOP_WORDS = frozenset("fix add check run get set make update use using the and 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 0.25) -> dict | None:
     u = urllib.parse.urlsplit(url)
-    conn = http.client.HTTPConnection(u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
+    conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
     try:
         if payload is None: conn.request("GET", u.path + (f"?{u.query}" if u.query else ""))
         else: conn.request("POST", u.path + (f"?{u.query}" if u.query else ""), body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
