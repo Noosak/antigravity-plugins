@@ -25,20 +25,12 @@ DEFAULT_QUERY_INSTRUCT = "Given a code diff or engineering query, retrieve the m
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 0.25) -> dict | None:
     u = urllib.parse.urlsplit(url)
-    host = u.hostname or "127.0.0.1"
-    port = u.port or (443 if u.scheme == "https" else 80)
-    path = u.path + (f"?{u.query}" if u.query else "")
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    conn = http.client.HTTPConnection(u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
     try:
-        if payload is None:
-            conn.request("GET", path)
-        else:
-            body = json.dumps(payload).encode("utf-8")
-            conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        if payload is None: conn.request("GET", u.path + (f"?{u.query}" if u.query else ""))
+        else: conn.request("POST", u.path + (f"?{u.query}" if u.query else ""), body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
-        if resp.status != 200:
-            return None
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        return json.loads(resp.read().decode("utf-8", errors="replace")) if resp.status == 200 else None
     except Exception:
         return None
     finally:
@@ -53,16 +45,12 @@ def detect_embed_model(models_url: str = DEFAULT_MODELS_URL, preferred: str | No
     if preferred and preferred in ids:
         return preferred
     for mid in ids:
-        if "qwen" in mid.lower() and "embed" in mid.lower():
-            return mid
-    for mid in ids:
-        if "embed" in mid.lower():
-            return mid
-    return None
+        if "qwen" in mid.lower() and "embed" in mid.lower(): return mid
+    return next((mid for mid in ids if "embed" in mid.lower()), None)
 
 
-def embed_texts(texts: list[str], model: str, url: str = DEFAULT_URL) -> list[list[float]]:
-    data = _http_json(url, payload={"model": model, "input": texts}, timeout_s=60.0)
+def embed_texts(texts: list[str], model: str, url: str = DEFAULT_URL, timeout_s: float = 60.0) -> list[list[float]]:
+    data = _http_json(url, payload={"model": model, "input": texts}, timeout_s=timeout_s)
     if not isinstance(data, dict) or "data" not in data:
         raise RuntimeError(f"Embedding request failed at {url}")
     items = sorted(data["data"], key=lambda x: x["index"])
@@ -82,21 +70,15 @@ def _plugin_disabled(plugin_dir: Path) -> bool:
 def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
     cfg: dict = {"exclude_plugins": set(), "min_score": DEFAULT_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
     toml_path = plugins_root / "config" / "coarse_routes.toml"
-    if not toml_path.is_file():
-        return cfg
     try:
-        raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {})
+        raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {}) if toml_path.is_file() else {}
     except Exception:
-        return cfg
+        raw = {}
     if isinstance(raw, dict):
-        if isinstance(raw.get("exclude_plugins"), list):
-            cfg["exclude_plugins"] = {str(x) for x in raw["exclude_plugins"] if isinstance(x, str)}
-        if isinstance(raw.get("min_score"), (int, float)):
-            cfg["min_score"] = float(raw["min_score"])
-        if isinstance(raw.get("max_per_skill"), int):
-            cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
-        if isinstance(raw.get("ecosystem_gates"), dict):
-            cfg["ecosystem_gates"] = {str(k): {str(v).lower() for v in vs if isinstance(v, str)} for k, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
+        if isinstance(raw.get("exclude_plugins"), list): cfg["exclude_plugins"] = {str(x) for x in raw["exclude_plugins"] if isinstance(x, str)}
+        if isinstance(raw.get("min_score"), (int, float)): cfg["min_score"] = float(raw["min_score"])
+        if isinstance(raw.get("max_per_skill"), int): cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
+        if isinstance(raw.get("ecosystem_gates"), dict): cfg["ecosystem_gates"] = {str(k): {str(v).lower() for v in vs if isinstance(v, str)} for k, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
     return cfg
 
 
@@ -282,6 +264,70 @@ def _tokenize(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9_]{2,}", text.lower()))
 
 
+def _idf_stats(chunks: list[dict]) -> tuple[list[set[str]], Counter[str], float, float, float]:
+    df: Counter[str] = Counter()
+    chunk_toks: list[set[str]] = []
+    for c in chunks:
+        ct = _tokenize(f"{c.get('heading', '')} {c.get('text', '')}")
+        chunk_toks.append(ct)
+        for t in ct:
+            df[t] += 1
+    idf_ref = max(0.5, math.log((len(chunks) + 1) / 2.0))
+    return chunk_toks, df, idf_ref, min(2.5, 0.55 * idf_ref), min(14.0, max(1.0, 2.4 * idf_ref))
+
+
+def _gate_allows(c: dict, allowed_signals: set[str] | None, ecosystem_gates: dict[str, set[str]] | None) -> bool:
+    if allowed_signals is None or not ecosystem_gates:
+        return True
+    gate = ecosystem_gates.get(c["source"].split(":L", 1)[0].split("/", 1)[-1])
+    return not gate or bool(allowed_signals & gate)
+
+
+def _select_diverse(scored: list[tuple[float, dict]], top_k: int, max_per_skill: int) -> list[tuple[float, dict]]:
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if max_per_skill <= 0:
+        return scored[:top_k]
+    selected: list[tuple[float, dict]] = []
+    seen: Counter[str] = Counter()
+    for item in scored:
+        sk = item[1]["source"].split(":L", 1)[0]
+        if seen[sk] < max_per_skill:
+            seen[sk] += 1; selected.append(item)
+            if len(selected) >= top_k: break
+    return selected
+
+
+def load_chunks_offline(plugins_root: Path = PLUGINS_ROOT, cache_dir: Path = DEFAULT_CACHE_DIR, exclude_plugins: set[str] | None = None) -> list[dict]:
+    meta_path = cache_dir / "meta.json"
+    if exclude_plugins is None and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("schema") == CACHE_SCHEMA_VERSION and isinstance(meta.get("chunks"), list):
+                return meta["chunks"]
+        except Exception:
+            pass
+    return [c for f in discover_skill_files(plugins_root, exclude_plugins) for c in extract_chunks_from_file(f, plugins_root)]
+
+
+def rank_lexical_only(
+    chunks: list[dict], query_text: str, top_k: int = 3, min_score: float = 0.18,
+    max_per_skill: int = DEFAULT_MAX_PER_SKILL, allowed_signals: set[str] | None = None,
+    ecosystem_gates: dict[str, set[str]] | None = None,
+) -> list[tuple[float, dict]]:
+    q_toks = _tokenize(query_text)
+    if not q_toks or not chunks:
+        return []
+    chunk_toks, df, _, idf_floor, idf_scale = _idf_stats(chunks)
+    n_docs = len(chunks)
+    scored: list[tuple[float, dict]] = []
+    for idx, c in enumerate(chunks):
+        if not _gate_allows(c, allowed_signals, ecosystem_gates): continue
+        rare_idf = sum(idf for t in (q_toks & chunk_toks[idx]) if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor)
+        if rare_idf > 0.0 and (sc := 1.0 - math.exp(-rare_idf / idf_scale)) >= min_score:
+            scored.append((sc, c))
+    return _select_diverse(scored, top_k, max_per_skill)
+
+
 def rank_top_k(
     query_vec: list[float], chunks: list[dict], vecs: list[list[float]], top_k: int, min_score: float,
     query_text: str = "", max_per_skill: int = DEFAULT_MAX_PER_SKILL,
@@ -291,57 +337,22 @@ def rank_top_k(
     if qn == 0.0:
         return []
     q_toks = _tokenize(query_text) if query_text else set()
-    df: Counter[str] = Counter()
-    chunk_toks: list[set[str]] = []
-    if q_toks:
-        for c in chunks:
-            ct = _tokenize(f"{c.get('heading', '')} {c.get('text', '')}")
-            chunk_toks.append(ct)
-            for t in ct:
-                df[t] += 1
-    n_docs = len(chunks)
-    idf_ref = max(0.5, math.log((n_docs + 1) / 2.0))
-    idf_floor = min(2.5, 0.55 * idf_ref)
-    idf_scale = min(14.0, max(1.0, 2.4 * idf_ref))
-    sem_floor = min_score - 0.04
-    scored: list[tuple[float, dict]] = []
+    chunk_toks, df, _, idf_floor, idf_scale = _idf_stats(chunks) if q_toks else ([], Counter(), 1.0, 2.5, 14.0)
+    n_docs, sem_floor, scored = len(chunks), min_score - 0.04, []
     for idx, (c, v) in enumerate(zip(chunks, vecs)):
-        if allowed_signals is not None and ecosystem_gates:
-            sk_name = c["source"].split(":L", 1)[0].split("/", 1)[-1]
-            gate = ecosystem_gates.get(sk_name)
-            if gate and not (allowed_signals & gate):
-                continue
+        if not _gate_allows(c, allowed_signals, ecosystem_gates): continue
         vn = math.sqrt(sum(x * x for x in v))
-        if vn == 0.0:
-            continue
+        if vn == 0.0: continue
         sem = sum(a * b for a, b in zip(query_vec, v)) / (qn * vn)
-        if sem < sem_floor:
-            continue
+        if sem < sem_floor: continue
         bonus = 0.0
         if q_toks:
-            rare_idf = sum(
-                idf for t in (q_toks & chunk_toks[idx])
-                if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor
-            )
+            rare_idf = sum(idf for t in (q_toks & chunk_toks[idx]) if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor)
             if rare_idf > 0.0:
                 bonus = 0.14 * (1.0 - math.exp(-rare_idf / idf_scale))
-        sc = sem + bonus
-        if sc >= min_score:
+        if (sc := sem + bonus) >= min_score:
             scored.append((sc, c))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    if max_per_skill <= 0:
-        return scored[:top_k]
-    selected: list[tuple[float, dict]] = []
-    seen: Counter[str] = Counter()
-    for item in scored:
-        skill_key = item[1]["source"].split(":L", 1)[0]
-        if seen[skill_key] >= max_per_skill:
-            continue
-        seen[skill_key] += 1
-        selected.append(item)
-        if len(selected) >= top_k:
-            break
-    return selected
+    return _select_diverse(scored, top_k, max_per_skill)
 
 
 def _parse_filtered_diff(diff_text: str) -> list[tuple[str, list[str]]]:

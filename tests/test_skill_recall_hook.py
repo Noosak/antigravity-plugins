@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Offline unit tests for `scripts/skill_recall_hook.py`."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+import skill_recall as sr  # noqa: E402
+import skill_recall_hook as hook  # noqa: E402
+
+
+def _sample_chunks() -> list[dict]:
+    return [
+        {"file": "p/skills/debug-probe-protocols/SKILL.md", "source": "p/debug-probe-protocols:L18", "heading": "JTAG-DP W1C", "text": "Clear JTAG-DP STICKYERR via DP.CTRL/STAT W1C 0x32, distinct from SW-DP ABORT 0x1E."},
+        {"file": "f/skills/smt-proof-z3/SKILL.md", "source": "f/smt-proof-z3:L17", "heading": "Alias Projection", "text": "Check narrowed-width alias projections for 64-bit software addresses targeting 32-bit hardware."},
+        {"file": "s/skills/simulation-testing/SKILL.md", "source": "s/simulation-testing:L37", "heading": "External Samples", "text": "Pair synthetic unit tests with realistic external payloads, raw OS error codes, and full opcode validators."},
+        {"file": "a/skills/common/SKILL.md", "source": "a/common:L1", "heading": "General", "text": "General engineering checklist note about error checks and state transitions."},
+    ]
+
+
+class TestSkillRecallHook(unittest.TestCase):
+    def test_fast_exit_skips_skill_recall_on_followup_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "scratch" / ".recall_hook_state.json"
+            sp.parent.mkdir(parents=True)
+            sp.write_text(json.dumps({"c1": {"last_step": 0, "skills": {}}}), encoding="utf-8")
+            payload = {"conversationId": "c1", "artifactDirectoryPath": td, "invocationNum": 1, "initialNumSteps": 5, "lastUserInput": "Fix JTAG-DP STICKYERR"}
+            with mock.patch.object(hook, "_run_recall", side_effect=AssertionError("must fast-exit")):
+                self.assertEqual(hook.process_payload(payload), {})
+
+    def test_short_and_slash_inputs_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for txt in ("确定", "ok", "/compact", "/plan design"):
+                p = {"conversationId": "c2", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": txt}
+                with mock.patch.object(hook, "_run_recall", side_effect=AssertionError("must skip")):
+                    self.assertEqual(hook.process_payload(p), {}, txt)
+
+    def test_trigger_a_valid_protojson_and_byte_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            chunks = _sample_chunks()
+            p = {"conversationId": "c3", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Fix JTAG-DP STICKYERR and ADIv6 SELECT1"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
+            ):
+                out = hook.process_payload(p)
+            self.assertEqual(list(out.keys()), ["injectSteps"])
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(msg.encode("utf-8")), 500)
+            self.assertIn("[Skill Recall | OFFLINE-LEXICAL]", msg)
+            self.assertIn("p/debug-probe-protocols:L18", msg)
+
+    def test_18_step_dedup_suppresses_then_allows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            chunks = _sample_chunks()
+            base = {"conversationId": "c4", "artifactDirectoryPath": td, "invocationNum": 0, "lastUserInput": "Fix JTAG-DP STICKYERR W1C 0x32"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
+            ):
+                out1 = hook.process_payload({**base, "initialNumSteps": 0})
+                self.assertIn("injectSteps", out1)
+                out2 = hook.process_payload({**base, "initialNumSteps": 5})
+                self.assertEqual(out2, {})
+                out3 = hook.process_payload({**base, "initialNumSteps": 25})
+                self.assertIn("injectSteps", out3)
+
+    def test_trigger_b_drift_refresh_on_followup_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "scratch" / ".recall_hook_state.json"
+            sp.parent.mkdir(parents=True)
+            sp.write_text(json.dumps({"c5": {"last_step": 5, "skills": {"p/debug-probe-protocols": 5}}}), encoding="utf-8")
+            p = {"conversationId": "c5", "artifactDirectoryPath": td, "invocationNum": 4, "initialNumSteps": 30, "lastUserInput": "Fix JTAG-DP STICKYERR W1C 0x32"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload(p)
+            self.assertIn("p/debug-probe-protocols:L18", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_trigger_c_compaction_resets_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "scratch" / ".recall_hook_state.json"
+            sp.parent.mkdir(parents=True)
+            sp.write_text(json.dumps({"c6": {"last_step": 30, "skills": {"p/debug-probe-protocols": 29}}}), encoding="utf-8")
+            p = {"conversationId": "c6", "artifactDirectoryPath": td, "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "Fix JTAG-DP STICKYERR W1C 0x32"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload(p)
+            self.assertIn("p/debug-probe-protocols:L18", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+            saved = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(saved["c6"]["last_step"], 2)
+
+    def test_offline_lexical_fallback_when_server_down(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = {"conversationId": "c7", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "narrowed-width alias projections 64-bit 32-bit"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload(p)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("OFFLINE-LEXICAL", msg)
+            self.assertIn("f/smt-proof-z3:L17", msg)
+
+    def test_multirepo_workspace_discovers_dirty_child_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            child = ws / "subrepo"
+            (child / ".git").mkdir(parents=True)
+            (child / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+            repos = hook._discover_repos(ws)
+            self.assertEqual(repos, [child])
+            p = {"conversationId": "c8", "artifactDirectoryPath": td, "cwd": str(ws), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": ""}
+            fake_diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n+// x\n+let tok = 1;\n"
+            captured: dict = {}
+
+            def spy_lex(chunks, qtext, **kw):
+                captured["allowed"] = kw.get("allowed_signals")
+                captured["qtext"] = qtext
+                return []
+
+            with (
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+                mock.patch.object(sr, "rank_lexical_only", side_effect=spy_lex),
+            ):
+                # Trigger via drift so empty user_q runs diff path
+                sp = Path(td) / "scratch" / ".recall_hook_state.json"
+                sp.parent.mkdir(parents=True)
+                sp.write_text(json.dumps({"c8": {"last_step": 0, "skills": {}}}), encoding="utf-8")
+                hook.process_payload({**p, "initialNumSteps": 26})
+            self.assertIn("rust-crate", captured["allowed"])
+            self.assertIn(".rs", captured["allowed"])
+            self.assertIn("src/lib.rs", captured["qtext"])
+
+    def test_malformed_stdin_fails_open(self) -> None:
+        buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO("{not-json")),
+            mock.patch.object(sys, "stdout", buf),
+        ):
+            rc = hook.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "{}")
+
+
+if __name__ == "__main__":
+    unittest.main()
