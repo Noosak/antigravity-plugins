@@ -170,3 +170,8 @@ journal = ["show-me-your-work"]
 decision = ["show-me-your-work"]
 unslop = ["unslop"]
 writing = ["unslop"]
+
+[recall]
+exclude_plugins = ["gemini-api", "cad", "google-antigravity-sdk", "context7", "science-overview"]
+min_score = 0.48
+max_per_skill = 1
