@@ -32,17 +32,18 @@ def _split_sections(decoded: list[tuple[str, str]], window_chars: int) -> list[d
         if not lines:
             continue
         fence_char, fence_len, headings = "", 0, set()
-        for idx, ln in enumerate(lines, 1):
-            fm = _FENCE_RE.match(ln)
-            if fm:
-                tok = fm.group(1)
-                if not fence_char:
-                    fence_char, fence_len = tok[0], len(tok)
-                elif tok[0] == fence_char and len(tok) >= fence_len and not ln[fm.end() :].strip():
-                    fence_char, fence_len = "", 0
-                continue
-            if not fence_char and _HEADING_RE.match(ln):
-                headings.add(idx)
+        if Path(label).suffix.lower() in (".md", ".markdown"):
+            for idx, ln in enumerate(lines, 1):
+                fm = _FENCE_RE.match(ln)
+                if fm:
+                    tok = fm.group(1)
+                    if not fence_char:
+                        fence_char, fence_len = tok[0], len(tok)
+                    elif tok[0] == fence_char and len(tok) >= fence_len and not ln[fm.end() :].strip():
+                        fence_char, fence_len = "", 0
+                    continue
+                if not fence_char and _HEADING_RE.match(ln):
+                    headings.add(idx)
         groups: list[tuple[int, int]] = []
         if headings:
             start = 1

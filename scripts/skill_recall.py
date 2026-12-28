@@ -27,17 +27,18 @@ STOP_WORDS = frozenset("fix add check run get set make update use using the and 
 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 0.25) -> dict | None:
-    u = urllib.parse.urlsplit(url)
-    conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
+    u, conn = urllib.parse.urlsplit(url), None
     try:
-        if payload is None: conn.request("GET", u.path + (f"?{u.query}" if u.query else ""))
-        else: conn.request("POST", u.path + (f"?{u.query}" if u.query else ""), body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+        conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname or "127.0.0.1", u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
+        target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        if payload is None: conn.request("GET", target)
+        else: conn.request("POST", target, body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         return json.loads(resp.read().decode("utf-8", errors="replace")) if resp.status == 200 else None
     except Exception:
         return None
     finally:
-        conn.close()
+        if conn is not None: conn.close()
 
 
 def detect_embed_model(models_url: str = DEFAULT_MODELS_URL, preferred: str | None = None) -> str | None:

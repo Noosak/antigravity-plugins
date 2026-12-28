@@ -7,7 +7,7 @@ Zero automatic downgrade: any model, schema, thinking, line, or budget failure e
 """
 from __future__ import annotations
 
-import argparse, contextlib, fnmatch, hashlib, http.client, json, math, os, re, sys, tempfile, urllib.parse
+import argparse, contextlib, fnmatch, hashlib, http.client, itertools, json, math, os, re, sys, tempfile, urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
@@ -17,7 +17,7 @@ DEFAULT_DIMENSIONS = "constraint,limit,interface,error,config,other"
 ITEM_KEYS = ("lines", "quote", "entity", "constraint", "value", "dimension", "severity")
 SEVERITIES, SEV_RANK = ("hard_limit", "anomaly", "info"), {"hard_limit": 0, "anomaly": 1, "info": 2}
 _INVALID_MODEL_RE, _LINES_RE = re.compile(r"(?i)(embed|rerank)"), re.compile(r"^L(\d+)(?:-L(\d+))?$")
-LOCK_PATH = Path(tempfile.gettempdir()) / "agy_local_map_reduce.lock"
+LOCK_PATH = Path(tempfile.gettempdir()) / (f"agy_local_map_reduce_{os.getuid()}.lock" if hasattr(os, "getuid") else "agy_local_map_reduce.lock")
 
 class BlockedError(Exception):
     def __init__(self, code: str, message: str) -> None:
@@ -34,10 +34,11 @@ def _cell(text: str) -> str:
 def _dedup_key(rec: dict) -> tuple[str, str, str, str, str]: return (rec["file"], _norm(rec["entity"]), _norm(rec["constraint"]), _norm(rec["value"]), rec["lines"].strip())
 def _cache_key(parts: list) -> str: return f"{_sha256(json.dumps(parts, separators=(',', ':')))}.json"
 def _alnum(text: str) -> str: return "".join(ch for ch in text.lower() if ch.isalnum())
+def _nums(text: str) -> list[str]: return [t for k, g in itertools.groupby(text, lambda c: c.isdigit() or c == ".") if k for t in ("".join(g).strip("."),) if any(c.isdigit() for c in t)]
 
 @contextlib.contextmanager
 def _gpu_lock(exclusive: bool = True, blocking: bool = True):
-    try: fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o666)
+    try: fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc: raise BlockedError("[BLOCKED_LOCK_ERROR]", f"open lock failed: {exc}") from exc
     try:
         if os.name == "nt":
@@ -68,26 +69,29 @@ def _gpu_lock(exclusive: bool = True, blocking: bool = True):
 def _mem_lock(): return _gpu_lock(True, True)
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_name = ""
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(text)
         os.replace(tmp_name, path)
-    except Exception: Path(tmp_name).unlink(missing_ok=True); raise
+    except OSError as exc:
+        if tmp_name: Path(tmp_name).unlink(missing_ok=True)
+        raise BlockedError("[BLOCKED_OUTPUT_WRITE]", f"cannot write '{path}': {exc}") from exc
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 120.0) -> tuple[int, str]:
-    u = urllib.parse.urlsplit(url)
-    try: port = u.port or (443 if u.scheme == "https" else 80)
-    except ValueError as exc: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"invalid endpoint port in {url}: {exc}") from exc
+    u, conn = urllib.parse.urlsplit(url), None
     if u.scheme not in ("http", "https") or not u.hostname: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"invalid endpoint URL: {url}")
-    conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, port, timeout=timeout_s)
     target = (u.path or "/") + (f"?{u.query}" if u.query else "")
     try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+        conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, port, timeout=timeout_s)
         conn.request("GET" if payload is None else "POST", target, body=None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={} if payload is None else {"Content-Type": "application/json"})
         resp = conn.getresponse()
         return resp.status, resp.read().decode("utf-8", errors="replace")
-    except (OSError, http.client.HTTPException, TimeoutError) as exc: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"{url}: {exc}") from exc
-    finally: conn.close()
+    except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"{url}: {exc}") from exc
+    finally:
+        if conn is not None: conn.close()
 
 def _validate_model_arg(model: str) -> None:
     if not model.strip(): raise BlockedError("[BLOCKED_MODEL_REQUIRED]", "explicit --model (or LOCAL_MR_MODEL) is required")
@@ -139,7 +143,7 @@ def _decode_files(files: list[tuple[str, Path]]) -> list[tuple[str, str]]:
         except OSError as exc: raise BlockedError("[BLOCKED_NO_INPUTS]", f"cannot read '{label}': {exc}") from exc
         if not raw: empty.append(label); continue
         if b"\x00" in raw: bad.append(f"{label} (NUL byte)"); continue
-        try: decoded.append((label, raw.decode("utf-8")))
+        try: decoded.append((label, raw.decode("utf-8").lstrip("\ufeff")))
         except UnicodeDecodeError as exc: bad.append(f"{label} (non-UTF-8: {exc.reason})")
     if empty: raise BlockedError("[BLOCKED_EMPTY_INPUT]", "empty input file(s): " + ", ".join(empty))
     if bad: raise BlockedError("[BLOCKED_BINARY_INPUT]", "convert or exclude non-text files: " + ", ".join(bad))
@@ -177,9 +181,9 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
         if not m or not (win["start_line"] <= l1 <= l2 <= win["end_line"]): raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
         canon = f"L{l1}" if l1 == l2 else f"L{l1}-L{l2}"
         span = " ".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in wlines[l1 - win["start_line"] : l2 - win["start_line"] + 1])
-        aq, aspan = _alnum(it["quote"]), _alnum(span)
+        aq, aspan, snums = _alnum(it["quote"]), _alnum(span), set(_nums(span)) | set(_nums(span.replace(",", "")))
         grams = [aq[i : i + 2] for i in range(len(aq) - 1)]
-        if len(aq) < 2 or (aq not in aspan and sum(1 for g in grams if g in aspan) / len(grams) < 0.6): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote not grounded in {canon}")
+        if len(aq) < 2 or (aq not in aspan and sum(1 for g in grams if g in aspan) / len(grams) < 0.6) or any(n not in snums for n in _nums(it["quote"]) + _nums(it["value"])): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote/value not grounded in {canon}")
         clean.append({k: (canon if k == "lines" else it[k]) for k in ITEM_KEYS})
     return {"relevant": bool(clean), "items": clean}
 
@@ -198,7 +202,7 @@ def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[
         detail = str(err.get("message") or body) if isinstance(err, dict) else body
         low = detail.lower()
         if (isinstance(err, dict) and err.get("param") == "model") or "failed to load model" in low or "load model" in low: raise BlockedError("[BLOCKED_MODEL_LOAD_FAILED]", f"{ctx}: HTTP {status}: {detail[:300]}")
-        if any(tok in low for tok in ("response_format", "json_schema", "schema", "grammar")): raise BlockedError("[BLOCKED_SCHEMA_UNSUPPORTED]", f"{ctx}: HTTP {status} (rejected json_schema; try another model/8B): {detail[:300]}")
+        if any(tok in low for tok in ("response_format", "json_schema", "schema", "grammar")): raise BlockedError("[BLOCKED_SCHEMA_UNSUPPORTED]", f"{ctx}: HTTP {status} (rejected json_schema; try another model): {detail[:300]}")
         raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {detail[:300]}")
     if status != 200: raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {body[:200]}")
     try: resp = json.loads(body)

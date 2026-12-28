@@ -275,9 +275,9 @@ def _try_shared_gpu_lock():
     def _cm():
         fd, locked = None, False
         try:
-            lock_path = Path(tempfile.gettempdir()) / "agy_local_map_reduce.lock"
+            lock_path = Path(tempfile.gettempdir()) / (f"agy_local_map_reduce_{os.getuid()}.lock" if hasattr(os, "getuid") else "agy_local_map_reduce.lock")
             try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
             except OSError:
                 yield False
                 return

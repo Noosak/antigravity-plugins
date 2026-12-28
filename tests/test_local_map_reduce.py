@@ -258,7 +258,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 if "File: b.md" in txt:
                     return _chat_ok({"items": [
                         {"dimension": "limit", "entity": "vdd", "constraint": "MAX_V", "value": "3.3V", "severity": "hard_limit", "quote": "max 3.3V", "lines": "L1"},
-                        *[{"dimension": "config", "entity": f"P{k}", "constraint": "opt", "value": f"v{k}" * 12, "severity": "info", "quote": "info note", "lines": "L2"} for k in range(25)],
+                        *[{"dimension": "config", "entity": f"P{k}", "constraint": "opt", "value": f"val_{chr(97 + (k % 26)) * 12}", "severity": "info", "quote": "info note", "lines": "L2"} for k in range(25)],
                     ]})
                 return _chat_ok({"items": []})
 
@@ -538,9 +538,14 @@ class TestLocalMapReduce(unittest.TestCase):
             {"lines": "L1", "quote": "a", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"},
             {"lines": "L1", "quote": "fabricated claim", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"},
             {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit", "file": "spoof.md"},
+            {"lines": "L1", "quote": "alpha VDD 9.9V", "entity": "VDD", "constraint": "max_v", "value": "9.9V", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L1", "quote": "alpha VDD", "entity": "VDD", "constraint": "max_v", "value": "99.9V FAKE", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L3", "quote": "place 100nF close to pin 14", "entity": "VDDA", "constraint": "cap", "value": "10nF", "dimension": "limit", "severity": "hard_limit"},
         ):
             with self.assertRaises(mr.BlockedError):
                 mr._validate_result({"items": [bad]}, {"limit"}, win)
+        comma_win = {"file": "c.md", "start_line": 1, "end_line": 1, "text": "L1: timeout is 1,000 ms\n"}
+        self.assertTrue(mr._validate_result({"items": [{"lines": "L1", "quote": "timeout is 1,000 ms", "entity": "T", "constraint": "max_ms", "value": "1000 ms", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, comma_win)["relevant"])
         pin_ok = mr._validate_result({"items": [{"lines": "L3", "quote": "Analog supply VDDA decoupling: place 100nF close to pin 14.", "entity": "VDDA", "constraint": "decoupling_capacitor", "value": "100nF at pin 14", "dimension": "limit", "severity": "info"}]}, {"limit"}, win)
         self.assertTrue(pin_ok["relevant"])
         cn_ok = mr._validate_result({"items": [{"lines": "L2", "quote": "数字供电3.45V", "entity": "供电", "constraint": "max_v", "value": "3.45V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
@@ -564,8 +569,17 @@ class TestLocalMapReduce(unittest.TestCase):
         with self.assertRaises(mr.BlockedError) as cm_port:
             mr._http_json("http://127.0.0.1:notaport/v1/models", timeout_s=1.0)
         self.assertEqual(cm_port.exception.code, "[BLOCKED_ENDPOINT_OFFLINE]")
+        self.assertIsNone(sr._http_json("http://127.0.0.1:notaport/v1/models", timeout_s=0.1))
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
+            out_dir = td / "is_a_dir"
+            out_dir.mkdir()
+            with self.assertRaises(mr.BlockedError) as cm_wr:
+                mr._atomic_write(out_dir, "hello")
+            self.assertEqual(cm_wr.exception.code, "[BLOCKED_OUTPUT_WRITE]")
+            bom_f = td / "bom_utf.md"
+            bom_f.write_bytes(b"\xef\xbb\xbf# Title\nbody\n")
+            self.assertEqual(mr._decode_files([("bom_utf.md", bom_f)])[0][1], "# Title\nbody\n")
             empty_f = td / "empty.md"
             empty_f.write_bytes(b"")
             rc, err = _run_cli(["--inputs", str(empty_f), "--goal", "g", "--model", "qwen3.5-9b", "--out", str(td / "o.md"), "--cache-dir", str(td / "c")])
