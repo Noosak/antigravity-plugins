@@ -175,3 +175,13 @@ writing = ["unslop"]
 exclude_plugins = ["gemini-api", "cad", "google-antigravity-sdk", "context7", "science-overview"]
 min_score = 0.48
 max_per_skill = 1
+
+[recall.ecosystem_gates]
+rust-engineering = ["rust-crate", ".rs", "rust", "cargo", "crate", "tokio"]
+c-cpp-engineering = ["c-cpp-cmake", ".c", ".cc", ".cpp", ".h", ".hpp", "cmake", "clang", "gcc"]
+esp-idf-dev = ["esp-idf", "esp", "idf", "iram", "espressif", "esp32"]
+freertos-dev = ["esp-idf", "freertos", "vtask", "xsemaphore", "rtos"]
+zephyr-dev = ["zephyr", ".dts", ".overlay", "zephyr", "k_mutex", "k_event", "west"]
+hardware-architecture = ["kicad-pcb", "pcb", "schematic", "bom", "power_tree", "derating"]
+kicad-audit-gate = ["kicad-pcb", ".kicad_pcb", ".kicad_sch", "kicad", "drc", "footprint"]
+pcb-cross-verification = ["kicad-pcb", ".cir", ".sp", "spice", "ngspice"]

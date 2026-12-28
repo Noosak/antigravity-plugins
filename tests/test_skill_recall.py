@@ -192,6 +192,83 @@ class TestSkillRecall(unittest.TestCase):
             self.assertEqual(cfg["min_score"], 0.46)
             self.assertEqual(cfg["max_per_skill"], 2)
 
+    def test_filter_diff_text_balanced_multi_file_and_prod_priority(self) -> None:
+        huge_test = "\n".join(f"+assert_eq!(x_{i}, {i});" for i in range(250))
+        diff = (
+            "diff --git a/tests/huge_test.rs b/tests/huge_test.rs\n@@ -1 +1,250 @@\n"
+            + huge_test
+            + "\ndiff --git a/formal/Spec.tla b/formal/Spec.tla\n@@ -10,2 +10,3 @@\n"
+            "+NoReleaseWhileCoreRunning == pc /= \"running\"\n"
+        )
+        out = sr.filter_diff_text(diff, max_chars=1200)
+        self.assertTrue(out.startswith("Files: formal/Spec.tla, tests/huge_test.rs"), out[:100])
+        self.assertIn("NoReleaseWhileCoreRunning", out)
+        self.assertEqual(sr.extract_diff_extensions(diff), {".rs", ".tla"})
+
+    def test_rank_top_k_ecosystem_gating(self) -> None:
+        chunks = [
+            {"file": "esp/skills/esp-idf-dev/SKILL.md", "source": "esp/esp-idf-dev:L1", "heading": "H", "text": "iram dma"},
+            {"file": "arch/skills/blast-radius/SKILL.md", "source": "arch/blast-radius:L2", "heading": "H", "text": "teardown drain"},
+        ]
+        vecs = [[0.99, 0.14], [0.90, 0.43]]
+        gates = {"esp-idf-dev": {"esp-idf", "iram"}}
+        hits_rs = sr.rank_top_k([1.0, 0.0], chunks, vecs, top_k=3, min_score=0.48, allowed_signals={"rust-crate", ".rs"}, ecosystem_gates=gates)
+        self.assertEqual([c["source"] for _, c in hits_rs], ["arch/blast-radius:L2"])
+        hits_esp = sr.rank_top_k([1.0, 0.0], chunks, vecs, top_k=3, min_score=0.48, allowed_signals={"esp-idf"}, ecosystem_gates=gates)
+        self.assertEqual([c["source"] for _, c in hits_esp], ["esp/esp-idf-dev:L1", "arch/blast-radius:L2"])
+        hits_un = sr.rank_top_k([1.0, 0.0], chunks, vecs, top_k=3, min_score=0.48, allowed_signals=None, ecosystem_gates=gates)
+        self.assertEqual(len(hits_un), 2)
+
+    def test_rank_top_k_rare_idf_overpowers_common_noise(self) -> None:
+        chunks = [
+            {"file": "a/skills/common/SKILL.md", "source": "a/common:L1", "heading": "H", "text": "common noise error check"},
+            {"file": "b/skills/common2/SKILL.md", "source": "b/common2:L1", "heading": "H", "text": "common noise error guard"},
+            {"file": "c/skills/common3/SKILL.md", "source": "c/common3:L1", "heading": "H", "text": "common noise error state"},
+            {"file": "d/skills/target/SKILL.md", "source": "d/target:L5", "heading": "H", "text": "fixture drift elf opcode validator"},
+        ]
+        vecs = [[0.92, 0.39], [0.90, 0.43], [0.89, 0.45], [0.86, 0.51]]
+        hits = sr.rank_top_k(
+            [1.0, 0.0], chunks, vecs, top_k=3, min_score=0.48,
+            query_text="common noise fixture drift elf opcode validator", max_per_skill=1,
+        )
+        self.assertEqual(hits[0][1]["source"], "d/target:L5")
+
+    def test_main_dual_query_and_git_diff_query_dominance(self) -> None:
+        chunks = [
+            {"file": "a/skills/s_query/SKILL.md", "source": "a/s_query:L1", "heading": "H", "text": "atomicity folding fence"},
+            {"file": "b/skills/s_diff/SKILL.md", "source": "b/s_diff:L1", "heading": "H", "text": "unrelated noise var"},
+        ]
+        vecs = [[1.0, 0.0], [0.0, 1.0]]
+        captured_inputs: list[str] = []
+        captured_rank: dict = {}
+
+        def fake_embed(texts, model, url=sr.DEFAULT_URL):
+            captured_inputs.extend(texts)
+            return [[1.0, 0.0], [0.0, 1.0]]
+
+        real_rank = sr.rank_top_k
+
+        def spy_rank(qv, ch, vc, **kw):
+            captured_rank["qv"] = qv
+            captured_rank["query_text"] = kw.get("query_text")
+            return real_rank(qv, ch, vc, **kw)
+
+        fake_diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n+let unrelated_noise_var = 1;\n"
+        with (
+            mock.patch.object(sr, "detect_embed_model", return_value="text-embedding-qwen3-embedding-4b"),
+            mock.patch.object(sr, "sync_index", return_value=(chunks, vecs, 0)),
+            mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+            mock.patch.object(sr, "detect_repo_fingerprints", return_value={"rust-crate"}),
+            mock.patch.object(sr, "embed_texts", side_effect=fake_embed),
+            mock.patch.object(sr, "rank_top_k", side_effect=spy_rank),
+        ):
+            rc = sr.main(["--query", "atomicity folding fence", "--git-diff", "."])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_inputs), 2)
+        self.assertAlmostEqual(captured_rank["qv"][0], 0.72, places=3)
+        self.assertAlmostEqual(captured_rank["qv"][1], 0.28, places=3)
+        self.assertEqual(captured_rank["query_text"], "atomicity folding fence")
+
 
 if __name__ == "__main__":
     unittest.main()

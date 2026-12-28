@@ -9,18 +9,7 @@ Anti-babysitter invariants:
 
 from __future__ import annotations
 
-import argparse
-import array
-import hashlib
-import http.client
-import json
-import math
-import os
-import re
-import subprocess
-import sys
-import tomllib
-import urllib.parse
+import argparse, array, fnmatch, hashlib, http.client, json, math, os, re, subprocess, sys, tomllib, urllib.parse
 from collections import Counter
 from pathlib import Path
 
@@ -91,7 +80,7 @@ def _plugin_disabled(plugin_dir: Path) -> bool:
 
 
 def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
-    cfg: dict = {"exclude_plugins": set(), "min_score": DEFAULT_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL}
+    cfg: dict = {"exclude_plugins": set(), "min_score": DEFAULT_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
     toml_path = plugins_root / "config" / "coarse_routes.toml"
     if not toml_path.is_file():
         return cfg
@@ -106,7 +95,39 @@ def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
             cfg["min_score"] = float(raw["min_score"])
         if isinstance(raw.get("max_per_skill"), int):
             cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
+        if isinstance(raw.get("ecosystem_gates"), dict):
+            cfg["ecosystem_gates"] = {str(k): {str(v).lower() for v in vs if isinstance(v, str)} for k, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
     return cfg
+
+
+def detect_repo_fingerprints(repo: Path, plugins_root: Path = PLUGINS_ROOT) -> set[str]:
+    toml_path = plugins_root / "config" / "coarse_routes.toml"
+    if not toml_path.is_file() or not repo.is_dir():
+        return set()
+    try:
+        fps_cfg = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("repo_fingerprints", [])
+    except Exception:
+        return set()
+    skip = {".git", "target", "build", "node_modules", "venvs", ".venv", "__pycache__", ".cargo"}
+    shallow: list[str] = []
+    for cur, dirs, files in os.walk(repo):
+        rel = Path(cur).relative_to(repo)
+        depth = 0 if str(rel) == "." else len(rel.parts)
+        dirs[:] = [] if depth >= 3 else [d for d in sorted(dirs) if d not in skip]
+        for fn in sorted(files):
+            shallow.append((rel / fn).as_posix() if str(rel) != "." else fn)
+            if len(shallow) >= 4096:
+                break
+        if len(shallow) >= 4096:
+            break
+    root_files = {p for p in shallow if "/" not in p}
+    hits: set[str] = set()
+    for fp in fps_cfg:
+        if any(f in root_files for f in fp.get("files", [])):
+            hits.add(fp["id"])
+        elif any(fnmatch.fnmatch(p, g[3:]) if g.startswith("**/") else fnmatch.fnmatch(p, g) for g in fp.get("globs", []) for p in shallow):
+            hits.add(fp["id"])
+    return hits
 
 
 def format_query_for_model(query: str, model: str, instruct: str | None = None) -> str:
@@ -148,30 +169,22 @@ def extract_chunks_from_file(skill_md: Path, plugins_root: Path = PLUGINS_ROOT) 
     for idx, ln in enumerate(lines, 1):
         s = ln.strip()
         if idx == 1 and s == "---":
-            in_fm = True
-            continue
+            in_fm = True; continue
         if in_fm:
-            if s == "---":
-                in_fm = False
+            if s == "---": in_fm = False
             continue
         if s.startswith(("```", "~~~")):
-            flush()
-            in_fence = not in_fence
-            continue
+            flush(); in_fence = not in_fence; continue
         if in_fence:
             continue
         if s.startswith("#"):
-            flush()
-            heading = s.lstrip("# ").strip()
+            flush(); heading = s.lstrip("# ").strip()
         elif s.startswith(("- ", "* ")) or (len(s) > 2 and s[0].isdigit() and s[1:3] == ". "):
-            flush()
-            start_line = idx
-            buf.append(s)
+            flush(); start_line = idx; buf.append(s)
         elif not s:
             flush()
         else:
-            if not buf:
-                start_line = idx
+            if not buf: start_line = idx
             buf.append(s)
     flush()
     return chunks
@@ -179,19 +192,12 @@ def extract_chunks_from_file(skill_md: Path, plugins_root: Path = PLUGINS_ROOT) 
 
 def _save_cache(cache_dir: Path, model: str, dim: int, hashes: dict[str, str], chunks: list[dict], vecs: list[list[float]]) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = cache_dir / "index.bin"
-    meta_path = cache_dir / "meta.json"
+    bin_path, meta_path = cache_dir / "index.bin", cache_dir / "meta.json"
     buf = array.array("f")
-    for v in vecs:
-        buf.extend(v)
-    tmp_bin = bin_path.with_suffix(".bin.tmp")
-    tmp_meta = meta_path.with_suffix(".json.tmp")
+    for v in vecs: buf.extend(v)
+    tmp_bin, tmp_meta = bin_path.with_suffix(".bin.tmp"), meta_path.with_suffix(".json.tmp")
     tmp_bin.write_bytes(buf.tobytes())
-    tmp_meta.write_text(
-        json.dumps({"schema": CACHE_SCHEMA_VERSION, "model": model, "dim": dim, "hashes": hashes, "chunks": chunks}, ensure_ascii=False),
-        encoding="utf-8",
-        newline="\n",
-    )
+    tmp_meta.write_text(json.dumps({"schema": CACHE_SCHEMA_VERSION, "model": model, "dim": dim, "hashes": hashes, "chunks": chunks}, ensure_ascii=False), encoding="utf-8", newline="\n")
     os.replace(tmp_bin, bin_path)
     os.replace(tmp_meta, meta_path)
 
@@ -279,6 +285,7 @@ def _tokenize(text: str) -> set[str]:
 def rank_top_k(
     query_vec: list[float], chunks: list[dict], vecs: list[list[float]], top_k: int, min_score: float,
     query_text: str = "", max_per_skill: int = DEFAULT_MAX_PER_SKILL,
+    allowed_signals: set[str] | None = None, ecosystem_gates: dict[str, set[str]] | None = None,
 ) -> list[tuple[float, dict]]:
     qn = math.sqrt(sum(x * x for x in query_vec))
     if qn == 0.0:
@@ -293,9 +300,17 @@ def rank_top_k(
             for t in ct:
                 df[t] += 1
     n_docs = len(chunks)
+    idf_ref = max(0.5, math.log((n_docs + 1) / 2.0))
+    idf_floor = min(2.5, 0.55 * idf_ref)
+    idf_scale = min(14.0, max(1.0, 2.4 * idf_ref))
     sem_floor = min_score - 0.04
     scored: list[tuple[float, dict]] = []
     for idx, (c, v) in enumerate(zip(chunks, vecs)):
+        if allowed_signals is not None and ecosystem_gates:
+            sk_name = c["source"].split(":L", 1)[0].split("/", 1)[-1]
+            gate = ecosystem_gates.get(sk_name)
+            if gate and not (allowed_signals & gate):
+                continue
         vn = math.sqrt(sum(x * x for x in v))
         if vn == 0.0:
             continue
@@ -304,10 +319,12 @@ def rank_top_k(
             continue
         bonus = 0.0
         if q_toks:
-            matched = q_toks & chunk_toks[idx]
-            if matched:
-                matched_idf = sum(math.log((n_docs + 1) / (df[t] + 1)) for t in matched)
-                bonus = min(0.08, 0.015 * matched_idf)
+            rare_idf = sum(
+                idf for t in (q_toks & chunk_toks[idx])
+                if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor
+            )
+            if rare_idf > 0.0:
+                bonus = 0.14 * (1.0 - math.exp(-rare_idf / idf_scale))
         sc = sem + bonus
         if sc >= min_score:
             scored.append((sc, c))
@@ -327,43 +344,70 @@ def rank_top_k(
     return selected
 
 
-def filter_diff_text(diff_text: str, max_chars: int = 3000) -> str:
-    kept: list[str] = []
-    pending_file: str | None = None
+def _parse_filtered_diff(diff_text: str) -> list[tuple[str, list[str]]]:
+    files: list[tuple[str, list[str]]] = []
+    cur_file: str | None = None
+    cur_lines: list[str] = []
     pending_hunk: str | None = None
     for ln in diff_text.splitlines():
         if ln.startswith("diff --git "):
-            pending_file = ln
-            pending_hunk = None
+            if cur_file and cur_lines:
+                files.append((cur_file, cur_lines))
+            parts = ln.split(" b/", 1)
+            cur_file = parts[1].strip() if len(parts) == 2 else ln
+            cur_lines, pending_hunk = [], None
         elif ln.startswith("@@ "):
             pending_hunk = ln
         elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
             body = ln[1:].strip()
             if not body or body.startswith(("#include", "//", "/*", "*/", "* ", "# ")):
                 continue
-            if pending_file:
-                kept.append(pending_file)
-                pending_file = None
             if pending_hunk:
-                kept.append(pending_hunk)
+                cur_lines.append(pending_hunk)
                 pending_hunk = None
-            kept.append(ln)
-    return "\n".join(kept)[:max_chars]
+            cur_lines.append(ln)
+    if cur_file and cur_lines:
+        files.append((cur_file, cur_lines))
+    files.sort(key=lambda x: (1 if ("/tests/" in x[0] or x[0].startswith("tests/") or "test_" in x[0]) else 0, x[0]))
+    return files
+
+
+def extract_diff_extensions(diff_text: str) -> set[str]:
+    return {Path(f).suffix.lower() for f, _ in _parse_filtered_diff(diff_text) if Path(f).suffix}
+
+
+def filter_diff_text(diff_text: str, max_chars: int = 3000) -> str:
+    files = _parse_filtered_diff(diff_text)
+    if not files:
+        return ""
+    header = "Files: " + ", ".join(f for f, _ in files[:12])
+    per_file = max(220, max(400, max_chars - len(header) - 2) // len(files))
+    parts, used = [header], len(header)
+    for fname, flines in files:
+        if used >= max_chars or (take := min(per_file, max_chars - used)) < 60:
+            break
+        block = f"diff --git a/{fname} b/{fname}\n" + "\n".join(flines)
+        parts.append(block[:take])
+        used += min(len(block), take) + 1
+    return "\n".join(parts)[:max_chars]
+
+
+def read_git_diff_raw(repo: Path) -> str:
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return "\n".join(
+        r.stdout for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"])
+        if (r := subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env)).returncode == 0 and r.stdout
+    )
 
 
 def read_git_diff_query(repo: Path, max_chars: int = 3000) -> str:
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    parts: list[str] = []
-    for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"]):
-        r = subprocess.run(
-            ["git", "-C", str(repo), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env,
-        )
-        if r.returncode == 0 and r.stdout:
-            filtered = filter_diff_text(r.stdout, max_chars=max_chars)
-            if filtered:
-                parts.append(filtered)
-    return "\n".join(parts)[:max_chars]
+    raw = read_git_diff_raw(repo)
+    return filter_diff_text(raw, max_chars=max_chars) if raw else ""
+
+
+def _unit_vec(vec: list[float]) -> list[float]:
+    n = math.sqrt(sum(x * x for x in vec))
+    return [x / n for x in vec] if n > 0.0 else vec
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -371,11 +415,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Read-only Top-K skill pitfall recall via local embeddings")
     ap.add_argument("--query", default="", help="Query text or code snippet")
     ap.add_argument("--git-diff", type=Path, default=None, help="Extract query from unstaged+staged git diff of repo")
+    ap.add_argument("--repo", type=Path, default=None, help="Repo root for ecosystem gating (defaults to --git-diff)")
     ap.add_argument("--top-k", type=int, default=3, help="Max results (default 3)")
     ap.add_argument("--min-score", type=float, default=cfg["min_score"], help="Minimum cosine+bonus score")
     ap.add_argument("--max-per-skill", type=int, default=cfg["max_per_skill"], help="Max hits per skill (0=unlimited)")
     ap.add_argument("--instruct", default=None, help="Override query instruction prefix (empty string disables)")
     ap.add_argument("--no-exclude", action="store_true", help="Include excluded plugins from coarse_routes.toml")
+    ap.add_argument("--no-ecosystem-gate", action="store_true", help="Disable ecosystem gating on repo/diff queries")
     ap.add_argument("--model", default=None, help="Preferred local embedding model ID")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Binary vector cache directory")
     ap.add_argument("--build-only", action="store_true", help="Refresh vector cache without running a query")
@@ -389,21 +435,37 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    exc_override = set() if a.no_exclude else None
-    chunks, vecs, newly = sync_index(PLUGINS_ROOT, a.cache_dir, model, exclude_plugins=exc_override)
+    chunks, vecs, newly = sync_index(PLUGINS_ROOT, a.cache_dir, model, exclude_plugins=set() if a.no_exclude else None)
     if a.build_only:
         print(f"[OK] Skill recall index ready: {len(chunks)} chunks ({newly} newly embedded) | model={model}")
         return 0
 
     q = a.query.strip()
-    if not q and a.git_diff:
-        q = read_git_diff_query(a.git_diff.resolve())
-    if not q:
+    diff_raw = read_git_diff_raw(a.git_diff.resolve()) if a.git_diff else ""
+    diff_q = filter_diff_text(diff_raw, max_chars=3000) if diff_raw else ""
+    if not q and not diff_q:
         print("[SKIP] Empty query/diff; nothing to recall")
         return 0
 
-    qv = embed_texts([format_query_for_model(q, model, a.instruct)], model=model)[0]
-    hits = rank_top_k(qv, chunks, vecs, top_k=a.top_k, min_score=a.min_score, query_text=q, max_per_skill=a.max_per_skill)
+    if q and diff_q:
+        vq, vd = embed_texts([format_query_for_model(q, model, a.instruct), format_query_for_model(diff_q, model, a.instruct)], model=model)
+        qv = [0.72 * x + 0.28 * y for x, y in zip(_unit_vec(vq), _unit_vec(vd))]
+        lex_q = q
+    elif diff_q:
+        qv = embed_texts([format_query_for_model(diff_q, model, a.instruct)], model=model)[0]
+        lex_q = diff_q.splitlines()[0]
+    else:
+        qv = embed_texts([format_query_for_model(q, model, a.instruct)], model=model)[0]
+        lex_q = q
+
+    repo_target = a.repo.resolve() if a.repo else (a.git_diff.resolve() if a.git_diff else None)
+    allowed = None if (a.no_ecosystem_gate or repo_target is None) else (
+        detect_repo_fingerprints(repo_target, PLUGINS_ROOT) | extract_diff_extensions(diff_raw) | _tokenize(q)
+    )
+    hits = rank_top_k(
+        qv, chunks, vecs, top_k=a.top_k, min_score=a.min_score, query_text=lex_q, max_per_skill=a.max_per_skill,
+        allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
+    )
     if not hits:
         print(f"[NO_HIT] No skill pitfalls >= {a.min_score:.2f} for query")
         return 0
