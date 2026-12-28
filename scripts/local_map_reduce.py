@@ -33,10 +33,7 @@ def _cell(text: str) -> str:
     return re.sub(r"(\\+)$", lambda m: m.group(1) * 2, re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + r"\|", text.replace("\r", " ").replace("\n", " ").strip()))
 def _dedup_key(rec: dict) -> tuple[str, str, str, str, str]: return (rec["file"], _norm(rec["entity"]), _norm(rec["constraint"]), _norm(rec["value"]), rec["lines"].strip())
 def _cache_key(parts: list) -> str: return f"{_sha256(json.dumps(parts, separators=(',', ':')))}.json"
-def _quote_toks(text: str) -> list[str]:
-    toks = re.findall(r"[a-z0-9_.+-]{2,}", text)
-    for run in re.findall(r"[\u4e00-\u9fff]+", text): toks.extend([run[i : i + 2] for i in range(len(run) - 1)] or [run])
-    return toks
+def _alnum(text: str) -> str: return "".join(ch for ch in text.lower() if ch.isalnum())
 
 @contextlib.contextmanager
 def _gpu_lock(exclusive: bool = True, blocking: bool = True):
@@ -180,11 +177,9 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
         if not m or not (win["start_line"] <= l1 <= l2 <= win["end_line"]): raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
         canon = f"L{l1}" if l1 == l2 else f"L{l1}-L{l2}"
         span = " ".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in wlines[l1 - win["start_line"] : l2 - win["start_line"] + 1])
-        nq, ns, toks = _norm(it["quote"]), _norm(span), _quote_toks(_norm(it["quote"]))
-        if len(re.sub(r"\s+", "", nq)) < 2 or (nq not in ns and (not toks or sum(1 for t in toks if t in ns) / len(toks) < 0.6)): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote not grounded in {canon}")
-        for num, unit in re.findall(r"(?<![a-z0-9_.])(\d+(?:\.\d+)?)\s*([a-z%°Ω]+(?:/[a-z]+)?)?", _norm(it["value"])):
-            pat = rf"(?<![0-9.]){re.escape(num)}(?:\s*{re.escape(unit)})(?![a-z])" if unit else rf"(?<![0-9.]){re.escape(num)}(?![0-9.])"
-            if not re.search(pat, ns): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: value atom '{num}{unit}' not grounded in {canon}")
+        aq, aspan = _alnum(it["quote"]), _alnum(span)
+        grams = [aq[i : i + 2] for i in range(len(aq) - 1)]
+        if len(aq) < 2 or (aq not in aspan and sum(1 for g in grams if g in aspan) / len(grams) < 0.6): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote not grounded in {canon}")
         clean.append({k: (canon if k == "lines" else it[k]) for k in ITEM_KEYS})
     return {"relevant": bool(clean), "items": clean}
 

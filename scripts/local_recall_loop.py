@@ -25,14 +25,6 @@ def _cos(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b)) / (na * nb)
 
 
-def _match_tokens(text: str) -> set[str]:
-    low = text.lower()
-    toks = set(re.findall(r"[a-z0-9]{2,}", low))
-    for run in re.findall(r"[\u4e00-\u9fff]+", low):
-        toks.update([run[i : i + 2] for i in range(len(run) - 1)] or [run])
-    return toks - {"max", "min", "all"}
-
-
 def _split_sections(decoded: list[tuple[str, str]], window_chars: int) -> list[dict]:
     sections: list[dict] = []
     for label, text in decoded:
@@ -152,10 +144,12 @@ def main(argv: list[str] | None = None) -> int:
         with mr._gpu_lock(True, True):
             mr._preflight_models(a.endpoint, req_models, a.timeout)
             q_texts = [f"Instruct: {INSTRUCT}\nQuery: {q}" for q in sub_qs]
+            k_texts = [k.replace("_", " ") for k in keys]
             s_texts = [f"{s['file']}\n" + "\n".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in mr._split_lines(s["text"])) for s in sections]
-            vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + s_texts, a.timeout) if sections else []
-            q_vecs, s_vecs = vecs[: len(q_texts)], vecs[len(q_texts) :]
-            matched_jobs = [(sec, q) for sec, sv in zip(sections, s_vecs) for qv, q in zip(q_vecs, sub_qs) if _cos(qv, sv) >= a.embed_threshold]
+            vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + k_texts + s_texts, a.timeout) if sections else []
+            nq, nk = len(q_texts), len(k_texts)
+            q_vecs, k_vecs, s_vecs = vecs[:nq], vecs[nq : nq + nk], vecs[nq + nk :]
+            matched_jobs = [(sec, q, qv) for sec, sv in zip(sections, s_vecs) for qv, q in zip(q_vecs, sub_qs) if _cos(qv, sv) >= a.embed_threshold]
             for win in windows:
                 ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, win["file"], mr._sha256(win["text"])]
                 res, _ = mr._cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
@@ -165,11 +159,10 @@ def main(argv: list[str] | None = None) -> int:
             b_keys = {mr._dedup_key(r) for r in raw_records}
             c_new_keys: set[tuple] = set()
             target_model = a.escalate_model or a.model
-            for sec, best_q in matched_jobs:
+            for sec, best_q, qv in matched_jobs:
                 checked += 1
                 f_goal = f"Extract ALL specs, limits, configs, or anomalies matching: {best_q}"
-                q_toks = _match_tokens(best_q)
-                c_keys = [k for k in keys if _match_tokens(k) & q_toks]
+                c_keys = [k for k, kv in zip(keys, k_vecs) if _cos(qv, kv) >= a.embed_threshold]
                 ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), dims_h, mr._sha256(",".join(c_keys)), sec["file"], mr._sha256(sec["text"])]
                 res, _ = mr._cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, c_keys, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:

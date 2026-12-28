@@ -211,6 +211,10 @@ class TestLocalRecallLoop(unittest.TestCase):
                         out.append([1.0, 0.0, 0.0])
                     elif t == f"Instruct: {loop.INSTRUCT}\nQuery: stackup":
                         out.append([0.0, 1.0, 0.0])
+                    elif t == "max voltage":
+                        out.append([0.9, 0.0, 0.43589])
+                    elif t == "dma alignment":
+                        out.append([0.0, 0.0, 1.0])
                     elif "4-layer FR4" in t:
                         out.append([0.0, 0.47, 0.882666])
                     elif "VDD 3.3V" in t:
@@ -270,9 +274,6 @@ class TestLocalRecallLoop(unittest.TestCase):
         md_txt = "## Sec A\nline\x0cmore\n```python\n# not a heading\nx = 1\n```\n~~~\n## also not heading\n~~~\n## Sec B\ntail\n"
         secs = loop._split_sections([("f.md", md_txt)], window_chars=5000)
         self.assertEqual([(s["start_line"], s["end_line"]) for s in secs], [(1, 9), (10, 11)])
-        self.assertTrue(loop._match_tokens("io_voltage") & loop._match_tokens("io"))
-        self.assertTrue(loop._match_tokens("供电上限") & loop._match_tokens("数字IO供电上限"))
-        self.assertFalse(loop._match_tokens("max_voltage") & loop._match_tokens("max_current"))
         for bad_data in (
             [{"index": 0, "embedding": [1.0, 0.0]}, {"index": 0, "embedding": [1.0, 0.0]}],
             [{"index": 0, "embedding": [1.0, 0.0]}, {"index": 1, "embedding": [1.0]}],
@@ -286,15 +287,28 @@ class TestLocalRecallLoop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             doc = td / "hdr.md"
-            doc.write_text("## Rail\nVDD 3.3V\n", encoding="utf-8")
+            doc.write_text("## 供电\nVDD 3.3V\n", encoding="utf-8")
             out_p = td / "hdr_out.md"
+            def emb_fn(texts: list[str]) -> list[list[float]]:
+                out = []
+                for t in texts:
+                    if t == f"Instruct: {loop.INSTRUCT}\nQuery: 供电上限" or "VDD 3.3V" in t:
+                        out.append([0.95, 0.0, 0.31225])
+                    elif t == "max voltage":
+                        out.append([0.9, 0.0, 0.43589])
+                    else:
+                        out.append([0.0, 0.0, 1.0])
+                return out
             def chat_fn(payload: dict) -> dict:
                 if "Extract ALL specs" in payload["messages"][1]["content"]:
                     return {"items": [{"lines": "L2", "quote": "VDD 3.3V", "entity": "VDD", "constraint": "max_voltage", "value": "3.3V", "dimension": "limit", "severity": "hard_limit"}]}
                 return {"items": []}
-            with _MockServer(["qwen3-embed-4b", "qwen3.5-9b"], lambda xs: [[1.0, 0.0]] * len(xs), chat_fn) as srv:
-                rc, stdout, err = _run(["--inputs", str(doc), "--goal", "g", "--sub-queries", "voltage", "--model", "qwen3.5-9b", "--embed-model", "qwen3-embed-4b", "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c")])
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-9b"], emb_fn, chat_fn) as srv:
+                rc, stdout, err = _run(["--inputs", str(doc), "--goal", "g", "--sub-queries", "供电上限", "--keys", "max_voltage,dma_alignment", "--model", "qwen3.5-9b", "--embed-model", "qwen3-embed-4b", "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c")])
                 self.assertEqual(rc, 0, err)
+                c_prompt = srv.chat_payloads[1]["messages"][1]["content"]
+                self.assertIn("Canonical constraint keys (use ONLY when semantically matching): max_voltage", c_prompt)
+                self.assertNotIn("dma_alignment", c_prompt)
             md = out_p.read_text(encoding="utf-8")
             self.assertIn("Windows: 2 | Relevant: 1 | Pruned NONE: 1", md)
             self.assertIn("phase_c_checked=1 phase_c_recovered=1", stdout)

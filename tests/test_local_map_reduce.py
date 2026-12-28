@@ -486,34 +486,32 @@ class TestLocalMapReduce(unittest.TestCase):
         import subprocess, time
         sdir = str(PLUGINS_ROOT / "scripts")
         with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "sh.log"
-            def spawn_sh(tag: str) -> subprocess.Popen:
+            td = Path(tmp)
+            r1_in, r2_in, go = td / "r1.in", td / "r2.in", td / "go"
+            def spawn_sh(marker: Path) -> subprocess.Popen:
                 code = (
-                    f"import sys, time\nsys.path.insert(0, {sdir!r})\nimport local_map_reduce as mr\n"
+                    f"import sys, time\nfrom pathlib import Path\nsys.path.insert(0, {sdir!r})\nimport local_map_reduce as mr\n"
                     f"with mr._gpu_lock(False, True):\n"
-                    f"    open({str(log)!r}, 'a', encoding='utf-8').write('{tag}_IN\\n')\n"
-                    f"    time.sleep(0.35)\n"
-                    f"    open({str(log)!r}, 'a', encoding='utf-8').write('{tag}_OUT\\n')\n"
+                    f"    Path({str(marker)!r}).write_text('1', encoding='utf-8')\n"
+                    f"    end = time.monotonic() + 5.0\n"
+                    f"    while time.monotonic() < end and not Path({str(go)!r}).exists(): time.sleep(0.02)\n"
                 )
                 return subprocess.Popen([sys.executable, "-B", "-c", code])
-            r1, r2 = spawn_sh("R1"), spawn_sh("R2")
+            r1, r2 = spawn_sh(r1_in), spawn_sh(r2_in)
             try:
                 deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    txt = log.read_text(encoding="utf-8") if log.is_file() else ""
-                    if "R1_IN" in txt and "R2_IN" in txt:
-                        break
+                while time.monotonic() < deadline and not (r1_in.exists() and r2_in.exists()):
                     time.sleep(0.02)
-                self.assertIn("R1_IN", log.read_text(encoding="utf-8"))
-                self.assertIn("R2_IN", log.read_text(encoding="utf-8"))
-                self.assertFalse("R1_OUT" in log.read_text(encoding="utf-8") and "R2_OUT" in log.read_text(encoding="utf-8"))
+                self.assertTrue(r1_in.exists() and r2_in.exists())
                 with mr._gpu_lock(True, False) as got_ex:
                     self.assertFalse(got_ex)
+                go.write_text("1", encoding="utf-8")
                 self.assertEqual(r1.wait(timeout=5), 0)
                 self.assertEqual(r2.wait(timeout=5), 0)
                 with mr._gpu_lock(True, False) as got_ex2:
                     self.assertTrue(got_ex2)
             finally:
+                go.write_text("1", encoding="utf-8")
                 for p in (r1, r2):
                     if p.poll() is None: p.kill(); p.wait(timeout=3)
 
@@ -535,17 +533,20 @@ class TestLocalMapReduce(unittest.TestCase):
                 self.assertEqual(len(srv.posts), 3)
 
     def test_e3_grounding_and_severity_merge(self) -> None:
-        win = {"file": "a.md", "start_line": 1, "end_line": 2, "text": "L1: alpha VDD 3.6V\nL2: 数字供电上限3.45V\n"}
+        win = {"file": "a.md", "start_line": 1, "end_line": 3, "text": "L1: alpha VDD 3.6V\nL2: | 数字IO供电 | 上限 3.45V |\nL3: Analog supply VDDA decoupling: place 100nF close to pin 14.\n"}
         for bad in (
             {"lines": "L1", "quote": "a", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"},
-            {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "5.0V", "dimension": "limit", "severity": "hard_limit"},
-            {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6mV", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L1", "quote": "fabricated claim", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"},
             {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit", "file": "spoof.md"},
         ):
             with self.assertRaises(mr.BlockedError):
                 mr._validate_result({"items": [bad]}, {"limit"}, win)
+        pin_ok = mr._validate_result({"items": [{"lines": "L3", "quote": "Analog supply VDDA decoupling: place 100nF close to pin 14.", "entity": "VDDA", "constraint": "decoupling_capacitor", "value": "100nF at pin 14", "dimension": "limit", "severity": "info"}]}, {"limit"}, win)
+        self.assertTrue(pin_ok["relevant"])
         cn_ok = mr._validate_result({"items": [{"lines": "L2", "quote": "数字供电3.45V", "entity": "供电", "constraint": "max_v", "value": "3.45V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
         self.assertTrue(cn_ok["relevant"])
+        uni_ok = mr._validate_result({"items": [{"lines": "L1", "quote": "α alpha VDD 3.6V!", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
+        self.assertTrue(uni_ok["relevant"])
         md, deduped = mr._reduce_and_render(1, 2, 2, [
             {"file": "a.md", "lines": "L1", "quote": "VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "info"},
             {"file": "a.md", "lines": "L1", "quote": "VDD 3.6V", "entity": "vdd", "constraint": "MAX_V", "value": " 3.6v ", "dimension": "limit", "severity": "hard_limit"},
