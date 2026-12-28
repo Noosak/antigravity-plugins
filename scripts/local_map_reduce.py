@@ -177,7 +177,7 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
 
 def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False) -> dict:
     hint = f"Canonical constraint keys (prefer when matching): {', '.join(keys)}\n" if keys else ""
-    sys_msg = "Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return strict JSON matching the schema. If nothing matches, return {\"relevant\": false, \"items\": []}. Copy line bounds as L<n> or L<a>-L<b> strictly within the provided window."
+    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"dimension": "<from Dimensions>", "entity": "<subject>", "constraint": "<key>", "value": "<exact value>", "severity": "conflict|hard_limit|anomaly|info", "quote": "<verbatim<=120ch>", "lines": "L<n>|L<a>-L<b>"}]}. If nothing matches, return {"relevant": false, "items": []}. Keep reasoning minimal or skip it.'
     user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
     payload = {"model": model, "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
     if no_think: payload["chat_template_kwargs"] = {"enable_thinking": False}

@@ -209,6 +209,8 @@ class TestLocalMapReduce(unittest.TestCase):
                     self.assertEqual(req["temperature"], 0)
                     self.assertEqual(req["response_format"]["type"], "json_schema")
                     self.assertTrue(req["response_format"]["json_schema"]["strict"])
+                    for field in ("dimension", "entity", "constraint", "value", "severity", "quote", "lines"):
+                        self.assertIn(field, req["messages"][0]["content"])
 
     def test_overlap_dedup_reduce_layout_and_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
