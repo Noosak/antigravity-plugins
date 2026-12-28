@@ -375,10 +375,14 @@ def _git_run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
 def _branch_base_sha(repo: Path) -> str | None:
     br = _git_run(repo, ["symbolic-ref", "--short", "-q", "HEAD"])
     if br.returncode != 0 or br.stdout.strip() in ("", "main", "master"): return None
+    best: str | None = None
     for cand in ("main", "master", "origin/main", "origin/master"):
         mb = _git_run(repo, ["merge-base", "HEAD", cand])
-        if mb.returncode == 0 and mb.stdout.strip(): return mb.stdout.strip()
-    return None
+        sha = mb.stdout.strip()
+        if mb.returncode != 0 or not sha or sha == best: continue
+        if best is None or _git_run(repo, ["merge-base", "--is-ancestor", best, sha]).returncode == 0:
+            best = sha
+    return best
 
 
 def has_git_diff(repo: Path) -> bool:
@@ -408,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_recall_config(PLUGINS_ROOT)
     ap = argparse.ArgumentParser(description="Read-only Top-K skill pitfall recall via local embeddings")
     ap.add_argument("--query", default="", help="Query text or code snippet")
-    ap.add_argument("--git-diff", type=Path, default=None, help="Extract query from unstaged+staged git diff of repo")
+    ap.add_argument("--git-diff", type=Path, default=None, help="Extract query from branch merge-base (or unstaged+staged) git diff of repo")
     ap.add_argument("--repo", type=Path, default=None, help="Repo root for ecosystem gating (defaults to --git-diff)")
     ap.add_argument("--top-k", type=int, default=3, help="Max results (default 3)")
     ap.add_argument("--min-score", type=float, default=cfg["min_score"], help="Minimum cosine+bonus score")

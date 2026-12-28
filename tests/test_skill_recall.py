@@ -335,6 +335,21 @@ class TestSkillRecall(unittest.TestCase):
             self.assertIn("staged_new.rs", raw2)
             self.assertNotIn("unrelated_main.rs", raw2)
 
+            # Stale local main behind origin/main: branch cut from origin/main must use closer origin/main merge-base
+            git(repo, "reset", "--hard", "HEAD")
+            git(repo, "checkout", "-B", "feat/from-origin", "main")
+            (repo / "origin_ahead.rs").write_text("fn o() {}\n", encoding="utf-8")
+            git(repo, "add", "origin_ahead.rs")
+            git(repo, "commit", "-m", "origin ahead commit")
+            origin_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            git(repo, "update-ref", "refs/remotes/origin/main", origin_sha)
+            (repo / "branch_only.rs").write_text("fn b() {}\n", encoding="utf-8")
+            git(repo, "add", "branch_only.rs")
+            git(repo, "commit", "-m", "branch only commit")
+            raw3 = sr.read_git_diff_raw(repo)
+            self.assertIn("branch_only.rs", raw3)
+            self.assertNotIn("origin_ahead.rs", raw3)
+
 
 if __name__ == "__main__":
     unittest.main()

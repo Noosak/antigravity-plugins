@@ -269,16 +269,66 @@ class TestSkillRecallHook(unittest.TestCase):
             self.assertIn("p/debug-probe-protocols:L18", msg)
 
     def test_protocol_debug_query_not_hijacked_by_systems_architecture(self) -> None:
+        chunks = _sample_chunks() + [
+            {"file": "a/skills/systems-architecture/SKILL.md", "source": "a/systems-architecture:L10", "heading": "Boundary", "text": "系统架构分层、模块状态机与边界设计规则。"},
+            {"file": "p/skills/usb-protocol-debug/SKILL.md", "source": "p/usb-protocol-debug:L22", "heading": "USB 驱动复位中断丢包", "text": "排查 USB 驱动复位中断丢包问题时先核对端点状态与 ZLP 边界。"},
+        ]
         with tempfile.TemporaryDirectory() as td:
             p = {"conversationId": "noh1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "排查 USB 驱动复位中断丢包问题"}
             with (
                 mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("no GPU on clean repo")),
-                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
             ):
                 out = hook.process_payload(p)
-            msg = out.get("injectSteps", [{}])[0].get("systemMessage", {}).get("systemMessage", "")
+            self.assertIn("injectSteps", out)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Skill Recall | OFFLINE-LEXICAL]", msg)
+            self.assertIn("p/usb-protocol-debug:L22", msg)
             self.assertNotIn("[Design Core]", msg)
             self.assertNotIn("systems-architecture", msg)
+
+    def test_single_turn_compaction_and_short_reply_preserves_diff_recall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text("Problem: preserve diff focus on short replies\n", encoding="utf-8")
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            fake_diff = "diff --git a/src/probe.c b/src/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
+            chunks = _sample_chunks()
+            vecs = [[1.0, 0.0], [0.0, 1.0], [0.2, 0.8], [0.1, 0.9]]
+            seen_embeds: list[list[str]] = []
+
+            def spy_embed(texts, model, timeout_s):
+                seen_embeds.append(list(texts))
+                return [[1.0, 0.0] for _ in texts]
+
+            # Turn 0 initializes last_step=0, max_step=0
+            with (
+                mock.patch.object(sr, "has_git_diff", return_value=False),
+                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
+            ):
+                hook.process_payload({"conversationId": "sc1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General setup discussion here"})
+            # Single-turn follow-up inv=5, step=18 must fast-exit without _run_recall, yet advance max_step to 18
+            with mock.patch.object(hook, "_run_recall", side_effect=AssertionError("must fast-exit")):
+                self.assertEqual(hook.process_payload({"conversationId": "sc1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 5, "initialNumSteps": 18, "lastUserInput": "General setup discussion here"}), {})
+            # Compaction to step=2 with short reply "继续" and active branch diff:
+            # must trigger [Design Anchor] AND embed ONLY diff_q (not short noise "继续")
+            with (
+                mock.patch.object(sr, "has_git_diff", return_value=True),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+                mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
+                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
+                mock.patch.object(sr, "embed_texts", side_effect=spy_embed),
+            ):
+                out = hook.process_payload({"conversationId": "sc1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 2, "lastUserInput": "继续"})
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Design Anchor]", msg)
+            self.assertIn("[Skill Recall | SEMANTIC]", msg)
+            self.assertEqual(len(seen_embeds), 1)
+            self.assertEqual(len(seen_embeds[0]), 1)
+            self.assertIn("src/probe.c", seen_embeds[0][0])
+            self.assertNotIn("继续", seen_embeds[0][0])
 
     def test_mr_lock_forces_offline_lexical(self) -> None:
         with tempfile.TemporaryDirectory() as td:

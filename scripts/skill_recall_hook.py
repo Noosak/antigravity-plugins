@@ -293,11 +293,14 @@ def process_payload(payload: dict) -> dict:
     drift_due = last_step >= 0 and (step - last_step) >= DRIFT_STEP_INTERVAL
     new_turn = inv == 0 and len(user_q) >= 8 and not user_q.startswith("/")
     if not (compacted or drift_due or new_turn):
+        if step > max_step and (last_step >= 0 or step > 0):
+            state[conv_id] = {"last_step": step if last_step < 0 else last_step, "max_step": step, "skills": skills}
+            _save_state(sp, state, conv_id)
         return {}
     if compacted:
         skills = {}
 
-    eff_q = "" if user_q.startswith("/") else user_q
+    eff_q = user_q if (len(user_q) >= 8 and not user_q.startswith("/")) else ""
     msg, emitted = _run_recall(payload, eff_q, compacted, drift_due, skills, step)
     next_last = step if (last_step < 0 or compacted or drift_due or emitted) else last_step
     next_max = step if (compacted or step > max_step) else max_step
