@@ -163,6 +163,14 @@ class TestLocalMapReduce(unittest.TestCase):
             self.assertEqual(wire["required"], ["items"])
             self.assertFalse(wire["properties"]["items"]["items"]["additionalProperties"])
             self.assertEqual(len(sh), 64)
+            self.assertIn('"tok"', mr._default_system(wire))
+
+            # Bare item schema that itself defines a nested 'items' array field must NOT be unwrapped
+            nested_p = td / "nested_items.json"
+            nested_p.write_text(json.dumps({"type": "object", "required": ["lines", "items"], "properties": {"lines": {"type": "string"}, "items": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}}}}}}), encoding="utf-8")
+            _, n_allowed, n_req, _ = mr._load_item_schema(str(nested_p))
+            self.assertEqual(n_allowed, {"lines", "items"})
+            self.assertEqual(n_req, {"lines", "items"})
 
             with _MockLLM(["qwen3.5-9b"], lambda i, p: _chat_ok({"items": []})) as srv:
                 rc, _, err = _run_cli(["--inputs", str(f), "--goal", "g", "--model", "missing-model", "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(td / "c")])

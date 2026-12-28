@@ -13,8 +13,8 @@ from pathlib import Path
 
 CACHE_SCHEMA_VERSION = 5
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
-DEFAULT_ITEM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["lines", "quote", "summary"], "properties": {"lines": {"type": "string", "minLength": 1}, "quote": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}}}
-DEFAULT_SYSTEM = 'Extract ALL items matching the goal from the numbered window. Return ONLY strict JSON matching the provided schema. Cite exact line coordinates in "lines" ("L7" or "L7-L9"). If nothing matches, return {"items": []}.'
+DEFAULT_ITEM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["lines", "quote", "summary"], "properties": {"lines": {"type": "string", "minLength": 1, "description": "Tightest line span covering ONLY this item (e.g. L7 or L7-L9)"}, "quote": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}}}
+DEFAULT_SYSTEM = 'Extract ALL items matching the goal from the numbered window. Return ONLY strict JSON matching the provided schema. Cite the tightest exact line span in "lines" ("L7" or "L7-L9"). If nothing matches, return {"items": []}.'
 _RESERVED_KEYS = frozenset({"file", "source"})
 _INVALID_MODEL_RE, _LINES_RE = re.compile(r"(?i)(embed|rerank)"), re.compile(r"^L(\d+)(?:-L(\d+))?$")
 LOCK_PATH = Path(tempfile.gettempdir()) / (f"agy_local_map_reduce_{os.getuid()}.lock" if hasattr(os, "getuid") else "agy_local_map_reduce.lock")
@@ -102,13 +102,17 @@ def _validate_common_args(a) -> None:
     if not ok_nums or a.window_chars <= 0 or a.window_lines < 0 or a.overlap_lines < 0 or (a.window_lines > 0 and a.overlap_lines >= a.window_lines) or a.max_tokens <= 0:
         raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/sampling arguments invalid")
 
+def _default_system(wire_schema: dict) -> str:
+    return f"{DEFAULT_SYSTEM} Item schema: {json.dumps(wire_schema['properties']['items']['items'], ensure_ascii=False, separators=(',', ':'))}"
+
 def _load_item_schema(schema_path: str) -> tuple[dict, set[str], set[str], str]:
     if not schema_path.strip(): raw_item = dict(DEFAULT_ITEM_SCHEMA)
     else:
         try: obj = json.loads(Path(schema_path).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"invalid --schema '{schema_path}': {exc}") from exc
         if not isinstance(obj, dict): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "--schema must be a JSON object")
-        wrap = obj.get("properties", {}).get("items", {}).get("items") if isinstance(obj.get("properties"), dict) and isinstance(obj["properties"].get("items"), dict) else None
+        oprops = obj.get("properties")
+        wrap = oprops["items"].get("items") if isinstance(oprops, dict) and set(oprops) == {"items"} and isinstance(oprops["items"], dict) and oprops["items"].get("type") == "array" else None
         raw_item = dict(wrap) if isinstance(wrap, dict) else dict(obj)
     props, req = raw_item.get("properties"), raw_item.get("required")
     if raw_item.get("type") != "object" or not isinstance(props, dict) or not props: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "item schema requires type='object' and non-empty 'properties'")
@@ -253,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
         _validate_model_arg(a.model)
         _validate_common_args(a)
         wire_schema, allowed_keys, req_keys, schema_h = _load_item_schema(a.schema)
-        sys_msg = a.system.strip() or DEFAULT_SYSTEM
+        sys_msg = a.system.strip() or _default_system(wire_schema)
         files = _collect_files(a.inputs, [x.strip() for x in a.glob.split(",") if x.strip()])
         windows = _build_windows(_decode_files(files), a.window_chars, a.window_lines, a.overlap_lines)
         cache_dir, goal_h, sys_h, preflight_done, hits, raw_records = Path(a.cache_dir), _sha256(a.goal), _sha256(sys_msg), False, 0, []

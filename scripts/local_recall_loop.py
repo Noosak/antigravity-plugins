@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             raise mr.BlockedError("[BLOCKED_INVALID_OVERLAP]", "embed_threshold must be finite and in (0, 1]")
         mr._validate_common_args(a)
         wire_schema, allowed_keys, req_keys, schema_h = mr._load_item_schema(a.schema)
-        sys_msg = a.system.strip() or mr.DEFAULT_SYSTEM
+        sys_msg = a.system.strip() or mr._default_system(wire_schema)
         files = mr._collect_files(a.inputs, [x.strip() for x in a.glob.split(",") if x.strip()])
         decoded = mr._decode_files(files)
         windows = mr._build_windows(decoded, a.window_chars, a.window_lines, a.overlap_lines)
