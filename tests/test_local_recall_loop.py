@@ -115,7 +115,7 @@ class TestLocalRecallLoop(unittest.TestCase):
             rc, _, err = _run([*base, "--sub-queries", " | ", "--embed-model", "qwen3-embed-4b"])
             self.assertEqual(rc, 2)
             self.assertIn("[BLOCKED_SUBQUERIES_REQUIRED]", err)
-            with _MockServer(["qwen3-embed-4b", "qwen3.5-4b"], lambda xs: [[1.0, 0.0]] * len(xs), lambda p: {"relevant": False, "items": []}) as srv:
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-4b"], lambda xs: [[1.0, 0.0]] * len(xs), lambda p: {"items": []}) as srv:
                 rc, _, err = _run([*base, "--sub-queries", "q1", "--embed-model", "qwen3-embed-4b", "--escalate-model", "missing-9b", "--endpoint", srv.endpoint])
                 self.assertEqual(rc, 2)
                 self.assertIn("[BLOCKED_MODEL_NOT_FOUND]", err)
@@ -151,10 +151,10 @@ class TestLocalRecallLoop(unittest.TestCase):
             def chat_fn(payload: dict) -> dict:
                 txt = payload["messages"][1]["content"]
                 if payload["model"] == "qwen3.5-4b":
-                    return {"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L2"}]}
+                    return {"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L2"}]}
                 if "4-layer FR4" in txt:
-                    return {"relevant": True, "items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "hard_limit", "quote": "4-layer FR4 1.6mm", "lines": "L4"}]}
-                return {"relevant": False, "items": []}
+                    return {"items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "hard_limit", "quote": "4-layer FR4 1.6mm", "lines": "L4"}]}
+                return {"items": []}
 
             out_p = td / "report.md"
             with _MockServer(["qwen3-embed-4b", "qwen3.5-4b", "qwen3.5-9b"], embed_fn, chat_fn) as srv:
@@ -175,12 +175,17 @@ class TestLocalRecallLoop(unittest.TestCase):
                     ("chat", "qwen3.5-4b"),
                     ("chat", "qwen3.5-9b"),
                     ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
                 ])
                 sec_embeds = [t for t in srv.embed_inputs if not t.startswith("Instruct:")]
                 self.assertTrue(sec_embeds)
                 self.assertTrue(all(re.search(r"(?m)^L\d+: ", t) is None for t in sec_embeds), sec_embeds)
+                self.assertTrue(all("soup and rice" not in p["messages"][1]["content"] for p in srv.chat_payloads[1:]))
             self.assertFalse(hook._mr_lock_active())
-            self.assertIn("phase_c_checked=2 phase_c_recovered=1", stdout)
+            self.assertIn("phase_c_checked=6 phase_c_recovered=2", stdout)
             md = out_p.read_text(encoding="utf-8")
             self.assertIn("VDD", md)
             self.assertIn("4-layer 1.6mm", md)
@@ -192,8 +197,8 @@ class TestLocalRecallLoop(unittest.TestCase):
             td = Path(tmp)
             doc = td / "spec.md"
             doc.write_text(
-                "## Voltage\nVDD 3.3V\n"
-                "## Stackup\n4-layer FR4 1.6mm\n"
+                "## Stackup\nUSB 90 ohm\n4-layer FR4 1.6mm\n"
+                "## Rail\nVDD 3.3V\n"
                 "## Lunch\nsoup and rice\n",
                 encoding="utf-8",
             )
@@ -201,26 +206,31 @@ class TestLocalRecallLoop(unittest.TestCase):
             def embed_fn(texts: list[str]) -> list[list[float]]:
                 out = []
                 for t in texts:
-                    if t.startswith("Instruct:"):
-                        out.append([1.0, 0.0])
-                    elif "VDD 3.3V" in t:
-                        out.append([0.98, 0.199])
+                    if t == f"Instruct: {loop.INSTRUCT}\nQuery: voltage":
+                        out.append([1.0, 0.0, 0.0])
+                    elif t == f"Instruct: {loop.INSTRUCT}\nQuery: stackup":
+                        out.append([0.0, 1.0, 0.0])
                     elif "4-layer FR4" in t:
-                        out.append([0.47, 0.882666])
+                        out.append([0.0, 0.47, 0.882666])
+                    elif "VDD 3.3V" in t:
+                        out.append([0.85, 0.0, 0.526783])
                     else:
-                        out.append([0.26, 0.965609])
+                        out.append([0.26, 0.20, 0.944669])
                 return out
 
             def chat_fn(payload: dict) -> dict:
                 txt = payload["messages"][1]["content"]
-                if "Focused extraction" in txt and "4-layer FR4" in txt:
-                    return {"relevant": True, "items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "hard_limit", "quote": "4-layer FR4 1.6mm", "lines": "L4"}]}
-                return {"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L2"}]}
+                if "Extract ALL specs" in txt and "4-layer FR4" in txt:
+                    return {"items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "info", "quote": "4-layer FR4 1.6mm", "lines": "L3"}]}
+                if "Extract ALL specs" in txt and "VDD 3.3V" in txt:
+                    return {"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_voltage", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L5"}]}
+                return {"items": [{"dimension": "config", "entity": "USB", "constraint": "impedance", "value": "90 ohm", "severity": "info", "quote": "USB 90 ohm", "lines": "L2"}]}
 
             out_p = td / "report_9b.md"
             with _MockServer(["qwen3-embed-4b", "qwen3.5-9b"], embed_fn, chat_fn) as srv:
                 rc, stdout, err = _run([
                     "--inputs", str(doc), "--goal", "extract limits", "--sub-queries", "voltage|stackup",
+                    "--keys", "max_voltage,dma_alignment",
                     "--model", "qwen3.5-9b", "--embed-model", "qwen3-embed-4b",
                     "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c"),
                 ])
@@ -230,11 +240,21 @@ class TestLocalRecallLoop(unittest.TestCase):
                     ("embed", "qwen3-embed-4b"),
                     ("chat", "qwen3.5-9b"),
                     ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
                 ])
+                stack_prompt = srv.chat_payloads[1]["messages"][1]["content"]
+                self.assertNotIn("(context:", stack_prompt)
+                self.assertNotIn("Canonical constraint keys", stack_prompt)
+                volt_prompt = srv.chat_payloads[2]["messages"][1]["content"]
+                self.assertNotIn("(context:", volt_prompt)
+                self.assertIn("Canonical constraint keys (use ONLY when semantically matching): max_voltage", volt_prompt)
+                self.assertNotIn("dma_alignment", volt_prompt)
+                self.assertTrue(all("soup and rice" not in p["messages"][1]["content"] for p in srv.chat_payloads[1:]))
                 sec_embeds = [t for t in srv.embed_inputs if not t.startswith("Instruct:")]
                 self.assertTrue(all(re.search(r"(?m)^L\d+: ", t) is None for t in sec_embeds), sec_embeds)
-            self.assertIn("phase_c_checked=1 phase_c_recovered=1", stdout)
+            self.assertIn("phase_c_checked=2 phase_c_recovered=2", stdout)
             md = out_p.read_text(encoding="utf-8")
+            self.assertIn("USB", md)
             self.assertIn("4-layer 1.6mm", md)
             self.assertNotIn("Recall Audit", md)
 

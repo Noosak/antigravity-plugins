@@ -11,7 +11,7 @@ import argparse, contextlib, fnmatch, hashlib, http.client, json, os, re, sys, t
 from collections import defaultdict
 from pathlib import Path
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
 DEFAULT_DIMENSIONS = "constraint,limit,interface,error,config,other"
 SEVERITIES = ("conflict", "hard_limit", "anomaly", "info")
@@ -151,15 +151,14 @@ def _build_windows(files: list[tuple[str, Path]], window_chars: int, window_line
 def _json_schema(dimensions: list[str]) -> dict:
     item_props = {"lines": {"type": "string", "minLength": 1}, "quote": {"type": "string", "minLength": 1}, "entity": {"type": "string", "minLength": 1}, "constraint": {"type": "string", "minLength": 1}, "value": {"type": "string", "minLength": 1}, "dimension": {"type": "string", "enum": dimensions}, "severity": {"type": "string", "enum": list(SEVERITIES)}}
     item_schema = {"type": "object", "additionalProperties": False, "required": list(item_props), "properties": item_props}
-    return {"type": "object", "additionalProperties": False, "required": ["relevant", "items"], "properties": {"relevant": {"type": "boolean"}, "items": {"type": "array", "items": item_schema}}}
+    return {"type": "object", "additionalProperties": False, "required": ["items"], "properties": {"items": {"type": "array", "items": item_schema}}}
 
 def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
     ctx = f"{win['file']}:L{win['start_line']}-L{win['end_line']}"
-    if not isinstance(obj, dict) or not isinstance(obj.get("relevant"), bool) or not isinstance(obj.get("items"), list):
-        raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx}: expected {{relevant: bool, items: list}}")
-    relevant, items = obj["relevant"], obj["items"]
-    if (not relevant and items) or (relevant and not items):
-        raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx}: relevant/items cardinality mismatch")
+    if not isinstance(obj, dict) or not isinstance(obj.get("items"), list):
+        raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx}: expected {{items: list}}")
+    items = obj["items"]
+    relevant = bool(items)
     for idx, it in enumerate(items):
         if not isinstance(it, dict) or any(not isinstance(it.get(k), str) or not it[k].strip() for k in ("dimension", "entity", "constraint", "value", "severity", "quote", "lines")):
             raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: missing/invalid required string field")
@@ -178,7 +177,7 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
 
 def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
     hint = f"Canonical constraint keys (use ONLY when semantically matching): {', '.join(keys)}\n" if keys else ""
-    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"lines": "L7 or L7-L9", "quote": "<short verbatim excerpt from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"relevant": false, "items": []}. Be concise in reasoning; decide once and output JSON.'
+    sys_msg = 'Extract ALL verbatim-grounded specs, limits, configs, or anomalies matching the goal from the numbered window. Return ONLY strict JSON matching: {"items": [{"lines": "L7 or L7-L9", "quote": "<short verbatim excerpt from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"items": []}. Be concise in reasoning; decide once and output JSON.'
     user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
     payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
     if presence_penalty != 0.0: payload["presence_penalty"] = presence_penalty

@@ -92,17 +92,6 @@ def _embed_batches(endpoint: str, embed_model: str, texts: list[str], timeout_s:
     return out
 
 
-def _is_covered(raw_records: list[dict], sec: dict) -> bool:
-    for r in raw_records:
-        if r["file"] == sec["file"]:
-            m = mr._LINES_RE.match(r["lines"].strip())
-            if m:
-                l1, l2 = int(m.group(1)), int(m.group(2) or m.group(1))
-                if not (l2 < sec["start_line"] or l1 > sec["end_line"]):
-                    return True
-    return False
-
-
 def _cached_map(cache_dir: Path, ckey_parts: list, endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
     cpath = cache_dir / f"{mr._sha256(json.dumps(ckey_parts, separators=(',', ':')))}.json"
     if cpath.is_file():
@@ -161,24 +150,24 @@ def main(argv: list[str] | None = None) -> int:
             s_texts = [f"{s['file']}\n" + "\n".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in s["text"].splitlines()) for s in sections]
             vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + s_texts, a.timeout) if sections else []
             q_vecs, s_vecs = vecs[: len(q_texts)], vecs[len(q_texts) :]
-            for sec, sv in zip(sections, s_vecs):
-                best_sim, best_q = max((_cos(qv, sv), q) for qv, q in zip(q_vecs, sub_qs))
-                sec["best_sim"], sec["best_q"] = best_sim, best_q
+            matched_jobs = [(sec, q) for sec, sv in zip(sections, s_vecs) for qv, q in zip(q_vecs, sub_qs) if _cos(qv, sv) >= a.embed_threshold]
             for win in windows:
                 ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, mr._sha256(win["text"])]
                 res = _cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
                     relevant_count += 1
                     raw_records.extend({"file": win["file"], **it} for it in res["items"])
-            gaps = [sec for sec in sections if sec.get("best_sim", 0.0) >= a.embed_threshold and not _is_covered(raw_records, sec)]
+            b_keys = {(r["file"], r["lines"].strip()) for r in raw_records}
             target_model = a.escalate_model or a.model
-            for sec in gaps:
+            for sec, best_q in matched_jobs:
                 checked += 1
-                f_goal = f"Focused extraction for: {sec['best_q']} (context: {a.goal})"
-                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), dims_h, keys_h, mr._sha256(sec["text"])]
-                res = _cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, keys, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
+                f_goal = f"Extract ALL specs, limits, configs, or anomalies matching: {best_q}"
+                q_toks = set(re.findall(r"[a-z0-9]{3,}", best_q.lower()))
+                c_keys = [k for k in keys if (set(re.findall(r"[a-z0-9]{3,}", k.lower())) - {"max", "min"}) & q_toks]
+                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), dims_h, mr._sha256(",".join(c_keys)), mr._sha256(sec["text"])]
+                res = _cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, c_keys, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
-                    recovered += len(res["items"])
+                    recovered += sum(1 for it in res["items"] if (sec["file"], it["lines"].strip()) not in b_keys)
                     raw_records.extend({"file": sec["file"], **it} for it in res["items"])
         out_path, raw_path = Path(a.out), Path(f"{a.out}.raw.jsonl")
         md, deduped = mr._reduce_and_render(len(files), len(windows), relevant_count, raw_records, raw_path.name, a.max_matrix_kb * 1024)

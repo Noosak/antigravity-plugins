@@ -130,7 +130,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 rc, err = _run_cli(["--inputs", str(f), "--goal", "g", "--model", bad, "--out", str(out), "--cache-dir", str(td / "c")])
                 self.assertEqual(rc, 2)
                 self.assertIn("[BLOCKED_INVALID_CHAT_MODEL]", err)
-            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv:
+            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"items": []})) as srv:
                 rc, err = _run_cli([
                     "--inputs", str(f), "--goal", "g", "--model", "missing-model",
                     "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(td / "c"),
@@ -171,7 +171,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 self.assertEqual(rc, 2)
                 self.assertIn("[BLOCKED_INVALID_OVERLAP]", err)
 
-            with _MockLLM(["qwen3-4b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv:
+            with _MockLLM(["qwen3-4b"], lambda i, p: _chat_ok({"items": []})) as srv:
                 rc, err = _run_cli([
                     "--inputs", str(tiny_f), "--goal", "g", "--model", "qwen3-4b",
                     "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(td / "c"),
@@ -185,11 +185,11 @@ class TestLocalMapReduce(unittest.TestCase):
             ("loadfail", lambda i, p: (400, {"error": {"message": 'Failed to load model "gemma-4".', "param": "model"}}), "[BLOCKED_MODEL_LOAD_FAILED]"),
             ("http400other", lambda i, p: (400, {"error": {"message": "context length exceeded"}}), "[BLOCKED_ENDPOINT_ERROR]"),
             ("badjson", lambda i, p: (200, "not-json"), "[BLOCKED_INVALID_JSON]"),
-            ("truncated", lambda i, p: _chat_ok({"relevant": False, "items": []}, finish_reason="length"), "[BLOCKED_OUTPUT_TRUNCATED]"),
+            ("truncated", lambda i, p: _chat_ok({"items": []}, finish_reason="length"), "[BLOCKED_OUTPUT_TRUNCATED]"),
             ("think", lambda i, p: (200, {"choices": [{"finish_reason": "stop", "message": {"content": "<think>hmm</think>{}"}}]}), "[BLOCKED_THINKING_IN_CONTENT]"),
-            ("badlines", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "q", "lines": "L99"}]}), "[BLOCKED_HALLUCINATED_LINES]"),
-            ("ungrounded", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "L1", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
-            ("fakequote", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "fabricated voltage claim", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
+            ("badlines", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "q", "lines": "L99"}]}), "[BLOCKED_HALLUCINATED_LINES]"),
+            ("ungrounded", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "L1", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
+            ("fakequote", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "fabricated voltage claim", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
         ]
         for name, fn, expected in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
@@ -212,8 +212,13 @@ class TestLocalMapReduce(unittest.TestCase):
                     self.assertNotIn("presence_penalty", req)
                     self.assertEqual(req["response_format"]["type"], "json_schema")
                     self.assertTrue(req["response_format"]["json_schema"]["strict"])
-                    item_req = req["response_format"]["json_schema"]["schema"]["properties"]["items"]["items"]["required"]
+                    top_schema = req["response_format"]["json_schema"]["schema"]
+                    self.assertEqual(top_schema["required"], ["items"])
+                    self.assertNotIn("relevant", top_schema["properties"])
+                    item_req = top_schema["properties"]["items"]["items"]["required"]
                     self.assertEqual(item_req, ["lines", "quote", "entity", "constraint", "value", "dimension", "severity"])
+                    self.assertTrue(req["messages"][0]["content"].startswith("Extract ALL"))
+                    self.assertNotIn("relevant", req["messages"][0]["content"])
                     self.assertNotIn("L<n>|L<a>-L<b>", req["messages"][0]["content"])
                     self.assertNotIn("<=120ch", req["messages"][0]["content"])
                     for field in ("lines", "quote", "entity", "constraint", "value", "dimension", "severity"):
@@ -238,21 +243,21 @@ class TestLocalMapReduce(unittest.TestCase):
             def handler(idx: int, payload: dict):
                 txt = payload["messages"][1]["content"]
                 if "File: a.md [L1-L8]" in txt:
-                    return _chat_ok({"relevant": True, "items": [
+                    return _chat_ok({"items": [
                         {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6", "lines": "L6"},
                         {"dimension": "other", "entity": "CLK", "constraint": "jitter", "value": "5ns", "severity": "anomaly", "quote": "spike " + "z" * 480, "lines": "L2"},
                     ]})
                 if "File: a.md" in txt:
-                    return _chat_ok({"relevant": True, "items": [
+                    return _chat_ok({"items": [
                         {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6", "lines": "L6"},
                         {"dimension": "constraint", "entity": "DMA", "constraint": "align", "value": "32B", "severity": "hard_limit", "quote": "32B", "lines": "L11"},
                     ]})
                 if "File: b.md" in txt:
-                    return _chat_ok({"relevant": True, "items": [
+                    return _chat_ok({"items": [
                         {"dimension": "limit", "entity": "vdd", "constraint": "MAX_V", "value": "3.3V", "severity": "hard_limit", "quote": "max 3.3", "lines": "L1"},
                         *[{"dimension": "config", "entity": f"P{k}", "constraint": "opt", "value": f"v{k}" * 12, "severity": "info", "quote": "q", "lines": "L2"} for k in range(25)],
                     ]})
-                return _chat_ok({"relevant": False, "items": []})
+                return _chat_ok({"items": []})
 
             out = td / "out" / "matrix.md"
             with _MockLLM(["qwen3-8b"], handler) as srv:
@@ -303,7 +308,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 {"lines": "L2", "quote": "cn rail 3.45V", "entity": "数字IO供电", "constraint": "max_voltage", "value": "3.45V", "dimension": "config", "severity": "hard_limit"},
                 {"lines": "L3", "quote": "other 12ns", "entity": "PLL", "constraint": "aaa_jitter", "value": "12ns", "dimension": "other", "severity": "hard_limit"},
             ]
-            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"relevant": True, "items": items})) as srv:
+            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"items": items})) as srv:
                 rc, err = _run_cli([
                     "--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b",
                     "--temperature", "0.6", "--presence-penalty", "0.5",
@@ -338,7 +343,7 @@ class TestLocalMapReduce(unittest.TestCase):
             def fail_second(idx: int, payload: dict):
                 if idx == 1:
                     return 500, {"error": "boom"}
-                return _chat_ok({"relevant": False, "items": []})
+                return _chat_ok({"items": []})
 
             with _MockLLM(["qwen3-4b", "qwen3-8b"], fail_second) as srv1:
                 rc, err = _run_cli([
@@ -351,7 +356,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 self.assertEqual(len(srv1.posts), 2)
                 self.assertFalse(out.exists())
 
-            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv2:
+            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"items": []})) as srv2:
                 rc, err = _run_cli([
                     "--inputs", str(f), "--goal", "g", "--model", "qwen3-4b",
                     "--endpoint", srv2.endpoint, "--window-lines", "6", "--overlap-lines", "2",
@@ -361,7 +366,7 @@ class TestLocalMapReduce(unittest.TestCase):
                 self.assertEqual(len(srv2.posts), 1)
                 self.assertTrue(out.is_file())
 
-            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv3:
+            with _MockLLM(["qwen3-4b", "qwen3-8b"], lambda i, p: _chat_ok({"items": []})) as srv3:
                 rc, err = _run_cli([
                     "--inputs", str(f), "--goal", "g", "--model", "qwen3-8b",
                     "--endpoint", srv3.endpoint, "--window-lines", "6", "--overlap-lines", "2",
@@ -383,7 +388,7 @@ class TestLocalMapReduce(unittest.TestCase):
             f = td / "doc.md"
             f.write_text("alpha\n", encoding="utf-8")
             out = td / "out.md"
-            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv:
+            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"items": []})) as srv:
                 rc, err = _run_cli(["--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b", "--no-think", "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(cdir)])
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(srv.posts[0].get("chat_template_kwargs"), {"enable_thinking": False})
@@ -463,6 +468,15 @@ class TestLocalMapReduce(unittest.TestCase):
             data = sr._http_json("https://example.local/v1/models", payload=None, timeout_s=5.0)
             self.assertEqual(data, {"data": []})
             self.assertEqual(mock_https.call_count, 2)
+
+    def test_validate_result_derives_relevant(self) -> None:
+        win = {"file": "a.md", "start_line": 1, "end_line": 2, "text": "L1: VDD 3.3V\nL2: note\n"}
+        empty = mr._validate_result({"items": []}, {"limit"}, win)
+        self.assertIs(empty["relevant"], False)
+        self.assertEqual(empty["items"], [])
+        non_empty = mr._validate_result({"items": [{"lines": "L1", "quote": "VDD 3.3V", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
+        self.assertIs(non_empty["relevant"], True)
+        self.assertEqual(len(non_empty["items"]), 1)
 
 
 if __name__ == "__main__":
