@@ -73,11 +73,63 @@ def _has_tracked_diff(repo: Path) -> bool:
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
-def _format_message(mode: str, hits: list[tuple[float, dict]]) -> str:
+def _resolve_skill_paths(plugins_root: Path) -> dict[str, tuple[str, Path]]:
+    found: dict[str, tuple[str, Path]] = {}
+    if not plugins_root.is_dir():
+        return found
+    for child in sorted(plugins_root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        pj = child / "plugin.json"
+        if pj.is_file():
+            try:
+                if json.loads(pj.read_text(encoding="utf-8")).get("disabled", False):
+                    continue
+            except Exception:
+                pass
+        for smd in sorted(child.glob("skills/*/SKILL.md")):
+            found.setdefault(smd.parent.name, (f"{child.name}/{smd.parent.name}", smd))
+    return found
+
+
+def _match_design_core(user_q: str, design_core_cfg: dict[str, set[str]], plugins_root: Path) -> list[tuple[str, str, Path]]:
+    if not user_q or not design_core_cfg:
+        return []
+    import re
+    q_low = user_q.lower()
+    ascii_toks = set(re.findall(r"[a-z0-9_]{2,}", q_low))
+    skill_paths = _resolve_skill_paths(plugins_root)
+    ranked: list[tuple[int, str, str, Path]] = []
+    for skill_name, signals in design_core_cfg.items():
+        if skill_name not in skill_paths:
+            continue
+        hits = sum(1 for s in signals if (s in ascii_toks if s.isascii() else s in q_low))
+        if hits >= 2:
+            skill_id, smd = skill_paths[skill_name]
+            ranked.append((hits, skill_name, skill_id, smd))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    return [(sid, sname, path) for _, sname, sid, path in ranked[:2]]
+
+
+def _format_design_core(cards: list[tuple[str, str, Path]], max_bytes: int = MAX_MSG_BYTES) -> str:
+    header = "[Design Core] Read full blueprint before designing:\n"
+    lines: list[str] = []
+    used = len(header.encode("utf-8"))
+    for skill_id, _, path in cards:
+        line = f"- {skill_id}: {path.as_posix()}\n"
+        lb = len(line.encode("utf-8"))
+        if used + lb > max_bytes:
+            break
+        lines.append(line)
+        used += lb
+    return (header + "".join(lines)).rstrip() if lines else ""
+
+
+def _format_message(mode: str, hits: list[tuple[float, dict]], max_bytes: int = MAX_MSG_BYTES, max_items: int = 3) -> str:
     header = f"[Skill Recall | {mode}]\n"
     lines: list[str] = []
-    budget = MAX_MSG_BYTES - len(header.encode("utf-8"))
-    for _, c in hits[:3]:
+    budget = max_bytes - len(header.encode("utf-8"))
+    for _, c in hits[:max_items]:
         heading = " ".join(str(c.get("heading") or "").split())[:36]
         text = " ".join(str(c.get("text") or "").split())
         prefix = f"- {c['source']} ({heading}): "
@@ -130,6 +182,24 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     if not user_q and not diff_q:
         return "", []
 
+    # Track 1: design-core card-level bilingual blueprint routing (works identically online & offline)
+    matched_cards = _match_design_core(user_q, cfg["design_core"], sr.PLUGINS_ROOT) if user_q else []
+    fresh_cards = [
+        card for card in matched_cards
+        if compacted or card[0] not in skills or (step - skills[card[0]]) >= SKILL_DEDUP_STEPS
+    ]
+    if matched_cards and not diff_q:
+        if not fresh_cards:
+            return "", []
+        dc_msg = _format_design_core(fresh_cards)
+        if dc_msg:
+            emitted_dc = [sk for sk, _, _ in fresh_cards][: len(dc_msg.splitlines()) - 1]
+            return dc_msg, emitted_dc
+        return "", []
+
+    dc_block = _format_design_core(fresh_cards[:1]) if fresh_cards else ""
+    dc_ids = {sk for sk, _, _ in fresh_cards[:1]} if dc_block else set()
+
     fp_repos = dirty_repos if dirty_repos else repos
     fps: set[str] = set()
     for r in fp_repos:
@@ -175,18 +245,23 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
             allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
         )
 
+    max_pitfalls = 2 if dc_block else 3
     fresh: list[tuple[float, dict]] = []
     for item in hits:
         sk = item[1]["source"].split(":L", 1)[0]
-        if not compacted and sk in skills and (step - skills[sk]) < SKILL_DEDUP_STEPS:
+        if (not diff_q and sk.split("/", 1)[-1] in cfg["design_core"]) or sk in dc_ids or (not compacted and sk in skills and (step - skills[sk]) < SKILL_DEDUP_STEPS):
             continue
         fresh.append(item)
-        if len(fresh) >= 3:
+        if len(fresh) >= max_pitfalls:
             break
-    if not fresh:
+    if not dc_block and not fresh:
         return "", []
-    msg = _format_message(mode, fresh)
-    emitted_ids = [c["source"].split(":L", 1)[0] for _, c in fresh][: len(msg.splitlines()) - 1]
+    if dc_block and not fresh:
+        return dc_block, list(dc_ids)
+    rem_bytes = (MAX_MSG_BYTES - len(dc_block.encode("utf-8")) - 1) if dc_block else MAX_MSG_BYTES
+    pit_msg = _format_message(mode, fresh, max_bytes=rem_bytes, max_items=max_pitfalls)
+    emitted_ids = list(dc_ids) + [c["source"].split(":L", 1)[0] for _, c in fresh][: max(0, len(pit_msg.splitlines()) - 1)]
+    msg = f"{dc_block}\n{pit_msg}" if (dc_block and pit_msg) else (dc_block or pit_msg)
     return msg, emitted_ids
 
 

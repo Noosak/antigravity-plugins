@@ -185,6 +185,12 @@ text_only_min_score = 0.58
 offline_min_score = 0.28
 max_per_skill = 1
 
+[recall.design_core]
+systems-architecture = ["architecture", "lifecycle", "teardown", "drain", "epoch", "backpressure", "bounded", "queue", "ring", "fsm", "ipc", "adr", "layer", "subsystem", "架构", "分层", "契约", "状态机", "队列", "环形缓冲", "背压", "流控", "停机", "释放", "异步", "多核", "跨进程", "子系统", "重构"]
+formal-verification = ["formal", "invariant", "tla", "tlc", "z3", "smt", "deadlock", "liveness", "aba", "wrap", "fencing", "vacuity", "model", "proof", "形式化", "不变量", "死锁", "活性", "竞态", "回绕", "证明", "验证"]
+hardware-architecture = ["schematic", "pcb", "power_tree", "pinmux", "impedance", "stackup", "derating", "bom", "bga", "regulator", "emi", "原理图", "电源树", "阻抗", "差分", "叠层", "布局", "布线", "降额", "引脚", "四层", "多层板"]
+local-retrieval-engineering = ["rag", "retrieval", "embedding", "embeddings", "chunking", "idf", "hybrid", "recall", "rerank", "vector", "向量", "检索", "嵌入", "索引", "分块", "召回", "混合打分"]
+
 [recall.ecosystem_gates]
 rust-engineering = ["rust-crate", ".rs", "rust", "cargo", "crate", "tokio"]
 c-cpp-engineering = ["c-cpp-cmake", ".c", ".cc", ".cpp", ".h", ".hpp", "cmake", "clang", "gcc"]

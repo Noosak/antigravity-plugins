@@ -71,7 +71,7 @@ def _plugin_disabled(plugin_dir: Path) -> bool:
 
 
 def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
-    cfg: dict = {"exclude_plugins": set(), "exclude_skills": set(), "min_score": DEFAULT_MIN_SCORE, "text_only_min_score": DEFAULT_TEXT_ONLY_MIN_SCORE, "offline_min_score": DEFAULT_OFFLINE_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
+    cfg: dict = {"exclude_plugins": set(), "exclude_skills": set(), "min_score": DEFAULT_MIN_SCORE, "text_only_min_score": DEFAULT_TEXT_ONLY_MIN_SCORE, "offline_min_score": DEFAULT_OFFLINE_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}, "design_core": {}}
     toml_path = plugins_root / "config" / "coarse_routes.toml"
     try:
         raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {}) if toml_path.is_file() else {}
@@ -83,7 +83,8 @@ def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
         for k in ("min_score", "text_only_min_score", "offline_min_score"):
             if isinstance(raw.get(k), (int, float)): cfg[k] = float(raw[k])
         if isinstance(raw.get("max_per_skill"), int): cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
-        if isinstance(raw.get("ecosystem_gates"), dict): cfg["ecosystem_gates"] = {str(k): {str(v).lower() for v in vs if isinstance(v, str)} for k, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
+        for k in ("ecosystem_gates", "design_core"):
+            if isinstance(raw.get(k), dict): cfg[k] = {str(sk): {str(v).lower() for v in vs if isinstance(v, str)} for sk, vs in raw[k].items() if isinstance(vs, list)}
     return cfg
 
 
@@ -323,8 +324,8 @@ def rank_lexical_only(
     scored: list[tuple[float, dict]] = []
     for idx, c in enumerate(chunks):
         if not _gate_allows(c, allowed_signals, ecosystem_gates): continue
-        rare_idf = sum(idf for t in (q_toks & chunk_toks[idx]) if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor)
-        if rare_idf > 0.0 and (sc := 1.0 - math.exp(-rare_idf / idf_scale)) >= min_score:
+        rare_vals = [idf for t in (q_toks & chunk_toks[idx]) if (idf := math.log((n_docs + 1) / (df[t] + 1))) >= idf_floor]
+        if len(rare_vals) >= 2 and (sc := 1.0 - math.exp(-sum(rare_vals) / idf_scale)) >= min_score:
             scored.append((sc, c))
     return _select_diverse(scored, top_k, max_per_skill)
 

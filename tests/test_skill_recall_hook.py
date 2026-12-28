@@ -205,6 +205,50 @@ class TestSkillRecallHook(unittest.TestCase):
                 hook.process_payload(p)
             self.assertIn("esp-idf", seen["allowed"])
 
+    def test_design_core_matches_cjk_3char_and_requires_two_signals(self) -> None:
+        cfg = sr.load_recall_config(sr.PLUGINS_ROOT)["design_core"]
+        m_sys = hook._match_design_core("设计一个新的多核异步消息队列与优雅停机释放机制，避免ABA和死锁", cfg, sr.PLUGINS_ROOT)
+        self.assertEqual([s for _, s, _ in m_sys], ["systems-architecture", "formal-verification"])
+        m_hw = hook._match_design_core("设计一块四层STM32加USB电源树和高速差分阻抗PCB布局约束", cfg, sr.PLUGINS_ROOT)
+        self.assertEqual([s for _, s, _ in m_hw], ["hardware-architecture"])
+        self.assertEqual(hook._match_design_core("那么 涉及到工程设计呢？", cfg, sr.PLUGINS_ROOT), [])
+        self.assertEqual(hook._match_design_core("我的意思是 这个git本身就是知识路由 和一些工程设计的精炼核心文件", cfg, sr.PLUGINS_ROOT), [])
+
+    def test_design_core_ascii_exact_word_blocks_substring_bleed(self) -> None:
+        cfg = {"formal-verification": {"aba", "deadlock"}}
+        self.assertEqual(hook._match_design_core("Update database schema migration", cfg, sr.PLUGINS_ROOT), [])
+
+    def test_design_core_short_circuits_without_calling_embed_on_clean_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = {
+                "conversationId": "dc1", "artifactDirectoryPath": td,
+                "invocationNum": 0, "initialNumSteps": 0,
+                "lastUserInput": "设计一个新的多核异步消息队列与优雅停机释放机制，避免ABA和死锁",
+            }
+            with (
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not touch GPU/LM Studio")),
+                mock.patch.object(sr, "embed_texts", side_effect=AssertionError("must not touch GPU/LM Studio")),
+            ):
+                out = hook.process_payload(p)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(msg.encode("utf-8")), 500)
+            self.assertIn("[Design Core] Read full blueprint before designing:", msg)
+            self.assertIn("systems-architecture/SKILL.md", msg)
+
+    def test_design_core_dedup_and_compaction_retrigger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = {
+                "conversationId": "dc2", "artifactDirectoryPath": td, "invocationNum": 0,
+                "lastUserInput": "设计一块四层STM32加USB电源树和高速差分阻抗PCB布局约束",
+            }
+            with mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("no GPU")):
+                out1 = hook.process_payload({**base, "initialNumSteps": 10})
+                self.assertIn("[Design Core]", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+                out2 = hook.process_payload({**base, "initialNumSteps": 15})
+                self.assertEqual(out2, {})
+                out3 = hook.process_payload({**base, "initialNumSteps": 2})  # compaction reset (2 < 10)
+                self.assertIn("[Design Core]", out3["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()
