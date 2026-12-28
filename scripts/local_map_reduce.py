@@ -12,7 +12,7 @@ import argparse, contextlib, fnmatch, hashlib, http.client, json, math, os, re, 
 from pathlib import Path
 
 CACHE_SCHEMA_VERSION = 5
-SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
+SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".build", "managed_components", ".fw-context", ".venv", "venvs"})
 DEFAULT_ITEM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["lines", "quote", "summary"], "properties": {"lines": {"type": "string", "minLength": 1, "description": "Tightest line span covering ONLY this item (e.g. L7 or L7-L9)"}, "quote": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}}}
 DEFAULT_SYSTEM = 'Extract ALL items matching the goal from the numbered window. Return ONLY strict JSON matching the provided schema. Cite the tightest exact line span in "lines" ("L7" or "L7-L9"). If nothing matches, return {"items": []}.'
 _RESERVED_KEYS = frozenset({"file", "source"})

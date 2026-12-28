@@ -346,6 +346,19 @@ class TestLocalMapReduce(unittest.TestCase):
                 for p in (r1, r2, pc, pd):
                     if p is not None and p.poll() is None: p.kill(); p.wait(timeout=3)
 
+    def test_collect_files_skips_build_and_tool_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            keep = td / "docs" / "spec.md"
+            keep.parent.mkdir(parents=True)
+            keep.write_text("ok\n", encoding="utf-8")
+            for skip in (".build", "managed_components", ".fw-context"):
+                sf = td / skip / "noise.md"
+                sf.parent.mkdir(parents=True)
+                sf.write_text("skip\n", encoding="utf-8")
+            found = [lbl for lbl, _ in mr._collect_files([str(td)], ["*.md"])]
+            self.assertEqual(found, ["spec.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

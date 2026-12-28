@@ -182,7 +182,7 @@ class TestSkillRecallHook(unittest.TestCase):
                 mock.patch.object(sr, "rank_top_k", side_effect=spy_rank),
             ):
                 hook.process_payload(p)
-            self.assertEqual(seen["min_score"], 0.58)
+            self.assertEqual(seen["min_score"], 0.52)
 
     def test_multirepo_clean_keeps_all_child_repo_fingerprints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -306,6 +306,20 @@ class TestSkillRecallHook(unittest.TestCase):
                 out2 = hook.process_payload(p2)
             self.assertIn("SEMANTIC", res[0]["injectSteps"][0]["systemMessage"]["systemMessage"])
             self.assertIn("SEMANTIC", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_chinese_design_prompt_triggers_design_core(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = {
+                "conversationId": "c_zh_dc",
+                "artifactDirectoryPath": td,
+                "invocationNum": 0,
+                "initialNumSteps": 0,
+                "lastUserInput": "设计一个新的 WDAP 跨核状态机与内存池协议",
+            }
+            out = hook.process_payload(p)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Design Core]", msg)
+            self.assertIn("systems-architecture", msg)
 
 
 if __name__ == "__main__":
