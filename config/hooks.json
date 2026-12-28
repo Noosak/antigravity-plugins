@@ -1,0 +1,12 @@
+{
+  "skill-recall": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B plugins/scripts/skill_recall_hook.py",
+        "timeout": 4
+      }
+    ]
+  }
+}

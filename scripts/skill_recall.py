@@ -19,8 +19,11 @@ DEFAULT_URL = "http://127.0.0.1:1234/v1/embeddings"
 DEFAULT_MODELS_URL = "http://127.0.0.1:1234/v1/models"
 CACHE_SCHEMA_VERSION = 2
 DEFAULT_MIN_SCORE = 0.48
+DEFAULT_TEXT_ONLY_MIN_SCORE = 0.58
+DEFAULT_OFFLINE_MIN_SCORE = 0.28
 DEFAULT_MAX_PER_SKILL = 1
 DEFAULT_QUERY_INSTRUCT = "Given a code diff or engineering query, retrieve the most relevant engineering pitfall, invariant, or protocol rule."
+STOP_WORDS = frozenset("fix add check run get set make update use using the and for with that this from into when then than only must never always avoid code file files test tests not are was has have can all any new via per also more some each both such does should would could before after without".split())
 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 0.25) -> dict | None:
@@ -68,15 +71,17 @@ def _plugin_disabled(plugin_dir: Path) -> bool:
 
 
 def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
-    cfg: dict = {"exclude_plugins": set(), "min_score": DEFAULT_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
+    cfg: dict = {"exclude_plugins": set(), "exclude_skills": set(), "min_score": DEFAULT_MIN_SCORE, "text_only_min_score": DEFAULT_TEXT_ONLY_MIN_SCORE, "offline_min_score": DEFAULT_OFFLINE_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
     toml_path = plugins_root / "config" / "coarse_routes.toml"
     try:
         raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {}) if toml_path.is_file() else {}
     except Exception:
         raw = {}
     if isinstance(raw, dict):
-        if isinstance(raw.get("exclude_plugins"), list): cfg["exclude_plugins"] = {str(x) for x in raw["exclude_plugins"] if isinstance(x, str)}
-        if isinstance(raw.get("min_score"), (int, float)): cfg["min_score"] = float(raw["min_score"])
+        for k in ("exclude_plugins", "exclude_skills"):
+            if isinstance(raw.get(k), list): cfg[k] = {str(x) for x in raw[k] if isinstance(x, str)}
+        for k in ("min_score", "text_only_min_score", "offline_min_score"):
+            if isinstance(raw.get(k), (int, float)): cfg[k] = float(raw[k])
         if isinstance(raw.get("max_per_skill"), int): cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
         if isinstance(raw.get("ecosystem_gates"), dict): cfg["ecosystem_gates"] = {str(k): {str(v).lower() for v in vs if isinstance(v, str)} for k, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
     return cfg
@@ -122,13 +127,14 @@ def format_query_for_model(query: str, model: str, instruct: str | None = None) 
     return query
 
 
-def discover_skill_files(plugins_root: Path = PLUGINS_ROOT, exclude_plugins: set[str] | None = None) -> list[Path]:
-    excluded = load_recall_config(plugins_root)["exclude_plugins"] if exclude_plugins is None else exclude_plugins
+def discover_skill_files(plugins_root: Path = PLUGINS_ROOT, exclude_plugins: set[str] | None = None, exclude_skills: set[str] | None = None) -> list[Path]:
+    cfg = load_recall_config(plugins_root) if (exclude_plugins is None or exclude_skills is None) else {}
+    ex_p = cfg["exclude_plugins"] if exclude_plugins is None else exclude_plugins
+    ex_s = cfg["exclude_skills"] if exclude_skills is None else exclude_skills
     files: list[Path] = []
     for child in sorted(plugins_root.iterdir()):
-        if not child.is_dir() or child.name.startswith(".") or child.name in excluded or _plugin_disabled(child):
-            continue
-        files.extend(sorted(child.glob("skills/*/SKILL.md")))
+        if not child.is_dir() or child.name.startswith(".") or child.name in ex_p or _plugin_disabled(child): continue
+        files.extend(p for p in sorted(child.glob("skills/*/SKILL.md")) if p.parent.name not in ex_s)
     return files
 
 
@@ -208,26 +214,17 @@ def _load_cache(cache_dir: Path) -> tuple[str, int, dict[str, str], list[dict], 
 
 
 def sync_index(
-    plugins_root: Path, cache_dir: Path, model: str, embed_url: str = DEFAULT_URL, exclude_plugins: set[str] | None = None
+    plugins_root: Path, cache_dir: Path, model: str, embed_url: str = DEFAULT_URL,
+    exclude_plugins: set[str] | None = None, exclude_skills: set[str] | None = None,
 ) -> tuple[list[dict], list[list[float]], int]:
     """Incrementally embed only new/changed SKILL.md files. Returns (chunks, vecs, embedded_count)."""
-    files = discover_skill_files(plugins_root, exclude_plugins=exclude_plugins)
-    cur_hashes = {
-        f.relative_to(plugins_root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
-        for f in files
-    }
-    cached = _load_cache(cache_dir)
-    old_by_file: dict[str, list[tuple[dict, list[float]]]] = {}
-    old_hashes: dict[str, str] = {}
-    dim = 0
+    files = discover_skill_files(plugins_root, exclude_plugins=exclude_plugins, exclude_skills=exclude_skills)
+    cur_hashes = {f.relative_to(plugins_root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+    cached, old_by_file, old_hashes, dim = _load_cache(cache_dir), {}, {}, 0
     if cached and cached[0] == model:
         _, dim, old_hashes, old_chunks, old_vecs = cached
-        for c, v in zip(old_chunks, old_vecs):
-            old_by_file.setdefault(c["file"], []).append((c, v))
-
-    chunks: list[dict] = []
-    vecs: list[list[float]] = []
-    to_embed: list[tuple[int, str]] = []
+        for c, v in zip(old_chunks, old_vecs): old_by_file.setdefault(c["file"], []).append((c, v))
+    chunks, vecs, to_embed = [], [], []
     for f in files:
         rel = f.relative_to(plugins_root).as_posix()
         if old_hashes.get(rel) == cur_hashes[rel] and rel in old_by_file:
@@ -261,7 +258,10 @@ def sync_index(
 
 
 def _tokenize(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9_]{2,}", text.lower()))
+    toks = {t for t in re.findall(r"[a-z0-9_]{2,}", text.lower()) if t not in STOP_WORDS}
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        toks.update(run[i : i + 2] for i in range(len(run) - 1))
+    return toks
 
 
 def _idf_stats(chunks: list[dict]) -> tuple[list[set[str]], Counter[str], float, float, float]:
@@ -297,16 +297,17 @@ def _select_diverse(scored: list[tuple[float, dict]], top_k: int, max_per_skill:
     return selected
 
 
-def load_chunks_offline(plugins_root: Path = PLUGINS_ROOT, cache_dir: Path = DEFAULT_CACHE_DIR, exclude_plugins: set[str] | None = None) -> list[dict]:
+def load_chunks_offline(plugins_root: Path = PLUGINS_ROOT, cache_dir: Path = DEFAULT_CACHE_DIR, exclude_plugins: set[str] | None = None, exclude_skills: set[str] | None = None) -> list[dict]:
+    ex_s = load_recall_config(plugins_root)["exclude_skills"] if exclude_skills is None else exclude_skills
     meta_path = cache_dir / "meta.json"
     if exclude_plugins is None and meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if meta.get("schema") == CACHE_SCHEMA_VERSION and isinstance(meta.get("chunks"), list):
-                return meta["chunks"]
+                return [c for c in meta["chunks"] if c["source"].split(":L", 1)[0].split("/", 1)[-1] not in ex_s]
         except Exception:
             pass
-    return [c for f in discover_skill_files(plugins_root, exclude_plugins) for c in extract_chunks_from_file(f, plugins_root)]
+    return [c for f in discover_skill_files(plugins_root, exclude_plugins, ex_s) for c in extract_chunks_from_file(f, plugins_root)]
 
 
 def rank_lexical_only(

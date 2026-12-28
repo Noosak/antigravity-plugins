@@ -179,7 +179,10 @@ recall = ["local-retrieval-engineering"]
 
 [recall]
 exclude_plugins = ["gemini-api", "cad", "google-antigravity-sdk", "context7", "science-overview"]
+exclude_skills = ["interrogate", "show-me-your-work", "tdd", "unslop"]
 min_score = 0.48
+text_only_min_score = 0.58
+offline_min_score = 0.28
 max_per_skill = 1
 
 [recall.ecosystem_gates]

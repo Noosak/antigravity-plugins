@@ -269,6 +269,30 @@ class TestSkillRecall(unittest.TestCase):
         self.assertAlmostEqual(captured_rank["qv"][1], 0.28, places=3)
         self.assertEqual(captured_rank["query_text"], "atomicity folding fence")
 
+    def test_discover_excludes_workflow_skills_and_tokenize_filters_stopwords_keeps_cjk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "config").mkdir()
+            (root / "config" / "coarse_routes.toml").write_text(
+                '[recall]\nexclude_skills = ["workflow-only"]\ntext_only_min_score = 0.61\noffline_min_score = 0.31\n',
+                encoding="utf-8",
+            )
+            for sname in ("core-card", "workflow-only"):
+                d = root / "p1" / "skills" / sname
+                d.mkdir(parents=True)
+                (d / "SKILL.md").write_text("# H\n- Valid skill pitfall entry text.\n", encoding="utf-8")
+            files = sr.discover_skill_files(root)
+            self.assertEqual([f.parent.name for f in files], ["core-card"])
+            cfg = sr.load_recall_config(root)
+            self.assertEqual(cfg["exclude_skills"], {"workflow-only"})
+            self.assertEqual(cfg["text_only_min_score"], 0.61)
+            self.assertEqual(cfg["offline_min_score"], 0.31)
+        toks = sr._tokenize("Fix and update 前端设计 tokens")
+        self.assertNotIn("fix", toks)
+        self.assertNotIn("and", toks)
+        self.assertNotIn("update", toks)
+        self.assertTrue({"前端", "端设", "设计", "tokens"}.issubset(toks), toks)
+
 
 if __name__ == "__main__":
     unittest.main()

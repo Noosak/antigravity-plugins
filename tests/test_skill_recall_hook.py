@@ -131,6 +131,7 @@ class TestSkillRecallHook(unittest.TestCase):
                 return []
 
             with (
+                mock.patch.object(hook, "_has_tracked_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
@@ -154,6 +155,55 @@ class TestSkillRecallHook(unittest.TestCase):
             rc = hook.main()
         self.assertEqual(rc, 0)
         self.assertEqual(buf.getvalue(), "{}")
+
+    def test_format_message_truncates_on_word_boundary(self) -> None:
+        long_text = "Identify what to review across modules and contracts Optional (large diffs and long sessions documentation)"
+        msg = hook._format_message("SEMANTIC", [(0.7, {"source": "a/core:L1", "heading": "H", "text": long_text * 5})])
+        self.assertLessEqual(len(msg.encode("utf-8")), hook.MAX_MSG_BYTES)
+        self.assertTrue(msg.endswith("..."), msg)
+        body = msg.splitlines()[1]
+        self.assertNotRegex(body, r" [A-Za-z]\.\.\.$")
+
+    def test_text_only_uses_stricter_min_score(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            seen: dict = {}
+            fake_cache = ("mock-m", 2, {}, _sample_chunks(), [[1.0, 0.0]] * 4)
+
+            def spy_rank(qv, ch, vc, **kw):
+                seen["min_score"] = kw.get("min_score")
+                return []
+
+            p = {"conversationId": "c9", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General architecture question here"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value="mock-m"),
+                mock.patch.object(sr, "_load_cache", return_value=fake_cache),
+                mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0]]),
+                mock.patch.object(sr, "rank_top_k", side_effect=spy_rank),
+            ):
+                hook.process_payload(p)
+            self.assertEqual(seen["min_score"], 0.58)
+
+    def test_multirepo_clean_keeps_all_child_repo_fingerprints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            for name in ("a_repo", "b_repo", "c_repo"):
+                (ws / name / ".git").mkdir(parents=True)
+            (ws / "c_repo" / "sdkconfig").write_text("", encoding="utf-8")
+            seen: dict = {}
+
+            def spy_lex(chunks, qtext, **kw):
+                seen["allowed"] = kw.get("allowed_signals")
+                return []
+
+            p = {"conversationId": "c10", "artifactDirectoryPath": td, "cwd": str(ws), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Inspect peripheral interrupt"}
+            with (
+                mock.patch.object(hook, "_has_tracked_diff", return_value=False),
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+                mock.patch.object(sr, "rank_lexical_only", side_effect=spy_lex),
+            ):
+                hook.process_payload(p)
+            self.assertIn("esp-idf", seen["allowed"])
 
 
 if __name__ == "__main__":

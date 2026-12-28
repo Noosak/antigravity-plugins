@@ -63,6 +63,16 @@ def _discover_repos(cwd: Path) -> list[Path]:
     return repos
 
 
+def _has_tracked_diff(repo: Path) -> bool:
+    import subprocess
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    r = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env,
+    )
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
 def _format_message(mode: str, hits: list[tuple[float, dict]]) -> str:
     header = f"[Skill Recall | {mode}]\n"
     lines: list[str] = []
@@ -72,12 +82,22 @@ def _format_message(mode: str, hits: list[tuple[float, dict]]) -> str:
         text = " ".join(str(c.get("text") or "").split())
         prefix = f"- {c['source']} ({heading}): "
         rem = budget - len(prefix.encode("utf-8")) - 1
-        if rem < 12:
+        if rem < 16:
             break
-        snip = text[: min(len(text), rem)]
-        while snip and len(snip.encode("utf-8")) > rem:
-            snip = snip[:-1]
-        line = f"{prefix}{snip.rstrip()}\n"
+        if len(text.encode("utf-8")) <= rem:
+            snip = text
+        else:
+            limit = rem - 3
+            snip = text[: min(len(text), limit)]
+            while snip and len(snip.encode("utf-8")) > limit:
+                snip = snip[:-1]
+            # Backtrack to word boundary if cut landed inside an ASCII word
+            if len(snip) < len(text) and text[len(snip)].isascii() and text[len(snip)].isalnum():
+                sp = snip.rfind(" ")
+                if sp >= 16 and (len(snip) - sp) <= 24:
+                    snip = snip[:sp]
+            snip = snip.rstrip(" ,;:(-") + "..."
+        line = f"{prefix}{snip}\n"
         lines.append(line)
         budget -= len(line.encode("utf-8"))
     return (header + "".join(lines)).rstrip() if lines else ""
@@ -99,6 +119,8 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     dirty_diffs: list[str] = []
     dirty_repos: list[Path] = []
     for r in repos:
+        if not _has_tracked_diff(r):
+            continue
         d = sr.read_git_diff_raw(r)
         if d:
             dirty_diffs.append(d)
@@ -108,7 +130,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     if not user_q and not diff_q:
         return "", []
 
-    fp_repos = dirty_repos if dirty_repos else repos[:2]
+    fp_repos = dirty_repos if dirty_repos else repos
     fps: set[str] = set()
     for r in fp_repos:
         fps |= sr.detect_repo_fingerprints(r, sr.PLUGINS_ROOT)
@@ -135,8 +157,9 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
             else:
                 qv = sr.embed_texts([sr.format_query_for_model(user_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
                 lex_q = user_q
+            sem_min = cfg["min_score"] if diff_q else cfg["text_only_min_score"]
             hits = sr.rank_top_k(
-                qv, chunks, vecs, top_k=6, min_score=cfg["min_score"], query_text=lex_q,
+                qv, chunks, vecs, top_k=6, min_score=sem_min, query_text=lex_q,
                 max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
             )
             mode = "SEMANTIC"
@@ -148,7 +171,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
         chunks = sr.load_chunks_offline(sr.PLUGINS_ROOT, sr.DEFAULT_CACHE_DIR)
         lex_in = user_q if user_q else (diff_q.splitlines()[0] if diff_q else "")
         hits = sr.rank_lexical_only(
-            chunks, lex_in, top_k=6, min_score=0.18, max_per_skill=1,
+            chunks, lex_in, top_k=6, min_score=cfg["offline_min_score"], max_per_skill=1,
             allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
         )
 
