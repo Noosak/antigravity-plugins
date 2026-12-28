@@ -344,6 +344,63 @@ class TestLocalMapReduce(unittest.TestCase):
                 self.assertNotIn("chat_template_kwargs", srv.posts[1])
             self.assertFalse(hook._mr_lock_active())
 
+    def test_multiprocess_serialization_and_force_kill_recovery(self) -> None:
+        import subprocess, time
+        sdir = str(PLUGINS_ROOT / "scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "events.log"
+            def spawn(tag: str, hold_s: float) -> subprocess.Popen:
+                code = (
+                    f"import sys, time\nsys.path.insert(0, {sdir!r})\nimport local_map_reduce as mr\n"
+                    f"p = {str(log)!r}\n"
+                    f"with mr._mem_lock():\n"
+                    f"    open(p, 'a', encoding='utf-8').write(f'{tag}_IN:{{time.monotonic():.6f}}\\n')\n"
+                    f"    time.sleep({hold_s})\n"
+                    f"    open(p, 'a', encoding='utf-8').write(f'{tag}_OUT:{{time.monotonic():.6f}}\\n')\n"
+                )
+                return subprocess.Popen([sys.executable, "-B", "-c", code])
+            def wait_for(needle: str, timeout_s: float = 5.0) -> None:
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    if log.is_file() and needle in log.read_text(encoding="utf-8"):
+                        return
+                    time.sleep(0.02)
+                self.fail(f"timed out waiting for {needle}")
+            pa = spawn("A", 0.6)
+            pb = pc = pd = pe = None
+            try:
+                wait_for("A_IN:")
+                self.assertTrue(hook._mr_lock_active())
+                pb = spawn("B", 0.05)
+                self.assertEqual(pa.wait(timeout=5), 0)
+                self.assertEqual(pb.wait(timeout=5), 0)
+                ev = {k: float(v) for ln in log.read_text(encoding="utf-8").splitlines() for k, v in [ln.split(":", 1)]}
+                self.assertGreaterEqual(ev["B_IN"], ev["A_OUT"])
+                self.assertFalse(hook._mr_lock_active())
+
+                pc = spawn("C", 60.0)
+                wait_for("C_IN:")
+                pd = spawn("D", 0.05)
+                time.sleep(0.15)
+                self.assertIsNone(pd.poll())
+                pc.kill()
+                pc.wait(timeout=5)
+                self.assertEqual(pd.wait(timeout=5), 0)
+                self.assertIn("D_IN:", log.read_text(encoding="utf-8"))
+                self.assertFalse(hook._mr_lock_active())
+
+                pe = spawn("E", 60.0)
+                wait_for("E_IN:")
+                self.assertTrue(hook._mr_lock_active())
+                pe.kill()
+                pe.wait(timeout=5)
+                self.assertFalse(hook._mr_lock_active())
+            finally:
+                for p in (pa, pb, pc, pd, pe):
+                    if p is not None and p.poll() is None:
+                        p.kill()
+                        p.wait(timeout=3)
+
     def test_https_dispatch(self) -> None:
         fake_resp = mock.Mock(status=200)
         fake_resp.read.return_value = b'{"data": []}'

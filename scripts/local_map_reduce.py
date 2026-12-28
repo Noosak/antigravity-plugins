@@ -32,17 +32,28 @@ def _mem_lock():
         import ctypes
         k = ctypes.windll.kernel32
         k.CreateMutexW.argtypes, k.CreateMutexW.restype = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p
+        k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
+        k.ReleaseMutex.argtypes, k.ReleaseMutex.restype = [ctypes.c_void_p], ctypes.c_int
         k.CloseHandle.argtypes, k.CloseHandle.restype = [ctypes.c_void_p], ctypes.c_int
         h = k.CreateMutexW(None, 0, LOCK_NAME)
-        try: yield
+        if not h: raise BlockedError("[BLOCKED_LOCK_ERROR]", "CreateMutexW failed")
+        owned = False
+        try:
+            while True:
+                rc = k.WaitForSingleObject(h, 500)
+                if rc in (0, 0x80): owned = True; break
+                if rc != 0x102: raise BlockedError("[BLOCKED_LOCK_ERROR]", f"WaitForSingleObject failed: 0x{rc:x}")
+            yield
         finally:
-            if h: k.CloseHandle(h)
+            if owned: k.ReleaseMutex(h)
+            k.CloseHandle(h)
     elif sys.platform.startswith("linux"):
-        import socket
+        import socket, time
         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
-            try: s.bind("\0" + LOCK_NAME.split("\\")[-1])
-            except OSError: pass
+            while True:
+                try: s.bind("\0" + LOCK_NAME.split("\\")[-1]); break
+                except OSError: time.sleep(0.2)
             yield
         finally: s.close()
     else: yield
