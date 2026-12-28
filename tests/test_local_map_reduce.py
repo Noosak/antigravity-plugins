@@ -187,7 +187,9 @@ class TestLocalMapReduce(unittest.TestCase):
             ("badjson", lambda i, p: (200, "not-json"), "[BLOCKED_INVALID_JSON]"),
             ("truncated", lambda i, p: _chat_ok({"items": []}, finish_reason="length"), "[BLOCKED_OUTPUT_TRUNCATED]"),
             ("think", lambda i, p: (200, {"choices": [{"finish_reason": "stop", "message": {"content": "<think>hmm</think>{}"}}]}), "[BLOCKED_THINKING_IN_CONTENT]"),
+            ("badfinish", lambda i, p: _chat_ok({"items": []}, finish_reason="content_filter"), "[BLOCKED_ENDPOINT_ERROR]"),
             ("badlines", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "q", "lines": "L99"}]}), "[BLOCKED_HALLUCINATED_LINES]"),
+            ("extrakey", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "line1", "severity": "hard_limit", "quote": "line1", "lines": "L1", "file": "evil.md"}]}), "[BLOCKED_SCHEMA_VIOLATION]"),
             ("ungrounded", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "L1", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
             ("fakequote", lambda i, p: _chat_ok({"items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "fabricated voltage claim", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
         ]
@@ -217,6 +219,7 @@ class TestLocalMapReduce(unittest.TestCase):
                     self.assertNotIn("relevant", top_schema["properties"])
                     item_req = top_schema["properties"]["items"]["items"]["required"]
                     self.assertEqual(item_req, ["lines", "quote", "entity", "constraint", "value", "dimension", "severity"])
+                    self.assertNotIn("conflict", top_schema["properties"]["items"]["items"]["properties"]["severity"]["enum"])
                     self.assertTrue(req["messages"][0]["content"].startswith("Extract ALL"))
                     self.assertNotIn("relevant", req["messages"][0]["content"])
                     self.assertNotIn("L<n>|L<a>-L<b>", req["messages"][0]["content"])
@@ -233,32 +236,33 @@ class TestLocalMapReduce(unittest.TestCase):
             doc_b = docs / "b.md"
             doc_c = docs / "c.md"
             a_lines = [f"row{i}" for i in range(1, 13)]
-            a_lines[1] = "spike " + "z" * 480
-            a_lines[5] = "max 3.6"
+            a_lines[1] = "spike 5ns " + "z" * 480
+            a_lines[5] = "max 3.6V"
             a_lines[10] = "32B"
             doc_a.write_text("\n".join(a_lines) + "\n", encoding="utf-8")
-            doc_b.write_text("max 3.3\ninfo note q\n", encoding="utf-8")
+            doc_b.write_text("max 3.3V\ninfo note q\n", encoding="utf-8")
             doc_c.write_text("irrelevant\n", encoding="utf-8")
 
             def handler(idx: int, payload: dict):
                 txt = payload["messages"][1]["content"]
                 if "File: a.md [L1-L8]" in txt:
                     return _chat_ok({"items": [
-                        {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6", "lines": "L6"},
-                        {"dimension": "other", "entity": "CLK", "constraint": "jitter", "value": "5ns", "severity": "anomaly", "quote": "spike " + "z" * 480, "lines": "L2"},
+                        {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6V", "lines": "L6"},
+                        {"dimension": "other", "entity": "CLK", "constraint": "jitter", "value": "5ns", "severity": "anomaly", "quote": "spike 5ns " + "z" * 480, "lines": "L2"},
                     ]})
                 if "File: a.md" in txt:
                     return _chat_ok({"items": [
-                        {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6", "lines": "L6"},
+                        {"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "severity": "hard_limit", "quote": "max 3.6V", "lines": "L6"},
                         {"dimension": "constraint", "entity": "DMA", "constraint": "align", "value": "32B", "severity": "hard_limit", "quote": "32B", "lines": "L11"},
                     ]})
                 if "File: b.md" in txt:
                     return _chat_ok({"items": [
-                        {"dimension": "limit", "entity": "vdd", "constraint": "MAX_V", "value": "3.3V", "severity": "hard_limit", "quote": "max 3.3", "lines": "L1"},
-                        *[{"dimension": "config", "entity": f"P{k}", "constraint": "opt", "value": f"v{k}" * 12, "severity": "info", "quote": "q", "lines": "L2"} for k in range(25)],
+                        {"dimension": "limit", "entity": "vdd", "constraint": "MAX_V", "value": "3.3V", "severity": "hard_limit", "quote": "max 3.3V", "lines": "L1"},
+                        *[{"dimension": "config", "entity": f"P{k}", "constraint": "opt", "value": f"v{k}" * 12, "severity": "info", "quote": "info note", "lines": "L2"} for k in range(25)],
                     ]})
                 return _chat_ok({"items": []})
 
+            # Fix synthetic numeric grounding for P0..P24 before validating
             out = td / "out" / "matrix.md"
             with _MockLLM(["qwen3-8b"], handler) as srv:
                 rc, err = _run_cli([
@@ -477,6 +481,110 @@ class TestLocalMapReduce(unittest.TestCase):
         non_empty = mr._validate_result({"items": [{"lines": "L1", "quote": "VDD 3.3V", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
         self.assertIs(non_empty["relevant"], True)
         self.assertEqual(len(non_empty["items"]), 1)
+
+    def test_e1_shared_exclusive_lock_matrix(self) -> None:
+        import subprocess, time
+        sdir = str(PLUGINS_ROOT / "scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sh.log"
+            def spawn_sh(tag: str) -> subprocess.Popen:
+                code = (
+                    f"import sys, time\nsys.path.insert(0, {sdir!r})\nimport local_map_reduce as mr\n"
+                    f"with mr._gpu_lock(False, True):\n"
+                    f"    open({str(log)!r}, 'a', encoding='utf-8').write('{tag}_IN\\n')\n"
+                    f"    time.sleep(0.35)\n"
+                    f"    open({str(log)!r}, 'a', encoding='utf-8').write('{tag}_OUT\\n')\n"
+                )
+                return subprocess.Popen([sys.executable, "-B", "-c", code])
+            r1, r2 = spawn_sh("R1"), spawn_sh("R2")
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    txt = log.read_text(encoding="utf-8") if log.is_file() else ""
+                    if "R1_IN" in txt and "R2_IN" in txt:
+                        break
+                    time.sleep(0.02)
+                self.assertIn("R1_IN", log.read_text(encoding="utf-8"))
+                self.assertIn("R2_IN", log.read_text(encoding="utf-8"))
+                self.assertFalse("R1_OUT" in log.read_text(encoding="utf-8") and "R2_OUT" in log.read_text(encoding="utf-8"))
+                with mr._gpu_lock(True, False) as got_ex:
+                    self.assertFalse(got_ex)
+                self.assertEqual(r1.wait(timeout=5), 0)
+                self.assertEqual(r2.wait(timeout=5), 0)
+                with mr._gpu_lock(True, False) as got_ex2:
+                    self.assertTrue(got_ex2)
+            finally:
+                for p in (r1, r2):
+                    if p.poll() is None: p.kill(); p.wait(timeout=3)
+
+    def test_e2_cache_file_key_and_corrupt_utf8_heal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            d1, d2 = td / "d1.md", td / "d2.md"
+            d1.write_text("VDD 3.3V\n", encoding="utf-8")
+            d2.write_text("VDD 3.3V\n", encoding="utf-8")
+            cdir, out = td / "c", td / "out.md"
+            with _MockLLM(["qwen3.5-9b"], lambda i, p: _chat_ok({"items": []})) as srv:
+                rc, err = _run_cli(["--inputs", str(d1), str(d2), "--goal", "g", "--model", "qwen3.5-9b", "--endpoint", srv.endpoint, "--cache-dir", str(cdir), "--out", str(out)])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(srv.posts), 2)
+                cf = next(cdir.glob("*.json"))
+                cf.write_bytes(b"\xff\xfe\x00bad")
+                rc, err = _run_cli(["--inputs", str(d1), str(d2), "--goal", "g", "--model", "qwen3.5-9b", "--endpoint", srv.endpoint, "--cache-dir", str(cdir), "--out", str(out)])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(srv.posts), 3)
+
+    def test_e3_grounding_and_severity_merge(self) -> None:
+        win = {"file": "a.md", "start_line": 1, "end_line": 2, "text": "L1: alpha VDD 3.6V\nL2: 数字供电上限3.45V\n"}
+        for bad in (
+            {"lines": "L1", "quote": "a", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "5.0V", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6mV", "dimension": "limit", "severity": "hard_limit"},
+            {"lines": "L1", "quote": "alpha VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "hard_limit", "file": "spoof.md"},
+        ):
+            with self.assertRaises(mr.BlockedError):
+                mr._validate_result({"items": [bad]}, {"limit"}, win)
+        cn_ok = mr._validate_result({"items": [{"lines": "L2", "quote": "数字供电3.45V", "entity": "供电", "constraint": "max_v", "value": "3.45V", "dimension": "limit", "severity": "hard_limit"}]}, {"limit"}, win)
+        self.assertTrue(cn_ok["relevant"])
+        md, deduped = mr._reduce_and_render(1, 2, 2, [
+            {"file": "a.md", "lines": "L1", "quote": "VDD 3.6V", "entity": "VDD", "constraint": "max_v", "value": "3.6V", "dimension": "limit", "severity": "info"},
+            {"file": "a.md", "lines": "L1", "quote": "VDD 3.6V", "entity": "vdd", "constraint": "MAX_V", "value": " 3.6v ", "dimension": "limit", "severity": "hard_limit"},
+        ], "r.jsonl", 6144)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["severity"], "hard_limit")
+        self.assertIn("## 2. Hard Limits & Constraints", md)
+        self.assertNotIn("max_v | 3.6V | a.md", md.split("## 3. Info")[1])
+
+    def test_seal_edge_cases(self) -> None:
+        self.assertEqual(mr._split_lines("a\x0cb\nc\n"), ["a\x0cb", "c"])
+        self.assertEqual(mr._cell("a|b\\|c\\"), r"a\|b\\\|c\\")
+        wins = mr._build_windows([("long.md", "a" * 40 + "\n" + "b" * 40 + "\n")], window_chars=50, window_lines=0, overlap_lines=5)
+        self.assertEqual([(w["start_line"], w["end_line"]) for w in wins], [(1, 1), (2, 2)])
+        with self.assertRaises(mr.BlockedError) as cm_port:
+            mr._http_json("http://127.0.0.1:notaport/v1/models", timeout_s=1.0)
+        self.assertEqual(cm_port.exception.code, "[BLOCKED_ENDPOINT_OFFLINE]")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            empty_f = td / "empty.md"
+            empty_f.write_bytes(b"")
+            rc, err = _run_cli(["--inputs", str(empty_f), "--goal", "g", "--model", "qwen3.5-9b", "--out", str(td / "o.md"), "--cache-dir", str(td / "c")])
+            self.assertEqual(rc, 2)
+            self.assertIn("[BLOCKED_EMPTY_INPUT]", err)
+            good_f = td / "think_doc.md"
+            good_f.write_text("literal <think> tag\n", encoding="utf-8")
+            rc, err = _run_cli(["--inputs", str(good_f), "--goal", "g", "--model", "qwen3.5-9b", "--temperature", "nan", "--out", str(td / "o.md"), "--cache-dir", str(td / "c")])
+            self.assertEqual(rc, 2)
+            self.assertIn("[BLOCKED_INVALID_OVERLAP]", err)
+            with _MockLLM(["qwen3.5-9b"], lambda i, p: _chat_ok({"items": [{"lines": "L1", "quote": "literal <think> tag", "entity": "doc", "constraint": "tag", "value": "<think>", "dimension": "other", "severity": "info"}]})) as srv:
+                rc, err = _run_cli(["--inputs", str(good_f), "--goal", "g", "--model", "qwen3.5-9b", "--endpoint", srv.endpoint, "--out", str(td / "o.md"), "--cache-dir", str(td / "c")])
+                self.assertEqual(rc, 0, err)
+        # Budget cliff check when kept == []
+        infos = [{"file": "a.md", "lines": "L1", "quote": "info", "entity": f"E{i}", "constraint": "c", "value": "x" * 20, "dimension": "config", "severity": "info"} for i in range(5)]
+        base_md, _ = mr._reduce_and_render(1, 1, 1, infos, "r.jsonl", 6144)
+        base_empty = base_md.split("## 3. Info")[0] + "## 3. Info\n> Omitted info: 5/5 rows (see `r.jsonl`)\n\n## 4. Anomalies & Outliers\n_None_\n"
+        md_cliff, _ = mr._reduce_and_render(1, 1, 1, infos, "r.jsonl", len(base_empty.encode("utf-8")))
+        self.assertLessEqual(len(md_cliff.encode("utf-8")), len(base_empty.encode("utf-8")))
+        self.assertIn("Omitted info: 5/5", md_cliff)
 
 
 if __name__ == "__main__":

@@ -208,34 +208,37 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
 
     hits: list[tuple[float, dict]] = []
     mode = "OFFLINE-LEXICAL"
-    force_offline = os.environ.get("SKILL_RECALL_FORCE_OFFLINE") == "1" or _mr_lock_active()
-    model = None if force_offline else sr.detect_embed_model()
-    cached = sr._load_cache(sr.DEFAULT_CACHE_DIR) if model else None
-    if model and cached and cached[0] == model:
-        try:
-            _, _, _, chunks, vecs = cached
-            if user_q and diff_q:
-                vq, vd = sr.embed_texts(
-                    [sr.format_query_for_model(user_q, model), sr.format_query_for_model(diff_q, model)],
-                    model=model, timeout_s=EMBED_TIMEOUT_S,
-                )
-                qv = [0.72 * x + 0.28 * y for x, y in zip(sr._unit_vec(vq), sr._unit_vec(vd))]
-                lex_q = user_q
-            elif diff_q:
-                qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
-                lex_q = diff_q.splitlines()[0]
-            else:
-                qv = sr.embed_texts([sr.format_query_for_model(user_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
-                lex_q = user_q
-            sem_min = cfg["min_score"] if diff_q else cfg["text_only_min_score"]
-            hits = sr.rank_top_k(
-                qv, chunks, vecs, top_k=6, min_score=sem_min, query_text=lex_q,
-                max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
-            )
-            mode = "SEMANTIC"
-        except Exception:
-            hits = []
-            mode = "OFFLINE-LEXICAL"
+    force_offline = os.environ.get("SKILL_RECALL_FORCE_OFFLINE") == "1"
+    if not force_offline:
+        with _try_shared_gpu_lock() as got_lock:
+            if got_lock:
+                model = sr.detect_embed_model()
+                cached = sr._load_cache(sr.DEFAULT_CACHE_DIR) if model else None
+                if model and cached and cached[0] == model:
+                    try:
+                        _, _, _, chunks, vecs = cached
+                        if user_q and diff_q:
+                            vq, vd = sr.embed_texts(
+                                [sr.format_query_for_model(user_q, model), sr.format_query_for_model(diff_q, model)],
+                                model=model, timeout_s=EMBED_TIMEOUT_S,
+                            )
+                            qv = [0.72 * x + 0.28 * y for x, y in zip(sr._unit_vec(vq), sr._unit_vec(vd))]
+                            lex_q = user_q
+                        elif diff_q:
+                            qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
+                            lex_q = diff_q.splitlines()[0]
+                        else:
+                            qv = sr.embed_texts([sr.format_query_for_model(user_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
+                            lex_q = user_q
+                        sem_min = cfg["min_score"] if diff_q else cfg["text_only_min_score"]
+                        hits = sr.rank_top_k(
+                            qv, chunks, vecs, top_k=6, min_score=sem_min, query_text=lex_q,
+                            max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
+                        )
+                        mode = "SEMANTIC"
+                    except Exception:
+                        hits = []
+                        mode = "OFFLINE-LEXICAL"
 
     if mode != "SEMANTIC":
         chunks = sr.load_chunks_offline(sr.PLUGINS_ROOT, sr.DEFAULT_CACHE_DIR)
@@ -265,31 +268,62 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     return msg, emitted_ids
 
 
+def _try_shared_gpu_lock():
+    import contextlib, tempfile
+
+    @contextlib.contextmanager
+    def _cm():
+        fd, locked = None, False
+        try:
+            lock_path = Path(tempfile.gettempdir()) / "agy_local_map_reduce.lock"
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+            except OSError:
+                yield False
+                return
+            if os.name == "nt":
+                import ctypes, ctypes.wintypes as wt, msvcrt
+                class _OV(ctypes.Structure):
+                    _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t), ("Offset", wt.DWORD), ("OffsetHigh", wt.DWORD), ("hEvent", wt.HANDLE)]
+                k = ctypes.WinDLL("kernel32", use_last_error=True)
+                k.LockFileEx.argtypes, k.LockFileEx.restype = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(_OV)], wt.BOOL
+                k.UnlockFileEx.argtypes, k.UnlockFileEx.restype = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(_OV)], wt.BOOL
+                h, ov = wt.HANDLE(msvcrt.get_osfhandle(fd)), _OV()
+                if not k.LockFileEx(h, 0x1, 0, 1, 0, ctypes.byref(ov)):
+                    yield False
+                    return
+                locked = True
+                try:
+                    yield True
+                finally:
+                    if locked:
+                        k.UnlockFileEx(h, 0, 1, 0, ctypes.byref(ov))
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except OSError:
+                    yield False
+                    return
+                locked = True
+                try:
+                    yield True
+                finally:
+                    if locked:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    return _cm()
+
+
 def _mr_lock_active() -> bool:
     try:
-        if os.name == "nt":
-            import ctypes
-            k = ctypes.windll.kernel32
-            k.OpenMutexW.argtypes, k.OpenMutexW.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p
-            k.CloseHandle.argtypes, k.CloseHandle.restype = [ctypes.c_void_p], ctypes.c_int
-            h = k.OpenMutexW(0x00100000, 0, "Local\\agy_local_map_reduce_active")
-            if h:
-                k.CloseHandle(h)
-                return True
-            return False
-        if sys.platform.startswith("linux"):
-            import socket
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            try:
-                s.bind("\0agy_local_map_reduce_active")
-                return False
-            except OSError:
-                return True
-            finally:
-                s.close()
+        with _try_shared_gpu_lock() as ok:
+            return not ok
     except Exception:
-        pass
-    return False
+        return False
 
 
 def process_payload(payload: dict) -> dict:

@@ -12,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 PLUGINS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGINS_ROOT / "scripts"))
@@ -185,7 +186,7 @@ class TestLocalRecallLoop(unittest.TestCase):
                 self.assertTrue(all(re.search(r"(?m)^L\d+: ", t) is None for t in sec_embeds), sec_embeds)
                 self.assertTrue(all("soup and rice" not in p["messages"][1]["content"] for p in srv.chat_payloads[1:]))
             self.assertFalse(hook._mr_lock_active())
-            self.assertIn("phase_c_checked=6 phase_c_recovered=2", stdout)
+            self.assertIn("phase_c_checked=6 phase_c_recovered=1", stdout)
             md = out_p.read_text(encoding="utf-8")
             self.assertIn("VDD", md)
             self.assertIn("4-layer 1.6mm", md)
@@ -262,8 +263,41 @@ class TestLocalRecallLoop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fp = Path(tmp) / "raw.log"
             fp.write_text("\n".join(f"log line {i}" for i in range(1, 46)) + "\n", encoding="utf-8")
-            secs = loop._split_sections([("raw.log", fp)], window_chars=5000)
+            secs = loop._split_sections([(fp.name, fp.read_text(encoding="utf-8"))], window_chars=5000)
             self.assertEqual([(s["start_line"], s["end_line"]) for s in secs], [(1, 20), (21, 40), (41, 45)])
+
+    def test_fences_formfeed_ckeys_embed_validation_and_header(self) -> None:
+        md_txt = "## Sec A\nline\x0cmore\n```python\n# not a heading\nx = 1\n```\n~~~\n## also not heading\n~~~\n## Sec B\ntail\n"
+        secs = loop._split_sections([("f.md", md_txt)], window_chars=5000)
+        self.assertEqual([(s["start_line"], s["end_line"]) for s in secs], [(1, 9), (10, 11)])
+        self.assertTrue(loop._match_tokens("io_voltage") & loop._match_tokens("io"))
+        self.assertTrue(loop._match_tokens("供电上限") & loop._match_tokens("数字IO供电上限"))
+        self.assertFalse(loop._match_tokens("max_voltage") & loop._match_tokens("max_current"))
+        for bad_data in (
+            [{"index": 0, "embedding": [1.0, 0.0]}, {"index": 0, "embedding": [1.0, 0.0]}],
+            [{"index": 0, "embedding": [1.0, 0.0]}, {"index": 1, "embedding": [1.0]}],
+            [{"index": 0, "embedding": [float("nan"), 0.0]}, {"index": 1, "embedding": [1.0, 0.0]}],
+            [{"index": 0, "embedding": [0.0, 0.0]}, {"index": 1, "embedding": [1.0, 0.0]}],
+        ):
+            with mock.patch.object(loop.mr, "_http_json", return_value=(200, json.dumps({"data": bad_data}))):
+                with self.assertRaises(loop.mr.BlockedError) as cm:
+                    loop._embed_batches("http://127.0.0.1:1/v1", "emb", ["a", "b"], 5.0)
+                self.assertEqual(cm.exception.code, "[BLOCKED_EMBED_ERROR]")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            doc = td / "hdr.md"
+            doc.write_text("## Rail\nVDD 3.3V\n", encoding="utf-8")
+            out_p = td / "hdr_out.md"
+            def chat_fn(payload: dict) -> dict:
+                if "Extract ALL specs" in payload["messages"][1]["content"]:
+                    return {"items": [{"lines": "L2", "quote": "VDD 3.3V", "entity": "VDD", "constraint": "max_voltage", "value": "3.3V", "dimension": "limit", "severity": "hard_limit"}]}
+                return {"items": []}
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-9b"], lambda xs: [[1.0, 0.0]] * len(xs), chat_fn) as srv:
+                rc, stdout, err = _run(["--inputs", str(doc), "--goal", "g", "--sub-queries", "voltage", "--model", "qwen3.5-9b", "--embed-model", "qwen3-embed-4b", "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c")])
+                self.assertEqual(rc, 0, err)
+            md = out_p.read_text(encoding="utf-8")
+            self.assertIn("Windows: 2 | Relevant: 1 | Pruned NONE: 1", md)
+            self.assertIn("phase_c_checked=1 phase_c_recovered=1", stdout)
 
 
 if __name__ == "__main__":
