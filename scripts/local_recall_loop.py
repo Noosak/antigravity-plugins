@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}),
         ("--sub-queries", {"required": True}), ("--keys", {"default": ""}), ("--dimensions", {"default": mr.DEFAULT_DIMENSIONS}),
         ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--escalate-model", {"default": ""}),
-        ("--embed-model", {"default": os.environ.get("LOCAL_MR_EMBED_MODEL", "")}), ("--embed-threshold", {"type": float, "default": 0.55}),
+        ("--embed-model", {"default": os.environ.get("LOCAL_MR_EMBED_MODEL", "")}), ("--embed-threshold", {"type": float, "default": 0.45}),
         ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--out", {"required": True}),
         ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}),
         ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}),
@@ -158,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         with mr._mem_lock():
             _preflight_models(a.endpoint, req_models, a.timeout)
             q_texts = [f"Instruct: {INSTRUCT}\nQuery: {q}" for q in sub_qs]
-            s_texts = [f"{s['file']}\n{s['text']}" for s in sections]
+            s_texts = [f"{s['file']}\n" + "\n".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in s["text"].splitlines()) for s in sections]
             vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + s_texts, a.timeout) if sections else []
             q_vecs, s_vecs = vecs[: len(q_texts)], vecs[len(q_texts) :]
             for sec, sv in zip(sections, s_vecs):

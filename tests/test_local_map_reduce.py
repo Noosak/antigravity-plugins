@@ -215,6 +215,7 @@ class TestLocalMapReduce(unittest.TestCase):
                     item_req = req["response_format"]["json_schema"]["schema"]["properties"]["items"]["items"]["required"]
                     self.assertEqual(item_req, ["lines", "quote", "entity", "constraint", "value", "dimension", "severity"])
                     self.assertNotIn("L<n>|L<a>-L<b>", req["messages"][0]["content"])
+                    self.assertNotIn("<=120ch", req["messages"][0]["content"])
                     for field in ("lines", "quote", "entity", "constraint", "value", "dimension", "severity"):
                         self.assertIn(field, req["messages"][0]["content"])
 

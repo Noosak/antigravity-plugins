@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand, fail-fast local 4B-8B Map-Reduce preprocessor (pure stdlib).
+"""On-demand, fail-fast local 9B Map-Reduce preprocessor (pure stdlib).
 
 Stage 1 (Map): isolated per-window strict json_schema extraction (concurrency=1, temp=0).
 Stage 2 (Reduce): deterministic Python conflict/constraint matrix (Primacy/Recency layout).
@@ -178,7 +178,7 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
 
 def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
     hint = f"Canonical constraint keys (use ONLY when semantically matching): {', '.join(keys)}\n" if keys else ""
-    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"lines": "L7 or L7-L9", "quote": "<verbatim<=120ch from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"relevant": false, "items": []}. Be concise in reasoning; decide once and output JSON.'
+    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"lines": "L7 or L7-L9", "quote": "<short verbatim excerpt from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"relevant": false, "items": []}. Be concise in reasoning; decide once and output JSON.'
     user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
     payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
     if presence_penalty != 0.0: payload["presence_penalty"] = presence_penalty
@@ -252,7 +252,7 @@ def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int
     return final_md, records
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-fast local 4B-8B Map-Reduce preprocessor")
+    ap = argparse.ArgumentParser(description="Fail-fast local 9B Map-Reduce preprocessor")
     for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6}), ("--temperature", {"type": float, "default": 0.0}), ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)

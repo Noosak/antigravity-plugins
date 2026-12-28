@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -26,6 +27,7 @@ class _MockServer:
         self.chat_fn = chat_fn
         self.events: list[tuple[str, str, bool]] = []
         self.chat_payloads: list[dict] = []
+        self.embed_inputs: list[str] = []
         self.lock = threading.Lock()
         parent = self
 
@@ -56,6 +58,7 @@ class _MockServer:
                 if self.path == "/v1/embeddings":
                     with parent.lock:
                         parent.events.append(("embed", payload["model"], locked))
+                        parent.embed_inputs.extend(payload["input"])
                     self._reply(200, {"data": [{"index": i, "embedding": v} for i, v in enumerate(parent.embed_fn(payload["input"]))]})
                     return
                 if self.path == "/v1/chat/completions":
@@ -173,6 +176,9 @@ class TestLocalRecallLoop(unittest.TestCase):
                     ("chat", "qwen3.5-9b"),
                     ("chat", "qwen3.5-9b"),
                 ])
+                sec_embeds = [t for t in srv.embed_inputs if not t.startswith("Instruct:")]
+                self.assertTrue(sec_embeds)
+                self.assertTrue(all(re.search(r"(?m)^L\d+: ", t) is None for t in sec_embeds), sec_embeds)
             self.assertFalse(hook._mr_lock_active())
             self.assertIn("phase_c_checked=2 phase_c_recovered=1", stdout)
             md = out_p.read_text(encoding="utf-8")
@@ -180,6 +186,57 @@ class TestLocalRecallLoop(unittest.TestCase):
             self.assertIn("4-layer 1.6mm", md)
             self.assertNotIn("Recall Audit", md)
             self.assertNotIn("mentions stackup", md)
+
+    def test_single_tier_9b_default_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            doc = td / "spec.md"
+            doc.write_text(
+                "## Voltage\nVDD 3.3V\n"
+                "## Stackup\n4-layer FR4 1.6mm\n"
+                "## Lunch\nsoup and rice\n",
+                encoding="utf-8",
+            )
+
+            def embed_fn(texts: list[str]) -> list[list[float]]:
+                out = []
+                for t in texts:
+                    if t.startswith("Instruct:"):
+                        out.append([1.0, 0.0])
+                    elif "VDD 3.3V" in t:
+                        out.append([0.98, 0.199])
+                    elif "4-layer FR4" in t:
+                        out.append([0.47, 0.882666])
+                    else:
+                        out.append([0.26, 0.965609])
+                return out
+
+            def chat_fn(payload: dict) -> dict:
+                txt = payload["messages"][1]["content"]
+                if "Focused extraction" in txt and "4-layer FR4" in txt:
+                    return {"relevant": True, "items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "hard_limit", "quote": "4-layer FR4 1.6mm", "lines": "L4"}]}
+                return {"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L2"}]}
+
+            out_p = td / "report_9b.md"
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-9b"], embed_fn, chat_fn) as srv:
+                rc, stdout, err = _run([
+                    "--inputs", str(doc), "--goal", "extract limits", "--sub-queries", "voltage|stackup",
+                    "--model", "qwen3.5-9b", "--embed-model", "qwen3-embed-4b",
+                    "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c"),
+                ])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual([(e[0], e[1]) for e in srv.events], [
+                    ("models", ""),
+                    ("embed", "qwen3-embed-4b"),
+                    ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
+                ])
+                sec_embeds = [t for t in srv.embed_inputs if not t.startswith("Instruct:")]
+                self.assertTrue(all(re.search(r"(?m)^L\d+: ", t) is None for t in sec_embeds), sec_embeds)
+            self.assertIn("phase_c_checked=1 phase_c_recovered=1", stdout)
+            md = out_p.read_text(encoding="utf-8")
+            self.assertIn("4-layer 1.6mm", md)
+            self.assertNotIn("Recall Audit", md)
 
     def test_plain_text_20_line_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
