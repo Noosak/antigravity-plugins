@@ -188,6 +188,8 @@ class TestLocalMapReduce(unittest.TestCase):
             ("truncated", lambda i, p: _chat_ok({"relevant": False, "items": []}, finish_reason="length"), "[BLOCKED_OUTPUT_TRUNCATED]"),
             ("think", lambda i, p: (200, {"choices": [{"finish_reason": "stop", "message": {"content": "<think>hmm</think>{}"}}]}), "[BLOCKED_THINKING_IN_CONTENT]"),
             ("badlines", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "q", "lines": "L99"}]}), "[BLOCKED_HALLUCINATED_LINES]"),
+            ("ungrounded", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "L1", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
+            ("fakequote", lambda i, p: _chat_ok({"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max", "value": "3.3V", "severity": "hard_limit", "quote": "fabricated voltage claim", "lines": "L1"}]}), "[BLOCKED_UNGROUNDED_QUOTE]"),
         ]
         for name, fn, expected in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
@@ -207,9 +209,13 @@ class TestLocalMapReduce(unittest.TestCase):
                     self.assertEqual(len(srv.posts), 1)
                     req = srv.posts[0]
                     self.assertEqual(req["temperature"], 0)
+                    self.assertNotIn("presence_penalty", req)
                     self.assertEqual(req["response_format"]["type"], "json_schema")
                     self.assertTrue(req["response_format"]["json_schema"]["strict"])
-                    for field in ("dimension", "entity", "constraint", "value", "severity", "quote", "lines"):
+                    item_req = req["response_format"]["json_schema"]["schema"]["properties"]["items"]["items"]["required"]
+                    self.assertEqual(item_req, ["lines", "quote", "entity", "constraint", "value", "dimension", "severity"])
+                    self.assertNotIn("L<n>|L<a>-L<b>", req["messages"][0]["content"])
+                    for field in ("lines", "quote", "entity", "constraint", "value", "dimension", "severity"):
                         self.assertIn(field, req["messages"][0]["content"])
 
     def test_overlap_dedup_reduce_layout_and_budget(self) -> None:
@@ -220,8 +226,12 @@ class TestLocalMapReduce(unittest.TestCase):
             doc_a = docs / "a.md"
             doc_b = docs / "b.md"
             doc_c = docs / "c.md"
-            doc_a.write_text("\n".join(f"row{i}" for i in range(1, 13)) + "\n", encoding="utf-8")
-            doc_b.write_text("vdd 3.3V\ninfo note\n", encoding="utf-8")
+            a_lines = [f"row{i}" for i in range(1, 13)]
+            a_lines[1] = "spike " + "z" * 480
+            a_lines[5] = "max 3.6"
+            a_lines[10] = "32B"
+            doc_a.write_text("\n".join(a_lines) + "\n", encoding="utf-8")
+            doc_b.write_text("max 3.3\ninfo note q\n", encoding="utf-8")
             doc_c.write_text("irrelevant\n", encoding="utf-8")
 
             def handler(idx: int, payload: dict):
@@ -279,6 +289,42 @@ class TestLocalMapReduce(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("[BLOCKED_MATRIX_BUDGET]", err)
             self.assertFalse(out_tiny.exists())
+
+    def test_sampling_flags_and_constraint_adjacent_sort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            f = td / "doc.md"
+            f.write_text("io rail 3.3V\ncn rail 3.45V\nother 12ns\n", encoding="utf-8")
+            cdir = td / "c"
+            out = td / "out.md"
+            items = [
+                {"lines": "L1", "quote": "io rail 3.3V", "entity": "VDD_IO", "constraint": "max_voltage", "value": "3.3V", "dimension": "limit", "severity": "hard_limit"},
+                {"lines": "L2", "quote": "cn rail 3.45V", "entity": "数字IO供电", "constraint": "max_voltage", "value": "3.45V", "dimension": "config", "severity": "hard_limit"},
+                {"lines": "L3", "quote": "other 12ns", "entity": "PLL", "constraint": "aaa_jitter", "value": "12ns", "dimension": "other", "severity": "hard_limit"},
+            ]
+            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"relevant": True, "items": items})) as srv:
+                rc, err = _run_cli([
+                    "--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b",
+                    "--temperature", "0.6", "--presence-penalty", "0.5",
+                    "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(cdir),
+                ])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(srv.posts[0]["temperature"], 0.6)
+                self.assertEqual(srv.posts[0]["presence_penalty"], 0.5)
+                rc, err = _run_cli([
+                    "--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b",
+                    "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(cdir),
+                ])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(srv.posts), 2)
+                self.assertEqual(srv.posts[1]["temperature"], 0.0)
+                self.assertNotIn("presence_penalty", srv.posts[1])
+            md = out.read_text(encoding="utf-8")
+            p_hard = md.index("## 2. Hard Limits & Constraints")
+            p_info = md.index("## 3. Info")
+            hard_body = md[p_hard:p_info]
+            self.assertLess(hard_body.index("aaa_jitter"), hard_body.index("数字IO供电"))
+            self.assertLess(hard_body.index("数字IO供电"), hard_body.index("VDD_IO"))
 
     def test_breakpoint_resume_and_model_cache_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

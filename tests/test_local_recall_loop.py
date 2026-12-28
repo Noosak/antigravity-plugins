@@ -159,9 +159,11 @@ class TestLocalRecallLoop(unittest.TestCase):
                     "--inputs", str(doc), "--goal", "extract limits", "--sub-queries", "voltage|stackup",
                     "--model", "qwen3.5-4b", "--escalate-model", "qwen3.5-9b",
                     "--embed-model", "qwen3-embed-4b", "--embed-threshold", "0.55",
+                    "--temperature", "0.6", "--presence-penalty", "0.5",
                     "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c"),
                 ])
                 self.assertEqual(rc, 0, err)
+                self.assertTrue(all(p["temperature"] == 0.6 and p["presence_penalty"] == 0.5 for p in srv.chat_payloads))
                 self.assertTrue(all(ev[2] for ev in srv.events), srv.events)
                 seq = [(ev[0], ev[1]) for ev in srv.events]
                 self.assertEqual(seq, [

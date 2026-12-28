@@ -11,7 +11,7 @@ import argparse, contextlib, fnmatch, hashlib, http.client, json, os, re, sys, t
 from collections import defaultdict
 from pathlib import Path
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
 DEFAULT_DIMENSIONS = "constraint,limit,interface,error,config,other"
 SEVERITIES = ("conflict", "hard_limit", "anomaly", "info")
@@ -137,24 +137,19 @@ def _build_windows(files: list[tuple[str, Path]], window_chars: int, window_line
     for label, text in decoded:
         numbered = [f"L{i}: {ln}\n" for i, ln in enumerate(text.splitlines(), 1)]
         for i, nline in enumerate(numbered, 1):
-            if len(nline) > window_chars:
-                raise BlockedError("[BLOCKED_OVERSIZED_LINE]", f"{label}:L{i} len={len(nline)} > window_chars={window_chars}")
+            if len(nline) > window_chars: raise BlockedError("[BLOCKED_OVERSIZED_LINE]", f"{label}:L{i} len={len(nline)} > window_chars={window_chars}")
         start = 0
         while start < len(numbered):
             end, cur_chars = start, 0
-            while end < len(numbered) and (window_lines == 0 or end - start < window_lines) and cur_chars + len(numbered[end]) <= window_chars:
-                cur_chars += len(numbered[end])
-                end += 1
+            while end < len(numbered) and (window_lines == 0 or end - start < window_lines) and cur_chars + len(numbered[end]) <= window_chars: cur_chars += len(numbered[end]); end += 1
             windows.append({"file": label, "start_line": start + 1, "end_line": end, "text": "".join(numbered[start:end])})
-            if end >= len(numbered):
-                break
-            if (end - start) - overlap_lines <= 0:
-                raise BlockedError("[BLOCKED_INVALID_OVERLAP]", f"{label}: overlap_lines={overlap_lines} >= window span={end - start}")
+            if end >= len(numbered): break
+            if (end - start) - overlap_lines <= 0: raise BlockedError("[BLOCKED_INVALID_OVERLAP]", f"{label}: overlap_lines={overlap_lines} >= window span={end - start}")
             start += (end - start) - overlap_lines
     return windows
 
 def _json_schema(dimensions: list[str]) -> dict:
-    item_props = {"dimension": {"type": "string", "enum": dimensions}, "entity": {"type": "string", "minLength": 1}, "constraint": {"type": "string", "minLength": 1}, "value": {"type": "string", "minLength": 1}, "severity": {"type": "string", "enum": list(SEVERITIES)}, "quote": {"type": "string", "minLength": 1}, "lines": {"type": "string", "minLength": 1}}
+    item_props = {"lines": {"type": "string", "minLength": 1}, "quote": {"type": "string", "minLength": 1}, "entity": {"type": "string", "minLength": 1}, "constraint": {"type": "string", "minLength": 1}, "value": {"type": "string", "minLength": 1}, "dimension": {"type": "string", "enum": dimensions}, "severity": {"type": "string", "enum": list(SEVERITIES)}}
     item_schema = {"type": "object", "additionalProperties": False, "required": list(item_props), "properties": item_props}
     return {"type": "object", "additionalProperties": False, "required": ["relevant", "items"], "properties": {"relevant": {"type": "boolean"}, "items": {"type": "array", "items": item_schema}}}
 
@@ -171,15 +166,22 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
         if it["dimension"] not in dimensions or it["severity"] not in SEVERITIES:
             raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: invalid dimension/severity enum")
         m = _LINES_RE.match(it["lines"].strip())
-        if not m or not (win["start_line"] <= int(m.group(1)) <= int(m.group(2) or m.group(1)) <= win["end_line"]):
+        l1, l2 = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (-1, -1)
+        if not m or not (win["start_line"] <= l1 <= l2 <= win["end_line"]):
             raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
+        span = " ".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in win["text"].splitlines()[l1 - win["start_line"] : l2 - win["start_line"] + 1])
+        nq, ns = _norm(it["quote"]), _norm(span)
+        toks = re.findall(r"[a-z0-9_.+-]{2,}|[\u4e00-\u9fff]{2,}", nq)
+        if nq not in ns and (not toks or sum(1 for t in toks if t in ns) / len(toks) < 0.6):
+            raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote not grounded in {it['lines']}")
     return {"relevant": relevant, "items": items}
 
-def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False) -> dict:
-    hint = f"Canonical constraint keys (prefer when matching): {', '.join(keys)}\n" if keys else ""
-    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"dimension": "<from Dimensions>", "entity": "<subject>", "constraint": "<key>", "value": "<exact value>", "severity": "conflict|hard_limit|anomaly|info", "quote": "<verbatim<=120ch>", "lines": "L<n>|L<a>-L<b>"}]}. If nothing matches, return {"relevant": false, "items": []}. Keep reasoning minimal or skip it.'
+def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
+    hint = f"Canonical constraint keys (use ONLY when semantically matching): {', '.join(keys)}\n" if keys else ""
+    sys_msg = 'Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return ONLY strict JSON matching: {"relevant": bool, "items": [{"lines": "L7 or L7-L9", "quote": "<verbatim<=120ch from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"relevant": false, "items": []}. Be concise in reasoning; decide once and output JSON.'
     user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
-    payload = {"model": model, "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
+    payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
+    if presence_penalty != 0.0: payload["presence_penalty"] = presence_penalty
     if no_think: payload["chat_template_kwargs"] = {"enable_thinking": False}
     status, body = _http_json(f"{endpoint.rstrip('/')}/chat/completions", payload=payload, timeout_s=timeout_s)
     ctx = f"{win['file']}:L{win['start_line']}-L{win['end_line']}"
@@ -220,7 +222,7 @@ def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int
     hard_groups: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
     for r in non_conflicts:
         if r["severity"] in ("conflict", "hard_limit"):
-            hard_groups[(r["dimension"], _norm(r["entity"]), _norm(r["constraint"]), r["value"].strip())].append(r)
+            hard_groups[(_norm(r["constraint"]), r["dimension"], _norm(r["entity"]), r["value"].strip())].append(r)
     info_rows = [r for r in non_conflicts if r["severity"] == "info"]
     anomaly_rows = [r for r in non_conflicts if r["severity"] == "anomaly"]
     tbl = lambda hdr, rows: ["| " + " | ".join(hdr) + " |", "|" + "|".join(["---"] * len(hdr)) + "|", *rows] if rows else ["_None_"]
@@ -251,13 +253,13 @@ def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fail-fast local 4B-8B Map-Reduce preprocessor")
-    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6}), ("--no-think", {"action": "store_true"})):
+    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6}), ("--temperature", {"type": float, "default": 0.0}), ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     try:
         _validate_model_arg(a.model)
-        if a.window_chars <= 0 or a.window_lines < 0 or a.max_tokens <= 0 or a.timeout <= 0 or a.max_matrix_kb <= 0:
-            raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget arguments must be positive")
+        if a.window_chars <= 0 or a.window_lines < 0 or a.max_tokens <= 0 or a.timeout <= 0 or a.max_matrix_kb <= 0 or not (0.0 <= a.temperature <= 2.0) or not (-2.0 <= a.presence_penalty <= 2.0):
+            raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget/sampling arguments invalid")
         dims = list(dict.fromkeys(x.strip() for x in a.dimensions.split(",") if x.strip()))
         if not dims: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "empty --dimensions")
         keys = list(dict.fromkeys(x.strip() for x in a.keys.split(",") if x.strip()))
@@ -267,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         preflight_done, relevant_count, raw_records = False, 0, []
         with contextlib.ExitStack() as stack:
             for win in windows:
-                cpath = cache_dir / f"{_sha256(json.dumps([CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), goal_h, dims_h, keys_h, _sha256(win['text'])], separators=(',', ':')))}.json"
+                cpath = cache_dir / f"{_sha256(json.dumps([CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, _sha256(win['text'])], separators=(',', ':')))}.json"
                 result = None
                 if cpath.is_file():
                     try: result = _validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win)
@@ -277,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
                         stack.enter_context(_mem_lock())
                         _preflight_model(a.endpoint, a.model, a.timeout)
                         preflight_done = True
-                    result = _call_map(a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think)
+                    result = _call_map(a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                     _atomic_write(cpath, json.dumps(result, ensure_ascii=False) + "\n")
                 if result["relevant"]:
                     relevant_count += 1

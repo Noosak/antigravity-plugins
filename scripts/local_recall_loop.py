@@ -103,14 +103,14 @@ def _is_covered(raw_records: list[dict], sec: dict) -> bool:
     return False
 
 
-def _cached_map(cache_dir: Path, ckey_parts: list, endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool) -> dict:
+def _cached_map(cache_dir: Path, ckey_parts: list, endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
     cpath = cache_dir / f"{mr._sha256(json.dumps(ckey_parts, separators=(',', ':')))}.json"
     if cpath.is_file():
         try:
             return mr._validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win)
         except (OSError, json.JSONDecodeError, mr.BlockedError):
             pass
-    res = mr._call_map(endpoint, model, goal, dims, keys, win, max_tokens, timeout_s, no_think)
+    res = mr._call_map(endpoint, model, goal, dims, keys, win, max_tokens, timeout_s, no_think, temperature, presence_penalty)
     mr._atomic_write(cpath, json.dumps(res, ensure_ascii=False) + "\n")
     return res
 
@@ -126,7 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}),
         ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}),
         ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}),
-        ("--max-matrix-kb", {"type": int, "default": 6}), ("--no-think", {"action": "store_true"}),
+        ("--max-matrix-kb", {"type": int, "default": 6}), ("--temperature", {"type": float, "default": 0.0}),
+        ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"}),
     ):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
@@ -141,8 +142,8 @@ def main(argv: list[str] | None = None) -> int:
         sub_qs = list(dict.fromkeys(x.strip() for x in a.sub_queries.split("|") if x.strip()))
         if not sub_qs:
             raise mr.BlockedError("[BLOCKED_SUBQUERIES_REQUIRED]", "provide at least one '|'-separated query in --sub-queries")
-        if a.window_chars <= 0 or a.window_lines < 0 or a.max_tokens <= 0 or a.timeout <= 0 or a.max_matrix_kb <= 0 or not (0.0 < a.embed_threshold <= 1.0):
-            raise mr.BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget/threshold arguments invalid")
+        if a.window_chars <= 0 or a.window_lines < 0 or a.max_tokens <= 0 or a.timeout <= 0 or a.max_matrix_kb <= 0 or not (0.0 < a.embed_threshold <= 1.0) or not (0.0 <= a.temperature <= 2.0) or not (-2.0 <= a.presence_penalty <= 2.0):
+            raise mr.BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget/threshold/sampling arguments invalid")
         dims = list(dict.fromkeys(x.strip() for x in a.dimensions.split(",") if x.strip()))
         if not dims:
             raise mr.BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "empty --dimensions")
@@ -164,8 +165,8 @@ def main(argv: list[str] | None = None) -> int:
                 best_sim, best_q = max((_cos(qv, sv), q) for qv, q in zip(q_vecs, sub_qs))
                 sec["best_sim"], sec["best_q"] = best_sim, best_q
             for win in windows:
-                ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), goal_h, dims_h, keys_h, mr._sha256(win["text"])]
-                res = _cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think)
+                ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, mr._sha256(win["text"])]
+                res = _cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
                     relevant_count += 1
                     raw_records.extend({"file": win["file"], **it} for it in res["items"])
@@ -174,8 +175,8 @@ def main(argv: list[str] | None = None) -> int:
             for sec in gaps:
                 checked += 1
                 f_goal = f"Focused extraction for: {sec['best_q']} (context: {a.goal})"
-                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), mr._sha256(f_goal), dims_h, keys_h, mr._sha256(sec["text"])]
-                res = _cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, keys, sec, a.max_tokens, a.timeout, a.no_think)
+                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), dims_h, keys_h, mr._sha256(sec["text"])]
+                res = _cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, keys, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
                     recovered += len(res["items"])
                     raw_records.extend({"file": sec["file"], **it} for it in res["items"])
