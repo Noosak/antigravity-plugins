@@ -13,6 +13,7 @@ from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
+import local_map_reduce as mr  # noqa: E402
 import skill_recall as sr  # noqa: E402
 import skill_recall_hook as hook  # noqa: E402
 
@@ -248,6 +249,19 @@ class TestSkillRecallHook(unittest.TestCase):
                 self.assertEqual(out2, {})
                 out3 = hook.process_payload({**base, "initialNumSteps": 2})  # compaction reset (2 < 10)
                 self.assertIn("[Design Core]", out3["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_mr_lock_forces_offline_lexical(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = {"conversationId": "c_mr_lock", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
+            with (
+                mr._mem_lock(),
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not call LM Studio while map-reduce lock is held")),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload(p)
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("OFFLINE-LEXICAL", msg)
+            self.assertIn("debug-probe-protocols:L18", msg)
 
 
 if __name__ == "__main__":

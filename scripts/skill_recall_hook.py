@@ -208,7 +208,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
 
     hits: list[tuple[float, dict]] = []
     mode = "OFFLINE-LEXICAL"
-    force_offline = os.environ.get("SKILL_RECALL_FORCE_OFFLINE") == "1"
+    force_offline = os.environ.get("SKILL_RECALL_FORCE_OFFLINE") == "1" or _mr_lock_active()
     model = None if force_offline else sr.detect_embed_model()
     cached = sr._load_cache(sr.DEFAULT_CACHE_DIR) if model else None
     if model and cached and cached[0] == model:
@@ -263,6 +263,33 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     emitted_ids = list(dc_ids) + [c["source"].split(":L", 1)[0] for _, c in fresh][: max(0, len(pit_msg.splitlines()) - 1)]
     msg = f"{dc_block}\n{pit_msg}" if (dc_block and pit_msg) else (dc_block or pit_msg)
     return msg, emitted_ids
+
+
+def _mr_lock_active() -> bool:
+    try:
+        if os.name == "nt":
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.OpenMutexW.argtypes, k.OpenMutexW.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p
+            k.CloseHandle.argtypes, k.CloseHandle.restype = [ctypes.c_void_p], ctypes.c_int
+            h = k.OpenMutexW(0x00100000, 0, "Local\\agy_local_map_reduce_active")
+            if h:
+                k.CloseHandle(h)
+                return True
+            return False
+        if sys.platform.startswith("linux"):
+            import socket
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                s.bind("\0agy_local_map_reduce_active")
+                return False
+            except OSError:
+                return True
+            finally:
+                s.close()
+    except Exception:
+        pass
+    return False
 
 
 def process_payload(payload: dict) -> dict:

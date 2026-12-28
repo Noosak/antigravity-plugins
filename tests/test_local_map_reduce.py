@@ -20,6 +20,7 @@ sys.path.insert(0, str(PLUGINS_ROOT / "scripts"))
 
 import local_map_reduce as mr  # noqa: E402
 import skill_recall as sr  # noqa: E402
+import skill_recall_hook as hook  # noqa: E402
 
 
 class _MockLLM:
@@ -319,6 +320,29 @@ class TestLocalMapReduce(unittest.TestCase):
                 ])
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(len(srv3.posts), 2)
+
+    def test_mem_lock_and_no_think_flag(self) -> None:
+        self.assertFalse(hook._mr_lock_active())
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cdir = td / "cache"
+            cdir.mkdir()
+            with mr._mem_lock():
+                self.assertTrue(hook._mr_lock_active())
+                self.assertEqual(list(cdir.iterdir()), [])
+            self.assertFalse(hook._mr_lock_active())
+            f = td / "doc.md"
+            f.write_text("alpha\n", encoding="utf-8")
+            out = td / "out.md"
+            with _MockLLM(["qwen3.5-4b"], lambda i, p: _chat_ok({"relevant": False, "items": []})) as srv:
+                rc, err = _run_cli(["--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b", "--no-think", "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(cdir)])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(srv.posts[0].get("chat_template_kwargs"), {"enable_thinking": False})
+                rc, err = _run_cli(["--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b", "--endpoint", srv.endpoint, "--out", str(out), "--cache-dir", str(cdir)])
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(srv.posts), 2)
+                self.assertNotIn("chat_template_kwargs", srv.posts[1])
+            self.assertFalse(hook._mr_lock_active())
 
     def test_https_dispatch(self) -> None:
         fake_resp = mock.Mock(status=200)

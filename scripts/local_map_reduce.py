@@ -7,7 +7,7 @@ Zero automatic downgrade: any model, schema, thinking, line, or budget failure e
 """
 from __future__ import annotations
 
-import argparse, fnmatch, hashlib, http.client, json, os, re, sys, tempfile, urllib.parse
+import argparse, contextlib, fnmatch, hashlib, http.client, json, os, re, sys, tempfile, urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
@@ -15,73 +15,72 @@ CACHE_SCHEMA_VERSION = 1
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
 DEFAULT_DIMENSIONS = "constraint,limit,interface,error,config,other"
 SEVERITIES = ("conflict", "hard_limit", "anomaly", "info")
-_INVALID_MODEL_RE = re.compile(r"(?i)(embed|rerank)")
-_LINES_RE = re.compile(r"^L(\d+)(?:-L(\d+))?$")
+_INVALID_MODEL_RE, _LINES_RE = re.compile(r"(?i)(embed|rerank)"), re.compile(r"^L(\d+)(?:-L(\d+))?$")
+LOCK_NAME = "Local\\agy_local_map_reduce_active"
 
 class BlockedError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
         self.code, self.message = code, message
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip().lower())
-
-def _cell(text: str) -> str:
-    return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+def _sha256(text: str) -> str: return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _norm(text: str) -> str: return re.sub(r"\s+", " ", text.strip().lower())
+def _cell(text: str) -> str: return text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+@contextlib.contextmanager
+def _mem_lock():
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.CreateMutexW.argtypes, k.CreateMutexW.restype = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p
+        k.CloseHandle.argtypes, k.CloseHandle.restype = [ctypes.c_void_p], ctypes.c_int
+        h = k.CreateMutexW(None, 0, LOCK_NAME)
+        try: yield
+        finally:
+            if h: k.CloseHandle(h)
+    elif sys.platform.startswith("linux"):
+        import socket
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            try: s.bind("\0" + LOCK_NAME.split("\\")[-1])
+            except OSError: pass
+            yield
+        finally: s.close()
+    else: yield
 
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(text)
         os.replace(tmp_name, path)
-    except Exception:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+    except Exception: Path(tmp_name).unlink(missing_ok=True); raise
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 120.0) -> tuple[int, str]:
     u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"invalid endpoint URL: {url}")
-    conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-    conn = conn_cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
+    if u.scheme not in ("http", "https") or not u.hostname: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"invalid endpoint URL: {url}")
+    conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout_s)
     target = (u.path or "/") + (f"?{u.query}" if u.query else "")
     try:
-        if payload is None:
-            conn.request("GET", target)
-        else:
-            conn.request("POST", target, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"})
+        if payload is None: conn.request("GET", target)
+        else: conn.request("POST", target, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         return resp.status, resp.read().decode("utf-8", errors="replace")
-    except (OSError, http.client.HTTPException, TimeoutError) as exc:
-        raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"{url}: {exc}") from exc
-    finally:
-        conn.close()
+    except (OSError, http.client.HTTPException, TimeoutError) as exc: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"{url}: {exc}") from exc
+    finally: conn.close()
 
 def _validate_model_arg(model: str) -> None:
-    if not model.strip():
-        raise BlockedError("[BLOCKED_MODEL_REQUIRED]", "explicit --model (or LOCAL_MR_MODEL) is required")
-    if _INVALID_MODEL_RE.search(model):
-        raise BlockedError("[BLOCKED_INVALID_CHAT_MODEL]", f"refusing embedding/rerank model '{model}'")
+    if not model.strip(): raise BlockedError("[BLOCKED_MODEL_REQUIRED]", "explicit --model (or LOCAL_MR_MODEL) is required")
+    if _INVALID_MODEL_RE.search(model): raise BlockedError("[BLOCKED_INVALID_CHAT_MODEL]", f"refusing embedding/rerank model '{model}'")
 
 def _preflight_model(endpoint: str, model: str, timeout_s: float) -> None:
     status, body = _http_json(f"{endpoint.rstrip('/')}/models", payload=None, timeout_s=min(timeout_s, 10.0))
-    if status != 200:
-        raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"GET /models returned HTTP {status}")
-    try:
-        data = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"GET /models invalid JSON: {exc}") from exc
+    if status != 200: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"GET /models returned HTTP {status}")
+    try: data = json.loads(body)
+    except json.JSONDecodeError as exc: raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", f"GET /models invalid JSON: {exc}") from exc
     items = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", "GET /models missing 'data' list")
+    if not isinstance(items, list): raise BlockedError("[BLOCKED_ENDPOINT_OFFLINE]", "GET /models missing 'data' list")
     ids = [str(m["id"]) for m in items if isinstance(m, dict) and m.get("id")]
-    if model not in ids:
-        raise BlockedError("[BLOCKED_MODEL_NOT_FOUND]", f"'{model}' not in /models (available: {', '.join(ids) or '<none>'})")
+    if model not in ids: raise BlockedError("[BLOCKED_MODEL_NOT_FOUND]", f"'{model}' not in /models (available: {', '.join(ids) or '<none>'})")
 
 def _collect_files(inputs: list[str], patterns: list[str]) -> list[tuple[str, Path]]:
     found: list[Path] = []
@@ -165,18 +164,17 @@ def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
             raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
     return {"relevant": relevant, "items": items}
 
-def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float) -> dict:
+def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False) -> dict:
     hint = f"Canonical constraint keys (prefer when matching): {', '.join(keys)}\n" if keys else ""
     sys_msg = "Extract ONLY verbatim-grounded facts matching the goal from the numbered window. Return strict JSON matching the schema. If nothing matches, return {\"relevant\": false, \"items\": []}. Copy line bounds as L<n> or L<a>-L<b> strictly within the provided window."
     user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
     payload = {"model": model, "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
+    if no_think: payload["chat_template_kwargs"] = {"enable_thinking": False}
     status, body = _http_json(f"{endpoint.rstrip('/')}/chat/completions", payload=payload, timeout_s=timeout_s)
     ctx = f"{win['file']}:L{win['start_line']}-L{win['end_line']}"
     if status in (400, 422):
-        try:
-            err = json.loads(body).get("error")
-        except (ValueError, AttributeError):
-            err = None
+        try: err = json.loads(body).get("error")
+        except (ValueError, AttributeError): err = None
         detail = str(err.get("message") or body) if isinstance(err, dict) else body
         low = detail.lower()
         if (isinstance(err, dict) and err.get("param") == "model") or "failed to load model" in low or "load model" in low:
@@ -184,26 +182,17 @@ def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[
         if any(tok in low for tok in ("response_format", "json_schema", "schema", "grammar")):
             raise BlockedError("[BLOCKED_SCHEMA_UNSUPPORTED]", f"{ctx}: HTTP {status} (rejected json_schema; try another model/8B): {detail[:300]}")
         raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {detail[:300]}")
-    if status != 200:
-        raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {body[:200]}")
-    try:
-        resp = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: invalid outer JSON: {exc}") from exc
+    if status != 200: raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: HTTP {status}: {body[:200]}")
+    try: resp = json.loads(body)
+    except json.JSONDecodeError as exc: raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: invalid outer JSON: {exc}") from exc
     choices = resp.get("choices") if isinstance(resp, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: response missing choices[0]")
-    if choices[0].get("finish_reason") == "length":
-        raise BlockedError("[BLOCKED_OUTPUT_TRUNCATED]", f"{ctx}: finish_reason=length (raise --max-tokens or disable thinking)")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict): raise BlockedError("[BLOCKED_ENDPOINT_ERROR]", f"{ctx}: response missing choices[0]")
+    if choices[0].get("finish_reason") == "length": raise BlockedError("[BLOCKED_OUTPUT_TRUNCATED]", f"{ctx}: finish_reason=length (raise --max-tokens or disable thinking)")
     content = choices[0].get("message", {}).get("content") if isinstance(choices[0].get("message"), dict) else None
-    if not isinstance(content, str):
-        raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: message.content is not a string")
-    if "<think>" in content or "</think>" in content:
-        raise BlockedError("[BLOCKED_THINKING_IN_CONTENT]", f"{ctx}: <think> tag leaked into content (disable thinking or switch model)")
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: invalid content JSON: {exc}") from exc
+    if not isinstance(content, str): raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: message.content is not a string")
+    if "<think>" in content or "</think>" in content: raise BlockedError("[BLOCKED_THINKING_IN_CONTENT]", f"{ctx}: <think> tag leaked into content (disable thinking or switch model)")
+    try: parsed = json.loads(content)
+    except json.JSONDecodeError as exc: raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: invalid content JSON: {exc}") from exc
     return _validate_result(parsed, set(dims), win)
 
 def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int, raw_records: list[dict], raw_jsonl_name: str, max_bytes: int) -> tuple[str, list[dict]]:
@@ -251,7 +240,7 @@ def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fail-fast local 4B-8B Map-Reduce preprocessor")
-    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6})):
+    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6}), ("--no-think", {"action": "store_true"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     try:
@@ -259,30 +248,29 @@ def main(argv: list[str] | None = None) -> int:
         if a.window_chars <= 0 or a.window_lines < 0 or a.max_tokens <= 0 or a.timeout <= 0 or a.max_matrix_kb <= 0:
             raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget arguments must be positive")
         dims = list(dict.fromkeys(x.strip() for x in a.dimensions.split(",") if x.strip()))
-        if not dims:
-            raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "empty --dimensions")
+        if not dims: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "empty --dimensions")
         keys = list(dict.fromkeys(x.strip() for x in a.keys.split(",") if x.strip()))
         files = _collect_files(a.inputs, [x.strip() for x in a.glob.split(",") if x.strip()])
         windows = _build_windows(files, a.window_chars, a.window_lines, a.overlap_lines)
         cache_dir, goal_h, dims_h, keys_h = Path(a.cache_dir), _sha256(a.goal), _sha256(",".join(dims)), _sha256(",".join(keys))
         preflight_done, relevant_count, raw_records = False, 0, []
-        for win in windows:
-            cpath = cache_dir / f"{_sha256(json.dumps([CACHE_SCHEMA_VERSION, a.model, goal_h, dims_h, keys_h, _sha256(win['text'])], separators=(',', ':')))}.json"
-            result = None
-            if cpath.is_file():
-                try:
-                    result = _validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win)
-                except (OSError, json.JSONDecodeError, BlockedError):
-                    result = None
-            if result is None:
-                if not preflight_done:
-                    _preflight_model(a.endpoint, a.model, a.timeout)
-                    preflight_done = True
-                result = _call_map(a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout)
-                _atomic_write(cpath, json.dumps(result, ensure_ascii=False) + "\n")
-            if result["relevant"]:
-                relevant_count += 1
-                raw_records.extend({"file": win["file"], **it} for it in result["items"])
+        with contextlib.ExitStack() as stack:
+            for win in windows:
+                cpath = cache_dir / f"{_sha256(json.dumps([CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), goal_h, dims_h, keys_h, _sha256(win['text'])], separators=(',', ':')))}.json"
+                result = None
+                if cpath.is_file():
+                    try: result = _validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win)
+                    except (OSError, json.JSONDecodeError, BlockedError): result = None
+                if result is None:
+                    if not preflight_done:
+                        stack.enter_context(_mem_lock())
+                        _preflight_model(a.endpoint, a.model, a.timeout)
+                        preflight_done = True
+                    result = _call_map(a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think)
+                    _atomic_write(cpath, json.dumps(result, ensure_ascii=False) + "\n")
+                if result["relevant"]:
+                    relevant_count += 1
+                    raw_records.extend({"file": win["file"], **it} for it in result["items"])
         out_path, raw_path = Path(a.out), Path(f"{a.out}.raw.jsonl")
         md, deduped = _reduce_and_render(len(files), len(windows), relevant_count, raw_records, raw_path.name, a.max_matrix_kb * 1024)
         _atomic_write(raw_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in deduped))
