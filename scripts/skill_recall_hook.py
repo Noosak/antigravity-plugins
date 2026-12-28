@@ -63,66 +63,35 @@ def _discover_repos(cwd: Path) -> list[Path]:
     return repos
 
 
-def _has_tracked_diff(repo: Path) -> bool:
-    import subprocess
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    r = subprocess.run(
-        ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env,
-    )
-    return r.returncode == 0 and bool(r.stdout.strip())
-
-
-def _resolve_skill_paths(plugins_root: Path) -> dict[str, tuple[str, Path]]:
-    found: dict[str, tuple[str, Path]] = {}
-    if not plugins_root.is_dir():
-        return found
-    for child in sorted(plugins_root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        pj = child / "plugin.json"
-        if pj.is_file():
-            try:
-                if json.loads(pj.read_text(encoding="utf-8")).get("disabled", False):
-                    continue
-            except Exception:
-                pass
-        for smd in sorted(child.glob("skills/*/SKILL.md")):
-            found.setdefault(smd.parent.name, (f"{child.name}/{smd.parent.name}", smd))
-    return found
-
-
-def _match_design_core(user_q: str, design_core_cfg: dict[str, set[str]], plugins_root: Path) -> list[tuple[str, str, Path]]:
-    if not user_q or not design_core_cfg:
-        return []
-    import re
-    q_low = user_q.lower()
-    ascii_toks = set(re.findall(r"[a-z0-9_]{2,}", q_low))
-    skill_paths = _resolve_skill_paths(plugins_root)
-    ranked: list[tuple[int, str, str, Path]] = []
-    for skill_name, signals in design_core_cfg.items():
-        if skill_name not in skill_paths:
-            continue
-        hits = sum(1 for s in signals if (s in ascii_toks if s.isascii() else s in q_low))
-        if hits >= 2:
-            skill_id, smd = skill_paths[skill_name]
-            ranked.append((hits, skill_name, skill_id, smd))
-    ranked.sort(key=lambda x: (-x[0], x[1]))
-    return [(sid, sname, path) for _, sname, sid, path in ranked[:2]]
-
-
-def _format_design_core(cards: list[tuple[str, str, Path]], max_bytes: int = MAX_MSG_BYTES) -> str:
-    header = "[Design Core] Read full blueprint before designing:\n"
-    lines: list[str] = []
-    used = len(header.encode("utf-8"))
-    for skill_id, _, path in cards:
-        line = f"- {skill_id}: {path.as_posix()}\n"
-        lb = len(line.encode("utf-8"))
-        if used + lb > max_bytes:
+def _load_design_anchor(payload: dict, max_bytes: int = 220) -> str:
+    art = str(payload.get("artifactDirectoryPath") or "").strip()
+    if not art:
+        return ""
+    p = Path(art) / "scratch" / ".task_anchor.md"
+    if not p.is_file():
+        return ""
+    try:
+        lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except Exception:
+        return ""
+    if not lines:
+        return ""
+    header = "[Design Anchor]\n"
+    out, used = [], len(header.encode("utf-8"))
+    for ln in lines[:4]:
+        entry = f"{ln}\n"
+        eb = len(entry.encode("utf-8"))
+        if used + eb > max_bytes:
+            rem = max_bytes - used - 4
+            if rem >= 16:
+                s = ln[: min(len(ln), rem)]
+                while s and len(s.encode("utf-8")) > rem:
+                    s = s[:-1]
+                out.append(s.rstrip() + "...\n")
             break
-        lines.append(line)
-        used += lb
-    return (header + "".join(lines)).rstrip() if lines else ""
+        out.append(entry)
+        used += eb
+    return (header + "".join(out)).rstrip() if out else ""
 
 
 def _format_message(mode: str, hits: list[tuple[float, dict]], max_bytes: int = MAX_MSG_BYTES, max_items: int = 3) -> str:
@@ -155,12 +124,13 @@ def _format_message(mode: str, hits: list[tuple[float, dict]], max_bytes: int = 
     return (header + "".join(lines)).rstrip() if lines else ""
 
 
-def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, int], step: int) -> tuple[str, list[str]]:
+def _run_recall(payload: dict, user_q: str, compacted: bool, drift_due: bool, skills: dict[str, int], step: int) -> tuple[str, list[str]]:
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     import skill_recall as sr  # lazy import: skipped on fast-exit turns
 
+    anchor_block = _load_design_anchor(payload) if (compacted or drift_due) else ""
     cfg = sr.load_recall_config(sr.PLUGINS_ROOT)
     raw_cwd = str(payload.get("cwd") or "").strip()
     if not raw_cwd:
@@ -171,7 +141,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     dirty_diffs: list[str] = []
     dirty_repos: list[Path] = []
     for r in repos:
-        if not _has_tracked_diff(r):
+        if not sr.has_git_diff(r):
             continue
         d = sr.read_git_diff_raw(r)
         if d:
@@ -180,25 +150,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
     diff_raw = "\n".join(dirty_diffs)
     diff_q = sr.filter_diff_text(diff_raw, max_chars=3000) if diff_raw else ""
     if not user_q and not diff_q:
-        return "", []
-
-    # Track 1: design-core card-level bilingual blueprint routing (works identically online & offline)
-    matched_cards = _match_design_core(user_q, cfg["design_core"], sr.PLUGINS_ROOT) if user_q else []
-    fresh_cards = [
-        card for card in matched_cards
-        if compacted or card[0] not in skills or (step - skills[card[0]]) >= SKILL_DEDUP_STEPS
-    ]
-    if matched_cards and not diff_q:
-        if not fresh_cards:
-            return "", []
-        dc_msg = _format_design_core(fresh_cards)
-        if dc_msg:
-            emitted_dc = [sk for sk, _, _ in fresh_cards][: len(dc_msg.splitlines()) - 1]
-            return dc_msg, emitted_dc
-        return "", []
-
-    dc_block = _format_design_core(fresh_cards[:1]) if fresh_cards else ""
-    dc_ids = {sk for sk, _, _ in fresh_cards[:1]} if dc_block else set()
+        return anchor_block, []
 
     fp_repos = dirty_repos if dirty_repos else repos
     fps: set[str] = set()
@@ -208,8 +160,10 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
 
     hits: list[tuple[float, dict]] = []
     mode = "OFFLINE-LEXICAL"
+    # Local 4B embedding is strictly optional and ONLY invoked when real git diff exists
+    # (branch merge-base cumulative diff or dirty working tree) so clean chats never wake GPU.
     force_offline = os.environ.get("SKILL_RECALL_FORCE_OFFLINE") == "1"
-    if not force_offline:
+    if diff_q and not force_offline:
         with _try_shared_gpu_lock() as got_lock:
             if got_lock:
                 model = sr.detect_embed_model()
@@ -217,22 +171,18 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
                 if model and cached and cached[0] == model:
                     try:
                         _, _, _, chunks, vecs = cached
-                        if user_q and diff_q:
+                        if user_q:
                             vq, vd = sr.embed_texts(
                                 [sr.format_query_for_model(user_q, model), sr.format_query_for_model(diff_q, model)],
                                 model=model, timeout_s=EMBED_TIMEOUT_S,
                             )
                             qv = [0.72 * x + 0.28 * y for x, y in zip(sr._unit_vec(vq), sr._unit_vec(vd))]
                             lex_q = user_q
-                        elif diff_q:
+                        else:
                             qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
                             lex_q = diff_q.splitlines()[0]
-                        else:
-                            qv = sr.embed_texts([sr.format_query_for_model(user_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
-                            lex_q = user_q
-                        sem_min = cfg["min_score"] if diff_q else cfg["text_only_min_score"]
                         hits = sr.rank_top_k(
-                            qv, chunks, vecs, top_k=6, min_score=sem_min, query_text=lex_q,
+                            qv, chunks, vecs, top_k=6, min_score=cfg["min_score"], query_text=lex_q,
                             max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
                         )
                         mode = "SEMANTIC"
@@ -248,23 +198,23 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, skills: dict[str, i
             allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
         )
 
-    max_pitfalls = 2 if dc_block else 3
+    max_pitfalls = 2 if anchor_block else 3
     fresh: list[tuple[float, dict]] = []
     for item in hits:
         sk = item[1]["source"].split(":L", 1)[0]
-        if (not diff_q and sk.split("/", 1)[-1] in cfg["design_core"]) or sk in dc_ids or (not compacted and sk in skills and (step - skills[sk]) < SKILL_DEDUP_STEPS):
+        if not compacted and sk in skills and (step - skills[sk]) < SKILL_DEDUP_STEPS:
             continue
         fresh.append(item)
         if len(fresh) >= max_pitfalls:
             break
-    if not dc_block and not fresh:
+    if not anchor_block and not fresh:
         return "", []
-    if dc_block and not fresh:
-        return dc_block, list(dc_ids)
-    rem_bytes = (MAX_MSG_BYTES - len(dc_block.encode("utf-8")) - 1) if dc_block else MAX_MSG_BYTES
+    if anchor_block and not fresh:
+        return anchor_block, []
+    rem_bytes = (MAX_MSG_BYTES - len(anchor_block.encode("utf-8")) - 1) if anchor_block else MAX_MSG_BYTES
     pit_msg = _format_message(mode, fresh, max_bytes=rem_bytes, max_items=max_pitfalls)
-    emitted_ids = list(dc_ids) + [c["source"].split(":L", 1)[0] for _, c in fresh][: max(0, len(pit_msg.splitlines()) - 1)]
-    msg = f"{dc_block}\n{pit_msg}" if (dc_block and pit_msg) else (dc_block or pit_msg)
+    emitted_ids = [c["source"].split(":L", 1)[0] for _, c in fresh][: max(0, len(pit_msg.splitlines()) - 1)]
+    msg = f"{anchor_block}\n{pit_msg}" if (anchor_block and pit_msg) else (anchor_block or pit_msg)
     return msg, emitted_ids
 
 
@@ -336,9 +286,10 @@ def process_payload(payload: dict) -> dict:
     state = _load_state(sp)
     entry = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
     last_step = int(entry.get("last_step", -1))
+    max_step = int(entry.get("max_step", last_step))
     skills = dict(entry.get("skills")) if isinstance(entry.get("skills"), dict) else {}
 
-    compacted = last_step >= 0 and step < last_step
+    compacted = max_step >= 0 and step < max_step
     drift_due = last_step >= 0 and (step - last_step) >= DRIFT_STEP_INTERVAL
     new_turn = inv == 0 and len(user_q) >= 8 and not user_q.startswith("/")
     if not (compacted or drift_due or new_turn):
@@ -346,11 +297,14 @@ def process_payload(payload: dict) -> dict:
     if compacted:
         skills = {}
 
-    msg, emitted = _run_recall(payload, user_q, compacted, skills, step)
-    if compacted or emitted:
+    eff_q = "" if user_q.startswith("/") else user_q
+    msg, emitted = _run_recall(payload, eff_q, compacted, drift_due, skills, step)
+    next_last = step if (last_step < 0 or compacted or drift_due or emitted) else last_step
+    next_max = step if (compacted or step > max_step) else max_step
+    if next_last != last_step or next_max != max_step or compacted or emitted:
         for sk in emitted:
             skills[sk] = step
-        state[conv_id] = {"last_step": step, "skills": skills}
+        state[conv_id] = {"last_step": next_last, "max_step": next_max, "skills": skills}
         _save_state(sp, state, conv_id)
     if not msg:
         return {}

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -132,7 +133,7 @@ class TestSkillRecallHook(unittest.TestCase):
                 return []
 
             with (
-                mock.patch.object(hook, "_has_tracked_diff", return_value=True),
+                mock.patch.object(sr, "has_git_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
@@ -165,24 +166,19 @@ class TestSkillRecallHook(unittest.TestCase):
         body = msg.splitlines()[1]
         self.assertNotRegex(body, r" [A-Za-z]\.\.\.$")
 
-    def test_text_only_uses_stricter_min_score(self) -> None:
+    def test_clean_repo_never_calls_gpu_embed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            seen: dict = {}
-            fake_cache = ("mock-m", 2, {}, _sample_chunks(), [[1.0, 0.0]] * 4)
-
-            def spy_rank(qv, ch, vc, **kw):
-                seen["min_score"] = kw.get("min_score")
-                return []
-
-            p = {"conversationId": "c9", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General architecture question here"}
+            repo = Path(td) / "clean_repo"
+            (repo / ".git").mkdir(parents=True)
+            p = {"conversationId": "c9", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General architecture question here"}
             with (
-                mock.patch.object(sr, "detect_embed_model", return_value="mock-m"),
-                mock.patch.object(sr, "_load_cache", return_value=fake_cache),
-                mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0]]),
-                mock.patch.object(sr, "rank_top_k", side_effect=spy_rank),
+                mock.patch.object(sr, "has_git_diff", return_value=False),
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("clean repo must never wake GPU")),
+                mock.patch.object(sr, "embed_texts", side_effect=AssertionError("clean repo must never wake GPU")),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
             ):
-                hook.process_payload(p)
-            self.assertEqual(seen["min_score"], 0.52)
+                out = hook.process_payload(p)
+            self.assertEqual(out, {})
 
     def test_multirepo_clean_keeps_all_child_repo_fingerprints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -198,7 +194,7 @@ class TestSkillRecallHook(unittest.TestCase):
 
             p = {"conversationId": "c10", "artifactDirectoryPath": td, "cwd": str(ws), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Inspect peripheral interrupt"}
             with (
-                mock.patch.object(hook, "_has_tracked_diff", return_value=False),
+                mock.patch.object(sr, "has_git_diff", return_value=False),
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
                 mock.patch.object(sr, "rank_lexical_only", side_effect=spy_lex),
@@ -206,55 +202,94 @@ class TestSkillRecallHook(unittest.TestCase):
                 hook.process_payload(p)
             self.assertIn("esp-idf", seen["allowed"])
 
-    def test_design_core_matches_cjk_3char_and_requires_two_signals(self) -> None:
-        cfg = sr.load_recall_config(sr.PLUGINS_ROOT)["design_core"]
-        m_sys = hook._match_design_core("设计一个新的多核异步消息队列与优雅停机释放机制，避免ABA和死锁", cfg, sr.PLUGINS_ROOT)
-        self.assertEqual([s for _, s, _ in m_sys], ["systems-architecture", "formal-verification"])
-        m_hw = hook._match_design_core("设计一块四层STM32加USB电源树和高速差分阻抗PCB布局约束", cfg, sr.PLUGINS_ROOT)
-        self.assertEqual([s for _, s, _ in m_hw], ["hardware-architecture"])
-        self.assertEqual(hook._match_design_core("那么 涉及到工程设计呢？", cfg, sr.PLUGINS_ROOT), [])
-        self.assertEqual(hook._match_design_core("我的意思是 这个git本身就是知识路由 和一些工程设计的精炼核心文件", cfg, sr.PLUGINS_ROOT), [])
-
-    def test_design_core_ascii_exact_word_blocks_substring_bleed(self) -> None:
-        cfg = {"formal-verification": {"aba", "deadlock"}}
-        self.assertEqual(hook._match_design_core("Update database schema migration", cfg, sr.PLUGINS_ROOT), [])
-
-    def test_design_core_short_circuits_without_calling_embed_on_clean_repo(self) -> None:
+    def test_design_anchor_injected_on_compaction_and_drift_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = {
-                "conversationId": "dc1", "artifactDirectoryPath": td,
-                "invocationNum": 0, "initialNumSteps": 0,
-                "lastUserInput": "设计一个新的多核异步消息队列与优雅停机释放机制，避免ABA和死锁",
-            }
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text(
+                "Problem: fix USB bulk STALL recovery without dropping ZLP\n"
+                "Ruled-Out: polling sleep loop; global mutex\n"
+                "Active Pivot: drain pending TX URBs before endpoint reset\n",
+                encoding="utf-8",
+            )
             with (
-                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not touch GPU/LM Studio")),
-                mock.patch.object(sr, "embed_texts", side_effect=AssertionError("must not touch GPU/LM Studio")),
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("no GPU on clean repo")),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                # Turn 0 (clean start, no skill hits): no anchor yet, records initial step baseline
+                out0 = hook.process_payload({"conversationId": "da1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General planning discussion here"})
+                self.assertEqual(out0, {})
+                # Turn 1 (step=12, no hits): advances max_step without triggering anchor
+                out1 = hook.process_payload({"conversationId": "da1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 12, "lastUserInput": "Another general discussion turn"})
+                self.assertEqual(out1, {})
+                # Compaction (step=2 < max_step=12), even on short reply: injects [Design Anchor]
+                out_c = hook.process_payload({"conversationId": "da1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 2, "lastUserInput": "继续"})
+                msg_c = out_c["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertLessEqual(len(msg_c.encode("utf-8")), hook.MAX_MSG_BYTES)
+                self.assertIn("[Design Anchor]", msg_c)
+                self.assertIn("Active Pivot: drain pending TX URBs", msg_c)
+                # Drift (step=28, 28 - 2 >= 25) with lexical hit: combines anchor + pitfall within 500 B
+                out_d = hook.process_payload({"conversationId": "da1", "artifactDirectoryPath": td, "invocationNum": 3, "initialNumSteps": 28, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"})
+                msg_d = out_d["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertLessEqual(len(msg_d.encode("utf-8")), hook.MAX_MSG_BYTES)
+                self.assertIn("[Design Anchor]", msg_d)
+                self.assertIn("[Skill Recall | OFFLINE-LEXICAL]", msg_d)
+                self.assertIn("p/debug-probe-protocols:L18", msg_d)
+
+    def test_branch_commits_trigger_diff_recall_even_with_clean_working_tree(self) -> None:
+        def git(repo: Path, *args: str) -> None:
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"git {args} failed: {r.stderr}")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "t@example.com")
+            git(repo, "config", "user.name", "T")
+            (repo / "probe.c").write_text("int clear_err(void) { return 0; }\n", encoding="utf-8")
+            git(repo, "add", "probe.c")
+            git(repo, "commit", "-m", "init")
+            git(repo, "switch", "-c", "feat/jtag-w1c")
+            (repo / "probe.c").write_text("int clear_err(void) { return 0x32; }\n", encoding="utf-8")
+            git(repo, "add", "probe.c")
+            git(repo, "commit", "-m", "w1c stickyerr")
+
+            chunks = _sample_chunks()
+            vecs = [[1.0, 0.0], [0.0, 1.0], [0.2, 0.8], [0.1, 0.9]]
+            p = {"conversationId": "br1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Check JTAG-DP STICKYERR clear path"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
+                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
+                mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0], [1.0, 0.0]]),
             ):
                 out = hook.process_payload(p)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertLessEqual(len(msg.encode("utf-8")), 500)
-            self.assertIn("[Design Core] Read full blueprint before designing:", msg)
-            self.assertIn("systems-architecture/SKILL.md", msg)
+            self.assertIn("[Skill Recall | SEMANTIC]", msg)
+            self.assertIn("p/debug-probe-protocols:L18", msg)
 
-    def test_design_core_dedup_and_compaction_retrigger(self) -> None:
+    def test_protocol_debug_query_not_hijacked_by_systems_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base = {
-                "conversationId": "dc2", "artifactDirectoryPath": td, "invocationNum": 0,
-                "lastUserInput": "设计一块四层STM32加USB电源树和高速差分阻抗PCB布局约束",
-            }
-            with mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("no GPU")):
-                out1 = hook.process_payload({**base, "initialNumSteps": 10})
-                self.assertIn("[Design Core]", out1["injectSteps"][0]["systemMessage"]["systemMessage"])
-                out2 = hook.process_payload({**base, "initialNumSteps": 15})
-                self.assertEqual(out2, {})
-                out3 = hook.process_payload({**base, "initialNumSteps": 2})  # compaction reset (2 < 10)
-                self.assertIn("[Design Core]", out3["injectSteps"][0]["systemMessage"]["systemMessage"])
+            p = {"conversationId": "noh1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "排查 USB 驱动复位中断丢包问题"}
+            with (
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("no GPU on clean repo")),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload(p)
+            msg = out.get("injectSteps", [{}])[0].get("systemMessage", {}).get("systemMessage", "")
+            self.assertNotIn("[Design Core]", msg)
+            self.assertNotIn("systems-architecture", msg)
 
     def test_mr_lock_forces_offline_lexical(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = {"conversationId": "c_mr_lock", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            fake_diff = "diff --git a/probe.c b/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
+            p = {"conversationId": "c_mr_lock", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
             with (
                 mr._mem_lock(),
+                mock.patch.object(sr, "has_git_diff", return_value=True),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not call LM Studio while map-reduce lock is held")),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
             ):
@@ -282,12 +317,17 @@ class TestSkillRecallHook(unittest.TestCase):
             return [[1.0, 0.0] for _ in texts]
 
         with tempfile.TemporaryDirectory() as td:
-            p1 = {"conversationId": "sh1", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
-            p2 = {"conversationId": "sh2", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            fake_diff = "diff --git a/probe.c b/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
+            p1 = {"conversationId": "sh1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
+            p2 = {"conversationId": "sh2", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
             res: list[dict] = []
             with (
+                mock.patch.object(sr, "has_git_diff", return_value=True),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
-                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, 1, chunks, vecs)),
+                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
                 mock.patch.object(sr, "embed_texts", side_effect=fake_embed),
                 mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
             ):
@@ -306,20 +346,6 @@ class TestSkillRecallHook(unittest.TestCase):
                 out2 = hook.process_payload(p2)
             self.assertIn("SEMANTIC", res[0]["injectSteps"][0]["systemMessage"]["systemMessage"])
             self.assertIn("SEMANTIC", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
-
-    def test_chinese_design_prompt_triggers_design_core(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            p = {
-                "conversationId": "c_zh_dc",
-                "artifactDirectoryPath": td,
-                "invocationNum": 0,
-                "initialNumSteps": 0,
-                "lastUserInput": "设计一个新的 WDAP 跨核状态机与内存池协议",
-            }
-            out = hook.process_payload(p)
-            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("[Design Core]", msg)
-            self.assertIn("systems-architecture", msg)
 
 
 if __name__ == "__main__":

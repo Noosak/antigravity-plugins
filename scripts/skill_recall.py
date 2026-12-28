@@ -19,7 +19,6 @@ DEFAULT_URL = "http://127.0.0.1:1234/v1/embeddings"
 DEFAULT_MODELS_URL = "http://127.0.0.1:1234/v1/models"
 CACHE_SCHEMA_VERSION = 2
 DEFAULT_MIN_SCORE = 0.48
-DEFAULT_TEXT_ONLY_MIN_SCORE = 0.52
 DEFAULT_OFFLINE_MIN_SCORE = 0.28
 DEFAULT_MAX_PER_SKILL = 1
 DEFAULT_QUERY_INSTRUCT = "Given a code diff or engineering query, retrieve the most relevant engineering pitfall, invariant, or protocol rule."
@@ -72,49 +71,38 @@ def _plugin_disabled(plugin_dir: Path) -> bool:
 
 
 def load_recall_config(plugins_root: Path = PLUGINS_ROOT) -> dict:
-    cfg: dict = {"exclude_plugins": set(), "exclude_skills": set(), "min_score": DEFAULT_MIN_SCORE, "text_only_min_score": DEFAULT_TEXT_ONLY_MIN_SCORE, "offline_min_score": DEFAULT_OFFLINE_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}, "design_core": {}}
+    cfg: dict = {"exclude_plugins": set(), "exclude_skills": set(), "min_score": DEFAULT_MIN_SCORE, "offline_min_score": DEFAULT_OFFLINE_MIN_SCORE, "max_per_skill": DEFAULT_MAX_PER_SKILL, "ecosystem_gates": {}}
     toml_path = plugins_root / "config" / "coarse_routes.toml"
-    try:
-        raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {}) if toml_path.is_file() else {}
-    except Exception:
-        raw = {}
+    try: raw = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("recall", {}) if toml_path.is_file() else {}
+    except Exception: raw = {}
     if isinstance(raw, dict):
         for k in ("exclude_plugins", "exclude_skills"):
             if isinstance(raw.get(k), list): cfg[k] = {str(x) for x in raw[k] if isinstance(x, str)}
-        for k in ("min_score", "text_only_min_score", "offline_min_score"):
+        for k in ("min_score", "offline_min_score"):
             if isinstance(raw.get(k), (int, float)): cfg[k] = float(raw[k])
         if isinstance(raw.get("max_per_skill"), int): cfg["max_per_skill"] = max(0, int(raw["max_per_skill"]))
-        for k in ("ecosystem_gates", "design_core"):
-            if isinstance(raw.get(k), dict): cfg[k] = {str(sk): {str(v).lower() for v in vs if isinstance(v, str)} for sk, vs in raw[k].items() if isinstance(vs, list)}
+        if isinstance(raw.get("ecosystem_gates"), dict): cfg["ecosystem_gates"] = {str(sk): {str(v).lower() for v in vs if isinstance(v, str)} for sk, vs in raw["ecosystem_gates"].items() if isinstance(vs, list)}
     return cfg
 
 
 def detect_repo_fingerprints(repo: Path, plugins_root: Path = PLUGINS_ROOT) -> set[str]:
     toml_path = plugins_root / "config" / "coarse_routes.toml"
-    if not toml_path.is_file() or not repo.is_dir():
-        return set()
-    try:
-        fps_cfg = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("repo_fingerprints", [])
-    except Exception:
-        return set()
+    if not toml_path.is_file() or not repo.is_dir(): return set()
+    try: fps_cfg = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("repo_fingerprints", [])
+    except Exception: return set()
     skip = {".git", "target", "build", "node_modules", "venvs", ".venv", "__pycache__", ".cargo"}
     shallow: list[str] = []
     for cur, dirs, files in os.walk(repo):
         rel = Path(cur).relative_to(repo)
-        depth = 0 if str(rel) == "." else len(rel.parts)
-        dirs[:] = [] if depth >= 3 else [d for d in sorted(dirs) if d not in skip]
+        dirs[:] = [] if (0 if str(rel) == "." else len(rel.parts)) >= 3 else [d for d in sorted(dirs) if d not in skip]
         for fn in sorted(files):
             shallow.append((rel / fn).as_posix() if str(rel) != "." else fn)
-            if len(shallow) >= 4096:
-                break
-        if len(shallow) >= 4096:
-            break
+            if len(shallow) >= 4096: break
+        if len(shallow) >= 4096: break
     root_files = {p for p in shallow if "/" not in p}
     hits: set[str] = set()
     for fp in fps_cfg:
-        if any(f in root_files for f in fp.get("files", [])):
-            hits.add(fp["id"])
-        elif any(fnmatch.fnmatch(p, g[3:]) if g.startswith("**/") else fnmatch.fnmatch(p, g) for g in fp.get("globs", []) for p in shallow):
+        if any(f in root_files for f in fp.get("files", [])) or any(fnmatch.fnmatch(p, g[3:] if g.startswith("**/") else g) for g in fp.get("globs", []) for p in shallow):
             hits.add(fp["id"])
     return hits
 
@@ -194,23 +182,15 @@ def _save_cache(cache_dir: Path, model: str, dim: int, hashes: dict[str, str], c
 
 def _load_cache(cache_dir: Path) -> tuple[str, int, dict[str, str], list[dict], list[list[float]]] | None:
     bin_path, meta_path = cache_dir / "index.bin", cache_dir / "meta.json"
-    if not (bin_path.is_file() and meta_path.is_file()):
-        return None
+    if not (bin_path.is_file() and meta_path.is_file()): return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if meta.get("schema") != CACHE_SCHEMA_VERSION:
-            return None
-        dim = int(meta.get("dim", 0))
-        chunks = meta.get("chunks", [])
-        raw_bytes = bin_path.read_bytes()
-        if not isinstance(chunks, list) or dim <= 0 or (len(raw_bytes) % 4) != 0:
-            return None
+        dim, chunks, raw_bytes = int(meta.get("dim", 0)), meta.get("chunks", []), bin_path.read_bytes()
+        if meta.get("schema") != CACHE_SCHEMA_VERSION or not isinstance(chunks, list) or dim <= 0 or (len(raw_bytes) % 4) != 0: return None
         raw = array.array("f")
         raw.frombytes(raw_bytes)
-        if len(raw) != len(chunks) * dim:
-            return None
-        vecs = [list(raw[i * dim : (i + 1) * dim]) for i in range(len(chunks))]
-        return meta.get("model", ""), dim, meta.get("hashes", {}), chunks, vecs
+        if len(raw) != len(chunks) * dim: return None
+        return meta.get("model", ""), dim, meta.get("hashes", {}), chunks, [list(raw[i * dim : (i + 1) * dim]) for i in range(len(chunks))]
     except Exception:
         return None
 
@@ -230,30 +210,20 @@ def sync_index(
     for f in files:
         rel = f.relative_to(plugins_root).as_posix()
         if old_hashes.get(rel) == cur_hashes[rel] and rel in old_by_file:
-            for c, v in old_by_file[rel]:
-                chunks.append(c)
-                vecs.append(v)
+            for c, v in old_by_file[rel]: chunks.append(c); vecs.append(v)
         else:
             for c in extract_chunks_from_file(f, plugins_root):
-                idx = len(chunks)
-                chunks.append(c)
-                vecs.append([])
-                skill_id = c["source"].split(":L", 1)[0]
-                to_embed.append((idx, f"[{skill_id} | {c['heading']}] {c['text']}"))
+                to_embed.append((len(chunks), f"[{c['source'].split(':L', 1)[0]} | {c['heading']}] {c['text']}"))
+                chunks.append(c); vecs.append([])
 
-    if to_embed:
-        bs = 16
-        for i in range(0, len(to_embed), bs):
-            batch = to_embed[i : i + bs]
-            embs = embed_texts([t for _, t in batch], model=model, url=embed_url)
-            if len(embs) != len(batch):
-                raise RuntimeError(f"Embedding count mismatch: got {len(embs)} for {len(batch)} inputs")
-            for (idx, _), v in zip(batch, embs):
-                if dim == 0:
-                    dim = len(v)
-                elif len(v) != dim:
-                    raise RuntimeError(f"Embedding dim mismatch: got {len(v)}, expected {dim}")
-                vecs[idx] = v
+    for i in range(0, len(to_embed), 16):
+        batch = to_embed[i : i + 16]
+        embs = embed_texts([t for _, t in batch], model=model, url=embed_url)
+        if len(embs) != len(batch): raise RuntimeError(f"Embedding count mismatch: got {len(embs)} for {len(batch)} inputs")
+        for (idx, _), v in zip(batch, embs):
+            if dim == 0: dim = len(v)
+            elif len(v) != dim: raise RuntimeError(f"Embedding dim mismatch: got {len(v)}, expected {dim}")
+            vecs[idx] = v
     if to_embed or set(old_hashes) != set(cur_hashes):
         _save_cache(cache_dir, model, dim, cur_hashes, chunks, vecs)
     return chunks, vecs, len(to_embed)
@@ -359,29 +329,19 @@ def rank_top_k(
 
 
 def _parse_filtered_diff(diff_text: str) -> list[tuple[str, list[str]]]:
-    files: list[tuple[str, list[str]]] = []
-    cur_file: str | None = None
-    cur_lines: list[str] = []
-    pending_hunk: str | None = None
+    files, cur_file, cur_lines, pending_hunk = [], None, [], None
     for ln in diff_text.splitlines():
         if ln.startswith("diff --git "):
-            if cur_file and cur_lines:
-                files.append((cur_file, cur_lines))
+            if cur_file and cur_lines: files.append((cur_file, cur_lines))
             parts = ln.split(" b/", 1)
-            cur_file = parts[1].strip() if len(parts) == 2 else ln
-            cur_lines, pending_hunk = [], None
-        elif ln.startswith("@@ "):
-            pending_hunk = ln
+            cur_file, cur_lines, pending_hunk = (parts[1].strip() if len(parts) == 2 else ln), [], None
+        elif ln.startswith("@@ "): pending_hunk = ln
         elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
             body = ln[1:].strip()
-            if not body or body.startswith(("#include", "//", "/*", "*/", "* ", "# ")):
-                continue
-            if pending_hunk:
-                cur_lines.append(pending_hunk)
-                pending_hunk = None
+            if not body or body.startswith(("#include", "//", "/*", "*/", "* ", "# ")): continue
+            if pending_hunk: cur_lines.append(pending_hunk); pending_hunk = None
             cur_lines.append(ln)
-    if cur_file and cur_lines:
-        files.append((cur_file, cur_lines))
+    if cur_file and cur_lines: files.append((cur_file, cur_lines))
     files.sort(key=lambda x: (1 if ("/tests/" in x[0] or x[0].startswith("tests/") or "test_" in x[0]) else 0, x[0]))
     return files
 
@@ -406,12 +366,32 @@ def filter_diff_text(diff_text: str, max_chars: int = 3000) -> str:
     return "\n".join(parts)[:max_chars]
 
 
-def read_git_diff_raw(repo: Path) -> str:
+def _git_run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return "\n".join(
-        r.stdout for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"])
-        if (r := subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env)).returncode == 0 and r.stdout
-    )
+    try: return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=clean_env, timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired): return subprocess.CompletedProcess(args, 127, "", "")
+
+
+def _branch_base_sha(repo: Path) -> str | None:
+    br = _git_run(repo, ["symbolic-ref", "--short", "-q", "HEAD"])
+    if br.returncode != 0 or br.stdout.strip() in ("", "main", "master"): return None
+    for cand in ("main", "master", "origin/main", "origin/master"):
+        mb = _git_run(repo, ["merge-base", "HEAD", cand])
+        if mb.returncode == 0 and mb.stdout.strip(): return mb.stdout.strip()
+    return None
+
+
+def has_git_diff(repo: Path) -> bool:
+    if (base := _branch_base_sha(repo)): return _git_run(repo, ["diff", "--quiet", base]).returncode == 1
+    r = _git_run(repo, ["status", "--porcelain", "--untracked-files=no"])
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def read_git_diff_raw(repo: Path) -> str:
+    if (base := _branch_base_sha(repo)):
+        r = _git_run(repo, ["diff", "--unified=0", base])
+        return r.stdout if r.returncode == 0 else ""
+    return "\n".join(r.stdout for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"]) if (r := _git_run(repo, args)).returncode == 0 and r.stdout)
 
 
 def read_git_diff_query(repo: Path, max_chars: int = 3000) -> str:

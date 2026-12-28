@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -274,7 +275,7 @@ class TestSkillRecall(unittest.TestCase):
             root = Path(td)
             (root / "config").mkdir()
             (root / "config" / "coarse_routes.toml").write_text(
-                '[recall]\nexclude_skills = ["workflow-only"]\ntext_only_min_score = 0.61\noffline_min_score = 0.31\n',
+                '[recall]\nexclude_skills = ["workflow-only"]\noffline_min_score = 0.31\n',
                 encoding="utf-8",
             )
             for sname in ("core-card", "workflow-only"):
@@ -285,13 +286,54 @@ class TestSkillRecall(unittest.TestCase):
             self.assertEqual([f.parent.name for f in files], ["core-card"])
             cfg = sr.load_recall_config(root)
             self.assertEqual(cfg["exclude_skills"], {"workflow-only"})
-            self.assertEqual(cfg["text_only_min_score"], 0.61)
             self.assertEqual(cfg["offline_min_score"], 0.31)
         toks = sr._tokenize("Fix and update 前端设计 tokens")
         self.assertNotIn("fix", toks)
         self.assertNotIn("and", toks)
         self.assertNotIn("update", toks)
         self.assertTrue({"前端", "端设", "设计", "tokens"}.issubset(toks), toks)
+
+    def test_branch_merge_base_diff_survives_commits(self) -> None:
+        def git(repo: Path, *args: str) -> None:
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"git {args} failed: {r.stderr}")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            (repo / "base.rs").write_text("fn a() -> u32 { 1 }\n", encoding="utf-8")
+            git(repo, "add", "base.rs")
+            git(repo, "commit", "-m", "init")
+            self.assertFalse(sr.has_git_diff(repo))
+            self.assertEqual(sr.read_git_diff_raw(repo), "")
+
+            git(repo, "switch", "-c", "feat/branch-recall")
+            self.assertFalse(sr.has_git_diff(repo))
+            (repo / "base.rs").write_text("fn a() -> u32 { 2 }\n", encoding="utf-8")
+            git(repo, "add", "base.rs")
+            git(repo, "commit", "-m", "small commit on branch")
+            # Working tree is clean, but branch has cumulative diff against main merge-base
+            self.assertTrue(sr.has_git_diff(repo))
+            raw = sr.read_git_diff_raw(repo)
+            self.assertIn("base.rs", raw)
+            self.assertIn("fn a() -> u32 { 2 }", raw)
+
+            # Advance main independently: merge-base must isolate branch diff from unrelated main commits
+            git(repo, "switch", "main")
+            self.assertFalse(sr.has_git_diff(repo))
+            (repo / "unrelated_main.rs").write_text("fn m() {}\n", encoding="utf-8")
+            git(repo, "add", "unrelated_main.rs")
+            git(repo, "commit", "-m", "advance main")
+            git(repo, "switch", "feat/branch-recall")
+            (repo / "staged_new.rs").write_text("fn s() {}\n", encoding="utf-8")
+            git(repo, "add", "staged_new.rs")
+            raw2 = sr.read_git_diff_raw(repo)
+            self.assertIn("base.rs", raw2)
+            self.assertIn("staged_new.rs", raw2)
+            self.assertNotIn("unrelated_main.rs", raw2)
 
 
 if __name__ == "__main__":
