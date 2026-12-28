@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""3-phase Monotonic-Union local closed-loop recall wrapper over local_map_reduce.py.
+"""3-phase Monotonic-Union mechanical batch wrapper over local_map_reduce.py.
 
-Phase A (Embedding): batch stripped section-vs-subquery similarity (1 mount).
-Phase B (Primary Map): run local_map_reduce full windows (1 mount).
-Phase C (Monotonic Union): focused single-topic Map on every (section, sub_query) >= threshold.
-Zero raw Recall Audit spillover into cloud matrices.
+Phase A (Embedding): batch stripped chunk-vs-subquery similarity (1 mount).
+Phase B (Primary Map): run local_map_reduce full windows with external schema.
+Phase C (Monotonic Union): re-query every (chunk, sub_query) >= threshold.
+Outputs deduplicated JSONL with verbatim disk source backfill.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import local_map_reduce as mr  # noqa: E402
 
-INSTRUCT = "Given an extraction goal, retrieve documentation sections containing matching specifications, limits, or anomalies."
+INSTRUCT = "Given an extraction goal, retrieve document sections containing matching items."
 _HEADING_RE = re.compile(r"^#{1,3}\s+")
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 
@@ -25,7 +25,7 @@ def _cos(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b)) / (na * nb)
 
 
-def _split_sections(decoded: list[tuple[str, str]], window_chars: int) -> list[dict]:
+def _split_sections(decoded: list[tuple[str, str]], window_chars: int, overlap_lines: int = 5, chunk_lines: int = 20) -> list[dict]:
     sections: list[dict] = []
     for label, text in decoded:
         lines = mr._split_lines(text)
@@ -53,7 +53,14 @@ def _split_sections(decoded: list[tuple[str, str]], window_chars: int) -> list[d
                     start = idx
             groups.append((start, len(lines)))
         else:
-            groups = [(s, min(s + 19, len(lines))) for s in range(1, len(lines) + 1, 20)]
+            step = max(1, chunk_lines - min(max(0, overlap_lines), chunk_lines - 1))
+            s = 1
+            while s <= len(lines):
+                e = min(s + chunk_lines - 1, len(lines))
+                groups.append((s, e))
+                if e >= len(lines):
+                    break
+                s += step
         for s_line, e_line in groups:
             numbered = [f"L{i}: {lines[i - 1]}\n" for i in range(s_line, e_line + 1)]
             cur = 0
@@ -105,18 +112,18 @@ def _embed_batches(endpoint: str, embed_model: str, texts: list[str], timeout_s:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="3-phase Monotonic-Union local closed-loop recall wrapper")
+    ap = argparse.ArgumentParser(description="3-phase Monotonic-Union mechanical batch recall wrapper (JSONL)")
     for flag, kw in (
         ("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}),
-        ("--sub-queries", {"required": True}), ("--keys", {"default": ""}), ("--dimensions", {"default": mr.DEFAULT_DIMENSIONS}),
+        ("--sub-queries", {"required": True}), ("--schema", {"default": ""}), ("--system", {"default": ""}),
         ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--escalate-model", {"default": ""}),
         ("--embed-model", {"default": os.environ.get("LOCAL_MR_EMBED_MODEL", "")}), ("--embed-threshold", {"type": float, "default": 0.45}),
         ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--out", {"required": True}),
         ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}),
         ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}),
         ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}),
-        ("--max-matrix-kb", {"type": int, "default": 6}), ("--temperature", {"type": float, "default": 0.0}),
-        ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"}),
+        ("--temperature", {"type": float, "default": 0.0}), ("--presence-penalty", {"type": float, "default": 0.0}),
+        ("--no-think", {"action": "store_true"}),
     ):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
@@ -133,53 +140,46 @@ def main(argv: list[str] | None = None) -> int:
             raise mr.BlockedError("[BLOCKED_SUBQUERIES_REQUIRED]", "provide at least one '|'-separated query in --sub-queries")
         if not (math.isfinite(a.embed_threshold) and 0.0 < a.embed_threshold <= 1.0):
             raise mr.BlockedError("[BLOCKED_INVALID_OVERLAP]", "embed_threshold must be finite and in (0, 1]")
-        dims, keys = mr._validate_common_args(a)
+        mr._validate_common_args(a)
+        wire_schema, allowed_keys, req_keys, schema_h = mr._load_item_schema(a.schema)
+        sys_msg = a.system.strip() or mr.DEFAULT_SYSTEM
         files = mr._collect_files(a.inputs, [x.strip() for x in a.glob.split(",") if x.strip()])
         decoded = mr._decode_files(files)
         windows = mr._build_windows(decoded, a.window_chars, a.window_lines, a.overlap_lines)
-        sections = _split_sections(decoded, a.window_chars)
-        cache_dir = Path(a.cache_dir)
-        goal_h, dims_h, keys_h = mr._sha256(a.goal), mr._sha256(",".join(dims)), mr._sha256(",".join(keys))
+        sections = _split_sections(decoded, a.window_chars, a.overlap_lines)
+        cache_dir, goal_h, sys_h = Path(a.cache_dir), mr._sha256(a.goal), mr._sha256(sys_msg)
         req_models = list(dict.fromkeys([a.embed_model, a.model, *([a.escalate_model] if a.escalate_model else [])]))
-        relevant_count, raw_records, checked, recovered = 0, [], 0, 0
+        raw_records, checked, recovered = [], 0, 0
         with mr._gpu_lock(True, True):
             mr._preflight_models(a.endpoint, req_models, a.timeout)
             q_texts = [f"Instruct: {INSTRUCT}\nQuery: {q}" for q in sub_qs]
-            k_texts = [k.replace("_", " ") for k in keys]
             s_texts = [f"{s['file']}\n" + "\n".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in mr._split_lines(s["text"])) for s in sections]
-            vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + k_texts + s_texts, a.timeout) if sections else []
-            nq, nk = len(q_texts), len(k_texts)
-            q_vecs, k_vecs, s_vecs = vecs[:nq], vecs[nq : nq + nk], vecs[nq + nk :]
-            matched_jobs = [(sec, q, qv) for sec, sv in zip(sections, s_vecs) for qv, q in zip(q_vecs, sub_qs) if _cos(qv, sv) >= a.embed_threshold]
+            vecs = _embed_batches(a.endpoint, a.embed_model, q_texts + s_texts, a.timeout) if sections else []
+            q_vecs, s_vecs = vecs[: len(q_texts)], vecs[len(q_texts) :]
+            matched_jobs = [(sec, q) for sec, sv in zip(sections, s_vecs) for qv, q in zip(q_vecs, sub_qs) if _cos(qv, sv) >= a.embed_threshold]
             for win in windows:
-                ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, win["file"], mr._sha256(win["text"])]
-                res, _ = mr._cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
+                ck = [mr.CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, schema_h, sys_h, win["file"], mr._sha256(win["text"])]
+                res, _ = mr._cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, wire_schema, allowed_keys, req_keys, sys_msg, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
-                    relevant_count += 1
-                    raw_records.extend({**it, "file": win["file"]} for it in res["items"])
+                    raw_records.extend(mr._materialize(res["items"], win))
             b_keys = {mr._dedup_key(r) for r in raw_records}
             c_new_keys: set[tuple] = set()
             target_model = a.escalate_model or a.model
-            for sec, best_q, qv in matched_jobs:
+            for sec, best_q in matched_jobs:
                 checked += 1
-                f_goal = f"Extract ALL specs, limits, configs, or anomalies matching: {best_q}"
-                c_keys = [k for k, kv in zip(keys, k_vecs) if _cos(qv, kv) >= a.embed_threshold]
-                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), dims_h, mr._sha256(",".join(c_keys)), sec["file"], mr._sha256(sec["text"])]
-                res, _ = mr._cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, dims, c_keys, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
+                f_goal = f"Extract ALL items matching: {best_q}"
+                ck = ["phase_c", mr.CACHE_SCHEMA_VERSION, target_model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), mr._sha256(f_goal), schema_h, sys_h, sec["file"], mr._sha256(sec["text"])]
+                res, _ = mr._cached_map(cache_dir, ck, a.endpoint, target_model, f_goal, wire_schema, allowed_keys, req_keys, sys_msg, sec, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
                 if res["relevant"]:
-                    relevant_count += 1
-                    for it in res["items"]:
-                        rec = {**it, "file": sec["file"]}
+                    for rec in mr._materialize(res["items"], sec):
                         raw_records.append(rec)
                         dk = mr._dedup_key(rec)
                         if dk not in b_keys:
                             c_new_keys.add(dk)
             recovered = len(c_new_keys)
-        out_path, raw_path = Path(a.out), Path(f"{a.out}.raw.jsonl")
-        md, deduped = mr._reduce_and_render(len(files), len(windows) + checked, relevant_count, raw_records, raw_path.name, a.max_matrix_kb * 1024)
-        mr._atomic_write(raw_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in deduped))
-        mr._atomic_write(out_path, md)
-        print(f"[OK] local_recall_loop: files={len(files)} windows={len(windows)} phase_c_checked={checked} phase_c_recovered={recovered} deduped={len(deduped)} out={out_path}")
+        out_path = Path(a.out)
+        deduped = mr._write_jsonl(out_path, raw_records)
+        print(f"[OK] local_recall_loop: files={len(files)} windows={len(windows)} phase_c_checked={checked} phase_c_recovered={recovered} records={len(deduped)} out={out_path}")
         return 0
     except mr.BlockedError as exc:
         print(f"{exc.code}: {exc.message}", file=sys.stderr)

@@ -14,8 +14,8 @@ python -B scripts/_plugin_verifier.py --superproject .
 python -B scripts/_plugin_verifier.py --route --repo <dir> [--query <topic>] [--files a,b] [--json]
 python -B scripts/_plugin_verifier.py --sync-status .
 python -B scripts/skill_recall.py --git-diff <repo>
-python -B scripts/local_map_reduce.py --inputs <dir> --goal "<objective>" --model <9b-chat-id> [--no-think] --out <report.md>
-python -B scripts/local_recall_loop.py --inputs <dir> --goal "<objective>" --sub-queries "<q1|q2>" --model <9b-chat-id> --embed-model <embed-id> [--escalate-model <id>] [--no-think] --out <report.md>
+python -B scripts/local_map_reduce.py --inputs <dir> --goal "<objective>" [--schema <item-schema.json>] --model <9b-chat-id> [--no-think] --out <out.jsonl>
+python -B scripts/local_recall_loop.py --inputs <dir> --goal "<objective>" --sub-queries "<q1|q2>" [--schema <item-schema.json>] --model <9b-chat-id> --embed-model <embed-id> [--escalate-model <id>] [--no-think] --out <out.jsonl>
 ```
 
 ## New-Machine Bootstrap Checklist (Machine-Local State, Not Committed)

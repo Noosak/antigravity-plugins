@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""On-demand, fail-fast local 9B Map-Reduce preprocessor (pure stdlib).
+"""Pure mechanical, fail-fast local LLM batch runner (pure stdlib).
 
-Stage 1 (Map): isolated per-window strict json_schema extraction (concurrency=1, temp=0).
-Stage 2 (Reduce): deterministic Python conflict/constraint matrix (Primacy/Recency layout).
-Zero automatic downgrade: any model, schema, thinking, line, or budget failure exits 2.
+Mechanics only: OS shared/exclusive GPU lock, single-concurrency HTTP/HTTPS,
+atomic per-window cache, external JSON schema validation, line-coordinate bounds
+check, verbatim disk source backfill, exact dedup, and deterministic JSONL output.
+Zero domain ontologies, zero semantic/numeric grounding police.
 """
 from __future__ import annotations
 
-import argparse, contextlib, fnmatch, hashlib, http.client, itertools, json, math, os, re, sys, tempfile, urllib.parse
-from collections import defaultdict
+import argparse, contextlib, fnmatch, hashlib, http.client, json, math, os, re, sys, tempfile, urllib.parse
 from pathlib import Path
 
-CACHE_SCHEMA_VERSION = 4
+CACHE_SCHEMA_VERSION = 5
 SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", "target", "build", ".venv", "venvs"})
-DEFAULT_DIMENSIONS = "constraint,limit,interface,error,config,other"
-ITEM_KEYS = ("lines", "quote", "entity", "constraint", "value", "dimension", "severity")
-SEVERITIES, SEV_RANK = ("hard_limit", "anomaly", "info"), {"hard_limit": 0, "anomaly": 1, "info": 2}
+DEFAULT_ITEM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["lines", "quote", "summary"], "properties": {"lines": {"type": "string", "minLength": 1}, "quote": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}}}
+DEFAULT_SYSTEM = 'Extract ALL items matching the goal from the numbered window. Return ONLY strict JSON matching the provided schema. Cite exact line coordinates in "lines" ("L7" or "L7-L9"). If nothing matches, return {"items": []}.'
+_RESERVED_KEYS = frozenset({"file", "source"})
 _INVALID_MODEL_RE, _LINES_RE = re.compile(r"(?i)(embed|rerank)"), re.compile(r"^L(\d+)(?:-L(\d+))?$")
 LOCK_PATH = Path(tempfile.gettempdir()) / (f"agy_local_map_reduce_{os.getuid()}.lock" if hasattr(os, "getuid") else "agy_local_map_reduce.lock")
 
@@ -25,16 +25,15 @@ class BlockedError(Exception):
         self.code, self.message = code, message
 
 def _sha256(text: str) -> str: return hashlib.sha256(text.encode("utf-8")).hexdigest()
-def _norm(text: str) -> str: return re.sub(r"\s+", " ", text.strip().lower())
 def _split_lines(text: str) -> list[str]:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     return (norm[:-1] if norm.endswith("\n") else norm).split("\n") if norm else []
-def _cell(text: str) -> str:
-    return re.sub(r"(\\+)$", lambda m: m.group(1) * 2, re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + r"\|", text.replace("\r", " ").replace("\n", " ").strip()))
-def _dedup_key(rec: dict) -> tuple[str, str, str, str, str]: return (rec["file"], _norm(rec["entity"]), _norm(rec["constraint"]), _norm(rec["value"]), rec["lines"].strip())
 def _cache_key(parts: list) -> str: return f"{_sha256(json.dumps(parts, separators=(',', ':')))}.json"
-def _alnum(text: str) -> str: return "".join(ch for ch in text.lower() if ch.isalnum())
-def _nums(text: str) -> list[str]: return [t for k, g in itertools.groupby(text, lambda c: c.isdigit() or c == ".") if k for t in ("".join(g).strip("."),) if any(c.isdigit() for c in t)]
+def _dedup_key(rec: dict) -> tuple[str, str, str]:
+    return (rec["file"], rec["lines"], json.dumps({k: v for k, v in rec.items() if k not in _RESERVED_KEYS}, sort_keys=True, ensure_ascii=False))
+def _parse_lines(spec: str) -> tuple[int, int]:
+    m = _LINES_RE.match(spec.strip())
+    return (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (-1, -1)
 
 @contextlib.contextmanager
 def _gpu_lock(exclusive: bool = True, blocking: bool = True):
@@ -75,9 +74,10 @@ def _atomic_write(path: Path, text: str) -> None:
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh: fh.write(text)
         os.replace(tmp_name, path)
-    except OSError as exc:
+    except BaseException as exc:
         if tmp_name: Path(tmp_name).unlink(missing_ok=True)
-        raise BlockedError("[BLOCKED_OUTPUT_WRITE]", f"cannot write '{path}': {exc}") from exc
+        if isinstance(exc, OSError): raise BlockedError("[BLOCKED_OUTPUT_WRITE]", f"cannot write '{path}': {exc}") from exc
+        raise
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 120.0) -> tuple[int, str]:
     u, conn = urllib.parse.urlsplit(url), None
@@ -97,13 +97,27 @@ def _validate_model_arg(model: str) -> None:
     if not model.strip(): raise BlockedError("[BLOCKED_MODEL_REQUIRED]", "explicit --model (or LOCAL_MR_MODEL) is required")
     if _INVALID_MODEL_RE.search(model): raise BlockedError("[BLOCKED_INVALID_CHAT_MODEL]", f"refusing embedding/rerank model '{model}'")
 
-def _validate_common_args(a) -> tuple[list[str], list[str]]:
+def _validate_common_args(a) -> None:
     ok_nums = math.isfinite(a.timeout) and a.timeout > 0 and math.isfinite(a.temperature) and 0.0 <= a.temperature <= 2.0 and math.isfinite(a.presence_penalty) and -2.0 <= a.presence_penalty <= 2.0
-    if not ok_nums or a.window_chars <= 0 or a.window_lines < 0 or a.overlap_lines < 0 or (a.window_lines > 0 and a.overlap_lines >= a.window_lines) or a.max_tokens <= 0 or a.max_matrix_kb <= 0:
-        raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/budget/sampling arguments invalid")
-    dims = list(dict.fromkeys(x.strip() for x in a.dimensions.split(",") if x.strip()))
-    if not dims: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "empty --dimensions")
-    return dims, list(dict.fromkeys(x.strip() for x in a.keys.split(",") if x.strip()))
+    if not ok_nums or a.window_chars <= 0 or a.window_lines < 0 or a.overlap_lines < 0 or (a.window_lines > 0 and a.overlap_lines >= a.window_lines) or a.max_tokens <= 0:
+        raise BlockedError("[BLOCKED_INVALID_OVERLAP]", "window/token/timeout/sampling arguments invalid")
+
+def _load_item_schema(schema_path: str) -> tuple[dict, set[str], set[str], str]:
+    if not schema_path.strip(): raw_item = dict(DEFAULT_ITEM_SCHEMA)
+    else:
+        try: obj = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"invalid --schema '{schema_path}': {exc}") from exc
+        if not isinstance(obj, dict): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "--schema must be a JSON object")
+        wrap = obj.get("properties", {}).get("items", {}).get("items") if isinstance(obj.get("properties"), dict) and isinstance(obj["properties"].get("items"), dict) else None
+        raw_item = dict(wrap) if isinstance(wrap, dict) else dict(obj)
+    props, req = raw_item.get("properties"), raw_item.get("required")
+    if raw_item.get("type") != "object" or not isinstance(props, dict) or not props: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "item schema requires type='object' and non-empty 'properties'")
+    if _RESERVED_KEYS & set(props): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "schema properties must not define reserved keys 'file' or 'source'")
+    if not isinstance(props.get("lines"), dict) or props["lines"].get("type") != "string": raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "item schema must define 'lines' with type='string'")
+    if not isinstance(req, list) or not all(isinstance(k, str) for k in req) or "lines" not in req or not set(req) <= set(props): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", "item schema 'required' must include 'lines' and be a subset of 'properties'")
+    raw_item["additionalProperties"] = False
+    wire = {"type": "object", "additionalProperties": False, "required": ["items"], "properties": {"items": {"type": "array", "items": raw_item}}}
+    return wire, set(props), set(req), _sha256(json.dumps(wire, sort_keys=True, separators=(",", ":")))
 
 def _preflight_models(endpoint: str, required: list[str], timeout_s: float) -> None:
     status, body = _http_json(f"{endpoint.rstrip('/')}/models", payload=None, timeout_s=min(timeout_s, 10.0))
@@ -165,33 +179,27 @@ def _build_windows(decoded: list[tuple[str, str]], window_chars: int, window_lin
             start += max(1, (end - start) - overlap_lines)
     return windows
 
-def _json_schema(dimensions: list[str]) -> dict:
-    item_props = {"lines": {"type": "string", "minLength": 1}, "quote": {"type": "string", "minLength": 1}, "entity": {"type": "string", "minLength": 1}, "constraint": {"type": "string", "minLength": 1}, "value": {"type": "string", "minLength": 1}, "dimension": {"type": "string", "enum": dimensions}, "severity": {"type": "string", "enum": list(SEVERITIES)}}
-    return {"type": "object", "additionalProperties": False, "required": ["items"], "properties": {"items": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": list(ITEM_KEYS), "properties": item_props}}}}
-
-def _validate_result(obj: object, dimensions: set[str], win: dict) -> dict:
+def _validate_result(obj: object, allowed_keys: set[str], req_keys: set[str], win: dict) -> dict:
     ctx = f"{win['file']}:L{win['start_line']}-L{win['end_line']}"
     if not isinstance(obj, dict) or not isinstance(obj.get("items"), list): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx}: expected {{items: list}}")
-    clean, wlines, allowed_keys = [], _split_lines(win["text"]), set(ITEM_KEYS)
+    clean = []
     for idx, it in enumerate(obj["items"]):
-        if not isinstance(it, dict) or set(it.keys()) != allowed_keys or any(not isinstance(it[k], str) or not it[k].strip() for k in ITEM_KEYS): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: expected exact 7 non-empty string fields")
-        if it["dimension"] not in dimensions or it["severity"] not in SEVERITIES: raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: invalid dimension/severity enum")
-        m = _LINES_RE.match(it["lines"].strip())
-        l1, l2 = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (-1, -1)
-        if not m or not (win["start_line"] <= l1 <= l2 <= win["end_line"]): raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
+        if not isinstance(it, dict) or not (req_keys <= set(it.keys()) <= allowed_keys): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: schema key mismatch")
+        if any(it[k] is None or (isinstance(it[k], str) and not it[k].strip()) for k in req_keys): raise BlockedError("[BLOCKED_SCHEMA_VIOLATION]", f"{ctx} item[{idx}]: empty required field")
+        if not isinstance(it["lines"], str): raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: 'lines' must be a string")
+        l1, l2 = _parse_lines(it["lines"])
+        if l1 < 1 or not (win["start_line"] <= l1 <= l2 <= win["end_line"]): raise BlockedError("[BLOCKED_HALLUCINATED_LINES]", f"{ctx} item[{idx}]: lines '{it['lines']}' invalid/outside window")
         canon = f"L{l1}" if l1 == l2 else f"L{l1}-L{l2}"
-        span = " ".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in wlines[l1 - win["start_line"] : l2 - win["start_line"] + 1])
-        aq, aspan, snums = _alnum(it["quote"]), _alnum(span), set(_nums(span)) | set(_nums(span.replace(",", "")))
-        grams = [aq[i : i + 2] for i in range(len(aq) - 1)]
-        if len(aq) < 2 or (aq not in aspan and sum(1 for g in grams if g in aspan) / len(grams) < 0.6) or any(n not in snums for n in _nums(it["quote"]) + _nums(it["value"])): raise BlockedError("[BLOCKED_UNGROUNDED_QUOTE]", f"{ctx} item[{idx}]: quote/value not grounded in {canon}")
-        clean.append({k: (canon if k == "lines" else it[k]) for k in ITEM_KEYS})
+        clean.append({k: (canon if k == "lines" else it[k]) for k in it})
     return {"relevant": bool(clean), "items": clean}
 
-def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool = False, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
-    hint = f"Canonical constraint keys (use ONLY when semantically matching): {', '.join(keys)}\n" if keys else ""
-    sys_msg = 'Extract ALL verbatim-grounded specs, limits, configs, or anomalies matching the goal from the numbered window. Return ONLY strict JSON matching: {"items": [{"lines": "L7 or L7-L9", "quote": "<short verbatim excerpt from those lines>", "entity": "<subject>", "constraint": "<key>", "value": "<verbatim value>", "dimension": "<from Dimensions>", "severity": "hard_limit|anomaly|info"}]}. Use a listed canonical key only when it semantically matches; otherwise invent a short snake_case key. Severity: hard_limit for numeric limits/must-rules, anomaly for bugs/errata/jitter/failures, info for descriptive specs. If nothing matches, return {"items": []}. Be concise in reasoning; decide once and output JSON.'
-    user_msg = f"Goal: {goal}\nDimensions: {', '.join(dims)}\n{hint}File: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
-    payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": _json_schema(dims)}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
+def _materialize(items: list[dict], win: dict) -> list[dict]:
+    wlines = _split_lines(win["text"])
+    return [{**it, "file": win["file"], "source": "\n".join(ln.split(": ", 1)[1] if ": " in ln else ln for ln in wlines[_parse_lines(it["lines"])[0] - win["start_line"] : _parse_lines(it["lines"])[1] - win["start_line"] + 1])} for it in items]
+
+def _call_map(endpoint: str, model: str, goal: str, wire_schema: dict, allowed_keys: set[str], req_keys: set[str], sys_msg: str, win: dict, max_tokens: int, timeout_s: float, no_think: bool = False, temperature: float = 0.0, presence_penalty: float = 0.0) -> dict:
+    user_msg = f"Goal: {goal}\nFile: {win['file']} [L{win['start_line']}-L{win['end_line']}]\n{win['text']}"
+    payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "response_format": {"type": "json_schema", "json_schema": {"name": "map_extract", "strict": True, "schema": wire_schema}}, "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]}
     if presence_penalty != 0.0: payload["presence_penalty"] = presence_penalty
     if no_think: payload["chat_template_kwargs"] = {"enable_thinking": False}
     status, body = _http_json(f"{endpoint.rstrip('/')}/chat/completions", payload=payload, timeout_s=timeout_s)
@@ -218,77 +226,51 @@ def _call_map(endpoint: str, model: str, goal: str, dims: list[str], keys: list[
     except json.JSONDecodeError as exc:
         if "<think>" in content or "</think>" in content: raise BlockedError("[BLOCKED_THINKING_IN_CONTENT]", f"{ctx}: <think> tag leaked into content (disable thinking or switch model)") from exc
         raise BlockedError("[BLOCKED_INVALID_JSON]", f"{ctx}: invalid content JSON: {exc}") from exc
-    return _validate_result(parsed, set(dims), win)
+    return _validate_result(parsed, allowed_keys, req_keys, win)
 
-def _cached_map(cache_dir: Path, ckey_parts: list, endpoint: str, model: str, goal: str, dims: list[str], keys: list[str], win: dict, max_tokens: int, timeout_s: float, no_think: bool, temperature: float = 0.0, presence_penalty: float = 0.0) -> tuple[dict, bool]:
+def _cached_map(cache_dir: Path, ckey_parts: list, endpoint: str, model: str, goal: str, wire_schema: dict, allowed_keys: set[str], req_keys: set[str], sys_msg: str, win: dict, max_tokens: int, timeout_s: float, no_think: bool, temperature: float = 0.0, presence_penalty: float = 0.0) -> tuple[dict, bool]:
     cpath = cache_dir / _cache_key(ckey_parts)
     if cpath.is_file():
-        try: return _validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win), True
+        try: return _validate_result(json.loads(cpath.read_text(encoding="utf-8")), allowed_keys, req_keys, win), True
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, BlockedError): pass
-    res = _call_map(endpoint, model, goal, dims, keys, win, max_tokens, timeout_s, no_think, temperature, presence_penalty)
+    res = _call_map(endpoint, model, goal, wire_schema, allowed_keys, req_keys, sys_msg, win, max_tokens, timeout_s, no_think, temperature, presence_penalty)
     _atomic_write(cpath, json.dumps(res, ensure_ascii=False) + "\n")
     return res, False
 
-def _reduce_and_render(files_count: int, windows_count: int, relevant_count: int, raw_records: list[dict], raw_jsonl_name: str, max_bytes: int) -> tuple[str, list[dict]]:
-    dedup: dict[tuple, dict] = {}
-    for rec in raw_records:
-        dk = _dedup_key(rec)
-        if dk not in dedup or SEV_RANK[rec["severity"]] < SEV_RANK[dedup[dk]["severity"]]: dedup[dk] = rec
-    records = sorted(dedup.values(), key=lambda r: (r["dimension"], _norm(r["entity"]), _norm(r["constraint"]), _norm(r["value"]), r["file"], r["lines"]))
-    by_ec: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for rec in records: by_ec[(_norm(rec["entity"]), _norm(rec["constraint"]))].append(rec)
-    conflict_keys = {k for k, grp in by_ec.items() if len({_norm(r["value"]) for r in grp}) >= 2}
-    conflicts = [r for k in sorted(conflict_keys) for r in by_ec[k]]
-    non_conflicts = [r for r in records if (_norm(r["entity"]), _norm(r["constraint"])) not in conflict_keys]
-    hard_groups: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
-    for r in non_conflicts:
-        if r["severity"] == "hard_limit": hard_groups[(_norm(r["constraint"]), r["dimension"], _norm(r["entity"]), _norm(r["value"]))].append(r)
-    info_rows, anomaly_rows = [r for r in non_conflicts if r["severity"] == "info"], [r for r in non_conflicts if r["severity"] == "anomaly"]
-    tbl = lambda hdr, rows: ["| " + " | ".join(hdr) + " |", "|" + "|".join(["---"] * len(hdr)) + "|", *rows] if rows else ["_None_"]
-    head = ["# Local Map-Reduce Constraint Matrix", f"- Files: {files_count} | Windows: {windows_count} | Relevant: {relevant_count} | Pruned NONE: {windows_count - relevant_count} | Deduped Records: {len(records)} | Exact-Key Conflicts: {len(conflict_keys)}", f"- Grounding (Stage 4): `read_file` top 3-5 cited `file:lines` spans before freezing contracts. Full JSONL: `{raw_jsonl_name}`", ""]
-    c_rows = [f"| {_cell(r['entity'])} | {_cell(r['constraint'])} | {_cell(r['value'])} | {_cell(r['dimension'])} | {_cell(r['file'])}:{_cell(r['lines'])} | {_cell(r['quote'])} |" for r in conflicts]
-    h_rows = [f"| {_cell(g[0]['dimension'])} | {_cell(g[0]['entity'])} | {_cell(g[0]['constraint'])} | {_cell(g[0]['value'])} | {', '.join(dict.fromkeys(_cell(x['file']) + ':' + _cell(x['lines']) for x in g))} |" for _, g in sorted(hard_groups.items())]
-    a_rows = [f"| {_cell(r['dimension'])} | {_cell(r['entity'])} | {_cell(r['constraint'])} | {_cell(r['value'])} | {_cell(r['file'])}:{_cell(r['lines'])} | {_cell(r['quote'])} |" for r in anomaly_rows]
-    s1, s2, s4 = ["## 1. Exact-Key Conflicts", *tbl(["Entity", "Constraint", "Value", "Dim", "Source", "Quote"], c_rows), ""], ["## 2. Hard Limits & Constraints", *tbl(["Dim", "Entity", "Constraint", "Value", "Sources"], h_rows), ""], ["## 4. Anomalies & Outliers", *tbl(["Dim", "Entity", "Constraint", "Value", "Source", "Quote"], a_rows)]
-    render = lambda s3: "\n".join([*head, *s1, *s2, *s3, *s4]) + "\n"
-    empty_s3 = ["## 3. Info", f"> Omitted info: {len(info_rows)}/{len(info_rows)} rows (see `{raw_jsonl_name}`)", ""] if info_rows else ["## 3. Info", "_None_", ""]
-    if len(render(empty_s3).encode("utf-8")) > max_bytes: raise BlockedError("[BLOCKED_MATRIX_BUDGET]", f"mandatory sections require {len(render(empty_s3).encode('utf-8'))}B > {max_bytes}B (narrow --goal or raise --max-matrix-kb)")
-    i_hdr, kept = ["| Dim | Entity | Constraint | Value | Source |", "|---|---|---|---|---|"], []
-    for idx, r in enumerate(info_rows):
-        row, omitted = f"| {_cell(r['dimension'])} | {_cell(r['entity'])} | {_cell(r['constraint'])} | {_cell(r['value'])} | {_cell(r['file'])}:{_cell(r['lines'])} |", len(info_rows) - (idx + 1)
-        if len(render(["## 3. Info", *i_hdr, *kept, row, *([f"> Omitted info: {omitted}/{len(info_rows)} rows (see `{raw_jsonl_name}`)"] if omitted else []), ""]).encode("utf-8")) > max_bytes: break
-        kept.append(row)
-    omitted = len(info_rows) - len(kept)
-    final_md = render(["## 3. Info", "_None_", ""] if not info_rows else ["## 3. Info", *([*i_hdr, *kept] if kept else []), *([f"> Omitted info: {omitted}/{len(info_rows)} rows (see `{raw_jsonl_name}`)"] if omitted else []), ""])
-    if len(final_md.encode("utf-8")) > max_bytes: raise BlockedError("[BLOCKED_MATRIX_BUDGET]", f"rendered matrix {len(final_md.encode('utf-8'))}B > {max_bytes}B")
-    return final_md, records
+def _write_jsonl(out_path: Path, raw_records: list[dict]) -> list[dict]:
+    dedup = {}
+    for rec in raw_records: dedup.setdefault(_dedup_key(rec), rec)
+    ordered = sorted(dedup.values(), key=lambda r: (r["file"], _parse_lines(r["lines"])[0], _parse_lines(r["lines"])[1], _dedup_key(r)[2]))
+    _atomic_write(out_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ordered))
+    return ordered
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-fast local 9B Map-Reduce preprocessor")
-    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--dimensions", {"default": DEFAULT_DIMENSIONS}), ("--keys", {"default": ""}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--max-matrix-kb", {"type": int, "default": 6}), ("--temperature", {"type": float, "default": 0.0}), ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"})):
+    ap = argparse.ArgumentParser(description="Pure mechanical local LLM batch runner (JSONL + verbatim source backfill)")
+    for flag, kw in (("--inputs", {"nargs": "+", "required": True}), ("--glob", {"default": ""}), ("--goal", {"required": True}), ("--schema", {"default": ""}), ("--system", {"default": ""}), ("--model", {"default": os.environ.get("LOCAL_MR_MODEL", "")}), ("--endpoint", {"default": "http://127.0.0.1:1234/v1"}), ("--out", {"required": True}), ("--cache-dir", {"default": str(Path.home() / ".cache" / "agy-local-mr")}), ("--window-chars", {"type": int, "default": 5000}), ("--window-lines", {"type": int, "default": 0}), ("--overlap-lines", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": 2048}), ("--timeout", {"type": float, "default": 120.0}), ("--temperature", {"type": float, "default": 0.0}), ("--presence-penalty", {"type": float, "default": 0.0}), ("--no-think", {"action": "store_true"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
     try:
         _validate_model_arg(a.model)
-        dims, keys = _validate_common_args(a)
+        _validate_common_args(a)
+        wire_schema, allowed_keys, req_keys, schema_h = _load_item_schema(a.schema)
+        sys_msg = a.system.strip() or DEFAULT_SYSTEM
         files = _collect_files(a.inputs, [x.strip() for x in a.glob.split(",") if x.strip()])
         windows = _build_windows(_decode_files(files), a.window_chars, a.window_lines, a.overlap_lines)
-        cache_dir, goal_h, dims_h, keys_h, preflight_done, relevant_count, raw_records = Path(a.cache_dir), _sha256(a.goal), _sha256(",".join(dims)), _sha256(",".join(keys)), False, 0, []
+        cache_dir, goal_h, sys_h, preflight_done, hits, raw_records = Path(a.cache_dir), _sha256(a.goal), _sha256(sys_msg), False, 0, []
         with contextlib.ExitStack() as stack:
             for win in windows:
-                ck = [CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, dims_h, keys_h, win["file"], _sha256(win["text"])]
+                ck = [CACHE_SCHEMA_VERSION, a.model, bool(a.no_think), round(a.temperature, 4), round(a.presence_penalty, 4), goal_h, schema_h, sys_h, win["file"], _sha256(win["text"])]
                 cpath, result = cache_dir / _cache_key(ck), None
                 if cpath.is_file():
-                    try: result = _validate_result(json.loads(cpath.read_text(encoding="utf-8")), set(dims), win)
+                    try: result = _validate_result(json.loads(cpath.read_text(encoding="utf-8")), allowed_keys, req_keys, win)
                     except (OSError, UnicodeDecodeError, json.JSONDecodeError, BlockedError): result = None
                 if result is None:
                     if not preflight_done: stack.enter_context(_gpu_lock(True, True)); _preflight_models(a.endpoint, [a.model], a.timeout); preflight_done = True
-                    result, _ = _cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, dims, keys, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
-                if result["relevant"]: relevant_count += 1; raw_records.extend({**it, "file": win["file"]} for it in result["items"])
-        out_path, raw_path = Path(a.out), Path(f"{a.out}.raw.jsonl")
-        md, deduped = _reduce_and_render(len(files), len(windows), relevant_count, raw_records, raw_path.name, a.max_matrix_kb * 1024)
-        _atomic_write(raw_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in deduped))
-        _atomic_write(out_path, md)
+                    result, _ = _cached_map(cache_dir, ck, a.endpoint, a.model, a.goal, wire_schema, allowed_keys, req_keys, sys_msg, win, a.max_tokens, a.timeout, a.no_think, a.temperature, a.presence_penalty)
+                if result["relevant"]: hits += 1; raw_records.extend(_materialize(result["items"], win))
+        out_path = Path(a.out)
+        deduped = _write_jsonl(out_path, raw_records)
+        print(f"[OK] local_map_reduce: files={len(files)} windows={len(windows)} hits={hits} empty={len(windows) - hits} records={len(deduped)} out={out_path}")
         return 0
     except BlockedError as exc: print(f"{exc.code}: {exc.message}", file=sys.stderr); return 2
 
