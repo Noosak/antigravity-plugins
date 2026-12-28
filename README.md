@@ -15,6 +15,7 @@ python -B scripts/_plugin_verifier.py --route --repo <dir> [--query <topic>] [--
 python -B scripts/_plugin_verifier.py --sync-status .
 python -B scripts/skill_recall.py --git-diff <repo>
 python -B scripts/local_map_reduce.py --inputs <dir> --goal "<objective>" --model <4b-or-8b-id> --out <report.md>
+python -B scripts/local_recall_loop.py --inputs <dir> --goal "<objective>" --sub-queries "<q1|q2>" --model <4b-id> --embed-model <embed-id> [--escalate-model <9b-id>] --out <report.md>
 ```
 
 ## New-Machine Bootstrap Checklist (Machine-Local State, Not Committed)

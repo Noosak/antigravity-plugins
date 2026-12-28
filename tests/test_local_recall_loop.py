@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""CPU-offline unit tests for scripts/local_recall_loop.py."""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PLUGINS_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGINS_ROOT / "scripts"))
+
+import local_recall_loop as loop  # noqa: E402
+import skill_recall_hook as hook  # noqa: E402
+
+
+class _MockServer:
+    def __init__(self, models: list[str], embed_fn, chat_fn):
+        self.models = models
+        self.embed_fn = embed_fn
+        self.chat_fn = chat_fn
+        self.events: list[tuple[str, str, bool]] = []
+        self.chat_payloads: list[dict] = []
+        self.lock = threading.Lock()
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _reply(self, code: int, obj: dict) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    with parent.lock:
+                        parent.events.append(("models", "", hook._mr_lock_active()))
+                    self._reply(200, {"data": [{"id": m} for m in parent.models]})
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                locked = hook._mr_lock_active()
+                if self.path == "/v1/embeddings":
+                    with parent.lock:
+                        parent.events.append(("embed", payload["model"], locked))
+                    self._reply(200, {"data": [{"index": i, "embedding": v} for i, v in enumerate(parent.embed_fn(payload["input"]))]})
+                    return
+                if self.path == "/v1/chat/completions":
+                    with parent.lock:
+                        parent.events.append(("chat", payload["model"], locked))
+                        parent.chat_payloads.append(payload)
+                    self._reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(parent.chat_fn(payload))}}]})
+                    return
+                self._reply(404, {"error": "not found"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def __enter__(self) -> "_MockServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+def _run(args: list[str]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = loop.main(args)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestLocalRecallLoop(unittest.TestCase):
+    def test_budget_and_lf(self) -> None:
+        p = PLUGINS_ROOT / "scripts" / "local_recall_loop.py"
+        raw = p.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertLess(len(raw.decode("utf-8").splitlines()), 200)
+
+    def test_guardrails_before_embeddings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            f = td / "a.md"
+            f.write_text("## S\nhello\n", encoding="utf-8")
+            base = ["--inputs", str(f), "--goal", "g", "--model", "qwen3.5-4b", "--out", str(td / "out.md"), "--cache-dir", str(td / "c")]
+            rc, _, err = _run([*base, "--sub-queries", "q1"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[BLOCKED_EMBED_MODEL_REQUIRED]", err)
+            rc, _, err = _run([*base, "--sub-queries", "q1", "--embed-model", "qwen3.5-4b"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[BLOCKED_INVALID_EMBED_MODEL]", err)
+            rc, _, err = _run([*base, "--sub-queries", " | ", "--embed-model", "qwen3-embed-4b"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[BLOCKED_SUBQUERIES_REQUIRED]", err)
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-4b"], lambda xs: [[1.0, 0.0]] * len(xs), lambda p: {"relevant": False, "items": []}) as srv:
+                rc, _, err = _run([*base, "--sub-queries", "q1", "--embed-model", "qwen3-embed-4b", "--escalate-model", "missing-9b", "--endpoint", srv.endpoint])
+                self.assertEqual(rc, 2)
+                self.assertIn("[BLOCKED_MODEL_NOT_FOUND]", err)
+                self.assertEqual([e[0] for e in srv.events], ["models"])
+
+    def test_three_phase_order_lock_and_zero_cloud_spillover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            doc = td / "spec.md"
+            doc.write_text(
+                "## Voltage\nVDD 3.3V\n"
+                "## Stackup\n4-layer FR4 1.6mm\n"
+                "## Noise\nmentions stackup in passing\n"
+                "## Lunch\nsoup and rice\n",
+                encoding="utf-8",
+            )
+
+            def embed_fn(texts: list[str]) -> list[list[float]]:
+                out = []
+                for t in texts:
+                    if t.startswith("Instruct:"):
+                        out.append([1.0, 0.0])
+                    elif "VDD 3.3V" in t:
+                        out.append([0.98, 0.2])
+                    elif "4-layer FR4" in t:
+                        out.append([0.95, 0.31])
+                    elif "mentions stackup" in t:
+                        out.append([0.80, 0.60])
+                    else:
+                        out.append([0.05, 0.99])
+                return out
+
+            def chat_fn(payload: dict) -> dict:
+                txt = payload["messages"][1]["content"]
+                if payload["model"] == "qwen3.5-4b":
+                    return {"relevant": True, "items": [{"dimension": "limit", "entity": "VDD", "constraint": "max_v", "value": "3.3V", "severity": "hard_limit", "quote": "VDD 3.3V", "lines": "L2"}]}
+                if "4-layer FR4" in txt:
+                    return {"relevant": True, "items": [{"dimension": "config", "entity": "PCB", "constraint": "stackup", "value": "4-layer 1.6mm", "severity": "hard_limit", "quote": "4-layer FR4 1.6mm", "lines": "L4"}]}
+                return {"relevant": False, "items": []}
+
+            out_p = td / "report.md"
+            with _MockServer(["qwen3-embed-4b", "qwen3.5-4b", "qwen3.5-9b"], embed_fn, chat_fn) as srv:
+                rc, stdout, err = _run([
+                    "--inputs", str(doc), "--goal", "extract limits", "--sub-queries", "voltage|stackup",
+                    "--model", "qwen3.5-4b", "--escalate-model", "qwen3.5-9b",
+                    "--embed-model", "qwen3-embed-4b", "--embed-threshold", "0.55",
+                    "--endpoint", srv.endpoint, "--out", str(out_p), "--cache-dir", str(td / "c"),
+                ])
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(all(ev[2] for ev in srv.events), srv.events)
+                seq = [(ev[0], ev[1]) for ev in srv.events]
+                self.assertEqual(seq, [
+                    ("models", ""),
+                    ("embed", "qwen3-embed-4b"),
+                    ("chat", "qwen3.5-4b"),
+                    ("chat", "qwen3.5-9b"),
+                    ("chat", "qwen3.5-9b"),
+                ])
+            self.assertFalse(hook._mr_lock_active())
+            self.assertIn("phase_c_checked=2 phase_c_recovered=1", stdout)
+            md = out_p.read_text(encoding="utf-8")
+            self.assertIn("VDD", md)
+            self.assertIn("4-layer 1.6mm", md)
+            self.assertNotIn("Recall Audit", md)
+            self.assertNotIn("mentions stackup", md)
+
+    def test_plain_text_20_line_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "raw.log"
+            fp.write_text("\n".join(f"log line {i}" for i in range(1, 46)) + "\n", encoding="utf-8")
+            secs = loop._split_sections([("raw.log", fp)], window_chars=5000)
+            self.assertEqual([(s["start_line"], s["end_line"]) for s in secs], [(1, 20), (21, 40), (41, 45)])
+
+
+if __name__ == "__main__":
+    unittest.main()
