@@ -141,8 +141,6 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, drift_due: bool, sk
     dirty_diffs: list[str] = []
     dirty_repos: list[Path] = []
     for r in repos:
-        if not sr.has_git_diff(r):
-            continue
         d = sr.read_git_diff_raw(r)
         if d:
             dirty_diffs.append(d)

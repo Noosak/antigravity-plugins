@@ -16,6 +16,8 @@ python -B scripts/_plugin_verifier.py --sync-status .
 python -B scripts/skill_recall.py --git-diff <repo>
 ```
 
+Write `<= 4` lines (`<= 220 B`) of frozen invariants to `<artifactDir>/scratch/.task_anchor.md` and `skill_recall_hook.py` re-injects `[Design Anchor]` automatically after compaction or 25-step drift.
+
 ## New-Machine Bootstrap Checklist (Machine-Local State, Not Committed)
 1. **Toolchain `PATH`**: Ensure `clang` (LLVM) is on user `PATH` so `fw-context` macro extraction (`clang -dM -E`) runs cleanly.
 2. **Local Embedding Runtime (Optional, Diff-Only)**: Install LM Studio (`lms`) and download `text-embedding-qwen3-embedding-4b` (fast `<1s` semantic shortlist; `skill_recall_hook.py` only queries it when a repo has an active git/branch diff and falls back to 0-GPU offline lexical otherwise). Mount on demand with `--ttl 300` so GPU VRAM releases when idle:

@@ -133,7 +133,6 @@ class TestSkillRecallHook(unittest.TestCase):
                 return []
 
             with (
-                mock.patch.object(sr, "has_git_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
@@ -172,7 +171,7 @@ class TestSkillRecallHook(unittest.TestCase):
             (repo / ".git").mkdir(parents=True)
             p = {"conversationId": "c9", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General architecture question here"}
             with (
-                mock.patch.object(sr, "has_git_diff", return_value=False),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=""),
                 mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("clean repo must never wake GPU")),
                 mock.patch.object(sr, "embed_texts", side_effect=AssertionError("clean repo must never wake GPU")),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
@@ -194,7 +193,7 @@ class TestSkillRecallHook(unittest.TestCase):
 
             p = {"conversationId": "c10", "artifactDirectoryPath": td, "cwd": str(ws), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Inspect peripheral interrupt"}
             with (
-                mock.patch.object(sr, "has_git_diff", return_value=False),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=""),
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
                 mock.patch.object(sr, "rank_lexical_only", side_effect=spy_lex),
@@ -258,12 +257,15 @@ class TestSkillRecallHook(unittest.TestCase):
             chunks = _sample_chunks()
             vecs = [[1.0, 0.0], [0.0, 1.0], [0.2, 0.8], [0.1, 0.9]]
             p = {"conversationId": "br1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Check JTAG-DP STICKYERR clear path"}
+            real_base_sha = sr._branch_base_sha
             with (
+                mock.patch.object(sr, "_branch_base_sha", wraps=real_base_sha) as spy_base,
                 mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
                 mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
                 mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0], [1.0, 0.0]]),
             ):
                 out = hook.process_payload(p)
+            self.assertEqual(spy_base.call_count, 1)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("[Skill Recall | SEMANTIC]", msg)
             self.assertIn("p/debug-probe-protocols:L18", msg)
@@ -305,7 +307,7 @@ class TestSkillRecallHook(unittest.TestCase):
 
             # Turn 0 initializes last_step=0, max_step=0
             with (
-                mock.patch.object(sr, "has_git_diff", return_value=False),
+                mock.patch.object(sr, "read_git_diff_raw", return_value=""),
                 mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
             ):
                 hook.process_payload({"conversationId": "sc1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "General setup discussion here"})
@@ -315,7 +317,6 @@ class TestSkillRecallHook(unittest.TestCase):
             # Compaction to step=2 with short reply "继续" and active branch diff:
             # must trigger [Design Anchor] AND embed ONLY diff_q (not short noise "继续")
             with (
-                mock.patch.object(sr, "has_git_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
                 mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
@@ -338,7 +339,6 @@ class TestSkillRecallHook(unittest.TestCase):
             p = {"conversationId": "c_force_off", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
             with (
                 mock.patch.dict(os.environ, {"SKILL_RECALL_FORCE_OFFLINE": "1"}),
-                mock.patch.object(sr, "has_git_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
                 mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not call LM Studio when forced offline")),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
