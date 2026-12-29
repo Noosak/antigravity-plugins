@@ -49,11 +49,13 @@ def _save_state(path: Path, state: dict, active_conv: str) -> None:
 def _discover_repos(cwd: Path) -> list[Path]:
     if not cwd.is_dir():
         return []
-    if (cwd / ".git").exists():
-        return [cwd]
+    resolved = cwd.resolve()
+    for anc in (resolved, *resolved.parents):
+        if (anc / ".git").exists():
+            return [anc]
     repos: list[Path] = []
     try:
-        for child in sorted(cwd.iterdir()):
+        for child in sorted(resolved.iterdir()):
             if child.is_dir() and not child.name.startswith(".") and (child / ".git").exists():
                 repos.append(child)
                 if len(repos) >= MAX_CHILD_REPOS:

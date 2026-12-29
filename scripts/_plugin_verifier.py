@@ -20,7 +20,7 @@ from pathlib import Path
 
 COMBINED_RULES_MAX_BYTES = 3072
 SELF_MAX_LINES = 450
-SKIP_DIRS = {".git", "target", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", "build"}
+SKIP_DIRS = {".git", "target", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", "build", ".build", "managed_components", ".fw-context"}
 _PATH_LEAK_RE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/][A-Za-z0-9._\\/\-]+|/(?:home|Users)/[A-Za-z0-9._-]+/\S+)")
 FORBIDDEN_SUPERPROJECT_PATHS = (
     "tools/agy-gate",
@@ -35,6 +35,8 @@ SUPERPROJECT_LF_FILES = (
     "CONTRIBUTING.md",
     "config/coarse_routes.toml",
     "scripts/_plugin_verifier.py",
+    "scripts/skill_recall.py",
+    "scripts/skill_recall_hook.py",
 )
 
 
@@ -246,10 +248,10 @@ def route_repo(plugins_root: Path, repo: Path, query: str | None, files_arg: str
     kb_path = plugins_root / "global-skill-router" / "kb_providers.json"
     kb_all = json.loads(kb_path.read_text(encoding="utf-8")).get("providers", []) if kb_path.is_file() else []
     shallow = _walk_shallow(repo)
-    root_files = {p for p in shallow if "/" not in p}
+    shallow_names = {p.rsplit("/", 1)[-1] for p in shallow}
     fps, skills, mcps, kb_ids = [], set(), set(), set()
     for fp in cfg.get("repo_fingerprints", []):
-        hit = any(f in root_files for f in fp.get("files", [])) or any(
+        hit = any(f in shallow_names for f in fp.get("files", [])) or any(
             _glob_match(p, g) for g in fp.get("globs", []) for p in shallow
         )
         if hit:

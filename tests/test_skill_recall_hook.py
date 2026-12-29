@@ -122,7 +122,7 @@ class TestSkillRecallHook(unittest.TestCase):
             (child / ".git").mkdir(parents=True)
             (child / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
             repos = hook._discover_repos(ws)
-            self.assertEqual(repos, [child])
+            self.assertEqual(repos, [child.resolve()])
             p = {"conversationId": "c8", "artifactDirectoryPath": td, "cwd": str(ws), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": ""}
             fake_diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1 @@\n+// x\n+let tok = 1;\n"
             captured: dict = {}
@@ -347,6 +347,14 @@ class TestSkillRecallHook(unittest.TestCase):
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("OFFLINE-LEXICAL", msg)
             self.assertIn("debug-probe-protocols:L18", msg)
+
+    def test_discover_repos_walks_up_from_subdirectory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "host"
+            sub = repo / "wireless-cmsis-dap" / "cli" / "src"
+            (repo / ".git").mkdir(parents=True)
+            sub.mkdir(parents=True)
+            self.assertEqual(hook._discover_repos(sub), [repo.resolve()])
 
 
 if __name__ == "__main__":

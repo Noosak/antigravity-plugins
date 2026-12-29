@@ -372,30 +372,47 @@ def _git_run(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     except (OSError, subprocess.TimeoutExpired): return subprocess.CompletedProcess(args, 127, "", "")
 
 
-def _branch_base_sha(repo: Path) -> str | None:
+def _current_branch(repo: Path) -> str | None:
+    dot_git = repo / ".git"
+    try:
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("gitdir:"):
+                gd = Path(raw.split(":", 1)[1].strip())
+                dot_git = gd if gd.is_absolute() else (repo / gd).resolve()
+        if (head := dot_git / "HEAD").is_file():
+            txt = head.read_text(encoding="utf-8", errors="replace").strip()
+            return txt[16:] if txt.startswith("ref: refs/heads/") else None
+    except OSError:
+        pass
     br = _git_run(repo, ["symbolic-ref", "--short", "-q", "HEAD"])
-    if br.returncode != 0 or br.stdout.strip() in ("", "main", "master"): return None
+    return br.stdout.strip() if br.returncode == 0 else None
+
+
+def _branch_base_sha(repo: Path) -> str | None:
+    if (_current_branch(repo) or "") in ("", "main", "master"): return None
     best: str | None = None
-    for cand in ("main", "master", "origin/main", "origin/master"):
-        mb = _git_run(repo, ["merge-base", "HEAD", cand])
-        sha = mb.stdout.strip()
-        if mb.returncode != 0 or not sha or sha == best: continue
-        if best is None or _git_run(repo, ["merge-base", "--is-ancestor", best, sha]).returncode == 0:
-            best = sha
+    for pair in (("main", "origin/main"), ("master", "origin/master")):
+        for cand in pair:
+            mb = _git_run(repo, ["merge-base", "HEAD", cand])
+            sha = mb.stdout.strip()
+            if mb.returncode != 0 or not sha or sha == best: continue
+            if best is None or _git_run(repo, ["merge-base", "--is-ancestor", best, sha]).returncode == 0:
+                best = sha
+        if best is not None:
+            break
     return best
-
-
-def has_git_diff(repo: Path) -> bool:
-    if (base := _branch_base_sha(repo)): return _git_run(repo, ["diff", "--quiet", base]).returncode == 1
-    r = _git_run(repo, ["status", "--porcelain", "--untracked-files=no"])
-    return r.returncode == 0 and bool(r.stdout.strip())
 
 
 def read_git_diff_raw(repo: Path) -> str:
     if (base := _branch_base_sha(repo)):
-        r = _git_run(repo, ["diff", "--unified=0", base])
+        r = _git_run(repo, ["diff", "--unified=0", "--ignore-submodules=all", base])
         return r.stdout if r.returncode == 0 else ""
-    return "\n".join(r.stdout for args in (["diff", "--unified=0"], ["diff", "--cached", "--unified=0"]) if (r := _git_run(repo, args)).returncode == 0 and r.stdout)
+    r = _git_run(repo, ["diff", "--unified=0", "--ignore-submodules=all", "HEAD"])
+    if r.returncode == 0:
+        return r.stdout
+    r_init = _git_run(repo, ["diff", "--cached", "--unified=0", "--ignore-submodules=all"])
+    return r_init.stdout if r_init.returncode == 0 else ""
 
 
 def read_git_diff_query(repo: Path, max_chars: int = 3000) -> str:

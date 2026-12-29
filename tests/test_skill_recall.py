@@ -304,26 +304,36 @@ class TestSkillRecall(unittest.TestCase):
             git(repo, "init", "-b", "main")
             git(repo, "config", "user.email", "test@example.com")
             git(repo, "config", "user.name", "Test")
+            # Unborn HEAD with newly staged file must fall back to --cached
             (repo / "base.rs").write_text("fn a() -> u32 { 1 }\n", encoding="utf-8")
             git(repo, "add", "base.rs")
+            self.assertIn("base.rs", sr.read_git_diff_raw(repo))
+
             git(repo, "commit", "-m", "init")
-            self.assertFalse(sr.has_git_diff(repo))
             self.assertEqual(sr.read_git_diff_raw(repo), "")
 
+            # On main: staged + unstaged edits to same file captured in single diff without duplicate headers
+            (repo / "base.rs").write_text("fn a() -> u32 { 10 }\n", encoding="utf-8")
+            git(repo, "add", "base.rs")
+            (repo / "base.rs").write_text("fn a() -> u32 { 11 }\n", encoding="utf-8")
+            main_raw = sr.read_git_diff_raw(repo)
+            self.assertEqual(main_raw.count("diff --git a/base.rs b/base.rs"), 1)
+            self.assertIn("fn a() -> u32 { 11 }", main_raw)
+            git(repo, "reset", "--hard", "HEAD")
+
             git(repo, "switch", "-c", "feat/branch-recall")
-            self.assertFalse(sr.has_git_diff(repo))
+            self.assertEqual(sr.read_git_diff_raw(repo), "")
             (repo / "base.rs").write_text("fn a() -> u32 { 2 }\n", encoding="utf-8")
             git(repo, "add", "base.rs")
             git(repo, "commit", "-m", "small commit on branch")
             # Working tree is clean, but branch has cumulative diff against main merge-base
-            self.assertTrue(sr.has_git_diff(repo))
             raw = sr.read_git_diff_raw(repo)
             self.assertIn("base.rs", raw)
             self.assertIn("fn a() -> u32 { 2 }", raw)
 
             # Advance main independently: merge-base must isolate branch diff from unrelated main commits
             git(repo, "switch", "main")
-            self.assertFalse(sr.has_git_diff(repo))
+            self.assertEqual(sr.read_git_diff_raw(repo), "")
             (repo / "unrelated_main.rs").write_text("fn m() {}\n", encoding="utf-8")
             git(repo, "add", "unrelated_main.rs")
             git(repo, "commit", "-m", "advance main")
@@ -364,6 +374,11 @@ class TestSkillRecall(unittest.TestCase):
             self.assertNotIn("esp-idf", fps_host)
             fps_term = sr.detect_repo_fingerprints(root / "term", sr.PLUGINS_ROOT)
             self.assertIn("esp-idf", fps_term)
+            # Parity check: _plugin_verifier --route must match nested manifests identically
+            r = subprocess.run([sys.executable, "-B", str(SCRIPTS_DIR / "_plugin_verifier.py"), "--route", "--repo", str(root / "host"), "--json"], capture_output=True, text=True, check=True)
+            data = json.loads(r.stdout)
+            self.assertIn("rust-crate", data["fingerprints"])
+            self.assertNotIn("esp-idf", data["fingerprints"])
 
     def test_script_budgets_and_lf(self) -> None:
         for name, limit in (("skill_recall.py", 500), ("skill_recall_hook.py", 350)):
