@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,6 @@ from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
-import local_map_reduce as mr  # noqa: E402
 import skill_recall as sr  # noqa: E402
 import skill_recall_hook as hook  # noqa: E402
 
@@ -330,72 +330,23 @@ class TestSkillRecallHook(unittest.TestCase):
             self.assertIn("src/probe.c", seen_embeds[0][0])
             self.assertNotIn("继续", seen_embeds[0][0])
 
-    def test_mr_lock_forces_offline_lexical(self) -> None:
+    def test_force_offline_env_skips_gpu_even_with_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             (repo / ".git").mkdir(parents=True)
             fake_diff = "diff --git a/probe.c b/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
-            p = {"conversationId": "c_mr_lock", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
+            p = {"conversationId": "c_force_off", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
             with (
-                mr._mem_lock(),
+                mock.patch.dict(os.environ, {"SKILL_RECALL_FORCE_OFFLINE": "1"}),
                 mock.patch.object(sr, "has_git_diff", return_value=True),
                 mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
-                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not call LM Studio while map-reduce lock is held")),
+                mock.patch.object(sr, "detect_embed_model", side_effect=AssertionError("must not call LM Studio when forced offline")),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
             ):
                 out = hook.process_payload(p)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("OFFLINE-LEXICAL", msg)
             self.assertIn("debug-probe-protocols:L18", msg)
-
-    def test_hook_holds_shared_lock_across_http_and_allows_concurrent_hooks(self) -> None:
-        import threading
-        chunks = _sample_chunks()
-        vecs = [[1.0, 0.0], [0.0, 1.0], [0.2, 0.8], [0.1, 0.9]]
-        entered = threading.Event()
-        release = threading.Event()
-        observed_ex_during_http: list[bool] = []
-        observed_sh_during_http: list[bool] = []
-
-        def fake_embed(texts, model, timeout_s):
-            with mr._gpu_lock(True, False) as got_ex:
-                observed_ex_during_http.append(got_ex)
-            with hook._try_shared_gpu_lock() as got_sh:
-                observed_sh_during_http.append(got_sh)
-            entered.set()
-            release.wait(timeout=3.0)
-            return [[1.0, 0.0] for _ in texts]
-
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "repo"
-            (repo / ".git").mkdir(parents=True)
-            fake_diff = "diff --git a/probe.c b/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
-            p1 = {"conversationId": "sh1", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
-            p2 = {"conversationId": "sh2", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"}
-            res: list[dict] = []
-            with (
-                mock.patch.object(sr, "has_git_diff", return_value=True),
-                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
-                mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
-                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, {}, chunks, vecs)),
-                mock.patch.object(sr, "embed_texts", side_effect=fake_embed),
-                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
-            ):
-                t1 = threading.Thread(target=lambda: res.append(hook.process_payload(p1)))
-                t1.start()
-                self.assertTrue(entered.wait(timeout=3.0))
-                self.assertEqual(observed_ex_during_http, [False])
-                self.assertEqual(observed_sh_during_http, [True])
-                # Second hook can acquire shared lock simultaneously while first is in HTTP!
-                with hook._try_shared_gpu_lock() as got_sh2:
-                    self.assertTrue(got_sh2)
-                release.set()
-                t1.join(timeout=3.0)
-                with mr._gpu_lock(True, False) as got_ex_after:
-                    self.assertTrue(got_ex_after)
-                out2 = hook.process_payload(p2)
-            self.assertIn("SEMANTIC", res[0]["injectSteps"][0]["systemMessage"]["systemMessage"])
-            self.assertIn("SEMANTIC", out2["injectSteps"][0]["systemMessage"]["systemMessage"])
 
 
 if __name__ == "__main__":

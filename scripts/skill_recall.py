@@ -90,7 +90,7 @@ def detect_repo_fingerprints(repo: Path, plugins_root: Path = PLUGINS_ROOT) -> s
     if not toml_path.is_file() or not repo.is_dir(): return set()
     try: fps_cfg = tomllib.loads(toml_path.read_text(encoding="utf-8")).get("repo_fingerprints", [])
     except Exception: return set()
-    skip = {".git", "target", "build", "node_modules", "venvs", ".venv", "__pycache__", ".cargo"}
+    skip = {".git", "target", "build", ".build", "managed_components", "node_modules", "venvs", ".venv", "__pycache__", ".cargo", ".fw-context"}
     shallow: list[str] = []
     for cur, dirs, files in os.walk(repo):
         rel = Path(cur).relative_to(repo)
@@ -99,10 +99,10 @@ def detect_repo_fingerprints(repo: Path, plugins_root: Path = PLUGINS_ROOT) -> s
             shallow.append((rel / fn).as_posix() if str(rel) != "." else fn)
             if len(shallow) >= 4096: break
         if len(shallow) >= 4096: break
-    root_files = {p for p in shallow if "/" not in p}
+    shallow_names = {p.rsplit("/", 1)[-1] for p in shallow}
     hits: set[str] = set()
     for fp in fps_cfg:
-        if any(f in root_files for f in fp.get("files", [])) or any(fnmatch.fnmatch(p, g[3:] if g.startswith("**/") else g) for g in fp.get("globs", []) for p in shallow):
+        if any(f in shallow_names for f in fp.get("files", [])) or any(fnmatch.fnmatch(p, g[3:] if g.startswith("**/") else g) for g in fp.get("globs", []) for p in shallow):
             hits.add(fp["id"])
     return hits
 

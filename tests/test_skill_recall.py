@@ -350,6 +350,27 @@ class TestSkillRecall(unittest.TestCase):
             self.assertIn("branch_only.rs", raw3)
             self.assertNotIn("origin_ahead.rs", raw3)
 
+    def test_detect_repo_fingerprints_nested_manifests_and_skip_build_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "host" / "nested").mkdir(parents=True)
+            (root / "host" / "nested" / "Cargo.toml").write_text('[workspace]\n', encoding="utf-8")
+            (root / "host" / ".build" / "fake").mkdir(parents=True)
+            (root / "host" / ".build" / "fake" / "sdkconfig").write_text("", encoding="utf-8")
+            (root / "term" / "a" / "b" / "c").mkdir(parents=True)
+            (root / "term" / "a" / "b" / "c" / "sdkconfig.defaults").write_text("", encoding="utf-8")
+            fps_host = sr.detect_repo_fingerprints(root / "host", sr.PLUGINS_ROOT)
+            self.assertIn("rust-crate", fps_host)
+            self.assertNotIn("esp-idf", fps_host)
+            fps_term = sr.detect_repo_fingerprints(root / "term", sr.PLUGINS_ROOT)
+            self.assertIn("esp-idf", fps_term)
+
+    def test_script_budgets_and_lf(self) -> None:
+        for name, limit in (("skill_recall.py", 500), ("skill_recall_hook.py", 350)):
+            raw = (SCRIPTS_DIR / name).read_bytes()
+            self.assertNotIn(b"\r", raw, f"{name} must use LF")
+            self.assertLess(len(raw.splitlines()), limit, f"{name} exceeded {limit} lines")
+
 
 if __name__ == "__main__":
     unittest.main()
