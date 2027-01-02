@@ -413,6 +413,25 @@ class TestSkillRecall(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("call_gdma_reset_helper", captured_q["query_text"])
 
+    def test_diff_wrapper_tokens_do_not_hijack_lexical_recall(self) -> None:
+        cfg = sr.load_recall_config(sr.PLUGINS_ROOT)
+        self.assertIn("local-retrieval-engineering", cfg["exclude_skills"])
+        self.assertIn("kicad-pareto-layout", cfg["ecosystem_gates"])
+        self.assertIn("circuit-as-code-review", cfg["ecosystem_gates"])
+        chunks = [
+            {"file": "a/skills/local-retrieval-engineering/SKILL.md", "source": "a/local-retrieval-engineering:L20", "heading": "Diff", "text": "Filter git diff query tokens before ranking."},
+            {"file": "h/skills/kicad-pareto-layout/SKILL.md", "source": "h/kicad-pareto-layout:L52", "heading": "Layout", "text": "Keep 10 mm diff pair spacing on layout."},
+            {"file": "e/skills/esp-idf-dev/SKILL.md", "source": "e/esp-idf-dev:L26", "heading": "GDMA", "text": "Verify gdma_reset channel rx placement in iram."},
+            {"file": "c/skills/other/SKILL.md", "source": "c/other:L1", "heading": "Misc", "text": "Unrelated filler text for idf baseline."},
+        ]
+        diff_q = sr.filter_diff_text("diff --git a/src/dma.c b/src/dma.c\n@@ -10,4 +10,5 @@ static void arm_rx(int chan)\n+gdma_reset(chan);\n")
+        self.assertNotIn("diff --git", diff_q)
+        self.assertNotIn("@@ -10,4", diff_q)
+        hits = sr.rank_lexical_only(chunks, diff_q, top_k=3, min_score=0.28, allowed_signals={"c-cpp-cmake", ".c"}, ecosystem_gates=cfg["ecosystem_gates"])
+        sources = [c["source"] for _, c in hits]
+        self.assertNotIn("a/local-retrieval-engineering:L20", sources)
+        self.assertNotIn("h/kicad-pareto-layout:L52", sources)
+
     def test_tla_cfg_route_matches_formal_and_rejects_generic_cfg(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -432,6 +451,21 @@ class TestSkillRecall(unittest.TestCase):
                     self.assertIn("protocol-model-checking", skills, (rel, skills))
                 else:
                     self.assertNotIn("protocol-model-checking", skills, (rel, skills))
+
+    def test_no_exclude_uses_isolated_cache_subdir(self) -> None:
+        seen_dirs: list[Path] = []
+
+        def spy_sync(root, cache_dir, model, **kw):
+            seen_dirs.append(cache_dir)
+            return ([], [], 0)
+
+        with (
+            mock.patch.object(sr, "detect_embed_model", return_value="mock-emb"),
+            mock.patch.object(sr, "sync_index", side_effect=spy_sync),
+        ):
+            self.assertEqual(sr.main(["--build-only"]), 0)
+            self.assertEqual(sr.main(["--no-exclude", "--build-only"]), 0)
+        self.assertEqual(seen_dirs, [sr.DEFAULT_CACHE_DIR, sr.DEFAULT_CACHE_DIR / "all"])
 
     def test_script_budgets_and_lf(self) -> None:
         for name, limit in (("skill_recall.py", 500), ("skill_recall_hook.py", 350)):

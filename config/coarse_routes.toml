@@ -181,7 +181,7 @@ recall = ["local-retrieval-engineering"]
 
 [recall]
 exclude_plugins = ["gemini-api", "cad", "google-antigravity-sdk", "context7", "science-overview"]
-exclude_skills = ["interrogate", "show-me-your-work", "tdd", "unslop", "blast-radius", "gitea-swarm-ops"]
+exclude_skills = ["interrogate", "show-me-your-work", "tdd", "unslop", "blast-radius", "gitea-swarm-ops", "local-retrieval-engineering"]
 min_score = 0.48
 offline_min_score = 0.28
 max_per_skill = 1
@@ -194,4 +194,6 @@ freertos-dev = ["esp-idf", "freertos", "vtask", "xsemaphore", "rtos"]
 zephyr-dev = ["zephyr", ".dts", ".overlay", "zephyr", "k_mutex", "k_event", "west"]
 hardware-architecture = ["kicad-pcb", "pcb", "schematic", "bom", "power_tree", "derating"]
 kicad-audit-gate = ["kicad-pcb", ".kicad_pcb", ".kicad_sch", "kicad", "drc", "footprint"]
+kicad-pareto-layout = ["kicad-pcb", ".kicad_pcb", "kicad", "floorplan", "freerouting"]
+circuit-as-code-review = ["kicad-pcb", "skidl", "lcsc", "easyeda", "netlist"]
 pcb-cross-verification = ["kicad-pcb", ".cir", ".sp", "spice", "ngspice"]

@@ -348,6 +348,40 @@ class TestSkillRecallHook(unittest.TestCase):
             self.assertIn("OFFLINE-LEXICAL", msg)
             self.assertIn("debug-probe-protocols:L18", msg)
 
+    def test_bilingual_long_anchor_keeps_all_four_lines_and_semantic_filters_stale_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text(
+                "# Active Anchor\n"
+                "  #42 Owner: 唯一权威目标总线状态模块与底层驱动接口所有权收敛边界说明\n"
+                "- Delete: 删除冗余影子布尔位与跨层事后对账同步函数及遗留兼容垫片\n"
+                "- Converge: 电平触发停机排空释放不变量并对称恢复共享外设引脚\n"
+                "- Falsify: cargo test -p wdap-core teardown_drain_gate\n",
+                encoding="utf-8",
+            )
+            block = hook._load_design_anchor({"artifactDirectoryPath": td})
+            self.assertLessEqual(len(block.encode("utf-8")), 340)
+            for tag in ("#42 Owner:", "Delete:", "Converge:", "Falsify:"):
+                self.assertIn(tag, block, block)
+
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            fake_diff = "diff --git a/src/probe.c b/src/probe.c\n@@ -1 +1 @@\n+write_dp_ctrl(0x32);\n"
+            stale_chunks = [{"file": "architecture-review/skills/blast-radius/SKILL.md", "source": "architecture-review/blast-radius:L1", "heading": "Excluded", "text": "stale excluded blast radius chunk"}]
+            stale_hashes = {"architecture-review/skills/blast-radius/SKILL.md": "deadbeef"}
+            with (
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+                mock.patch.object(sr, "detect_embed_model", return_value="mock-embed"),
+                mock.patch.object(sr, "_load_cache", return_value=("mock-embed", 2, stale_hashes, stale_chunks, [[1.0, 0.0]])),
+                mock.patch.object(sr, "embed_texts", side_effect=AssertionError("stale semantic cache must fall back without embedding")),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload({"conversationId": "c_stale_sem", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "Clear JTAG-DP STICKYERR W1C 0x32"})
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("OFFLINE-LEXICAL", msg)
+            self.assertNotIn("blast-radius", msg)
+
     def test_four_line_anchor_not_truncated_at_line_2_and_drift_merges_diff_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             anchor = Path(td) / "scratch" / ".task_anchor.md"

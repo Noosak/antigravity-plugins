@@ -22,7 +22,7 @@ DEFAULT_MIN_SCORE = 0.48
 DEFAULT_OFFLINE_MIN_SCORE = 0.28
 DEFAULT_MAX_PER_SKILL = 1
 DEFAULT_QUERY_INSTRUCT = "Given a code diff or engineering query, retrieve the most relevant engineering pitfall, invariant, or protocol rule."
-STOP_WORDS = frozenset("fix add check run get set make update use using the and for with that this from into when then than only must never always avoid code file files test tests not are was has have can all any new via per also more some each both such does should would could before after without".split())
+STOP_WORDS = frozenset("fix add check run get set make update use using the and for with that this from into when then than only must never always avoid code file files test tests diff git not are was has have can all any new via per also more some each both such does should would could before after without".split())
 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 0.25) -> dict | None:
@@ -230,7 +230,7 @@ def sync_index(
 
 
 def _tokenize(text: str) -> set[str]:
-    toks = {t for t in re.findall(r"[a-z0-9_]{2,}", text.lower()) if t not in STOP_WORDS}
+    toks = {t for t in re.findall(r"[a-z0-9_]{2,}", text.lower()) if t not in STOP_WORDS and not t.isdigit()}
     for run in re.findall(r"[\u4e00-\u9fff]{2,}", text):
         toks.update(run[i : i + 2] for i in range(len(run) - 1))
     return toks
@@ -270,18 +270,9 @@ def _select_diverse(scored: list[tuple[float, dict]], top_k: int, max_per_skill:
 
 
 def load_chunks_offline(plugins_root: Path = PLUGINS_ROOT, cache_dir: Path = DEFAULT_CACHE_DIR, exclude_plugins: set[str] | None = None, exclude_skills: set[str] | None = None) -> list[dict]:
+    del cache_dir
     ex_s = load_recall_config(plugins_root)["exclude_skills"] if exclude_skills is None else exclude_skills
-    files = discover_skill_files(plugins_root, exclude_plugins, ex_s)
-    meta_path = cache_dir / "meta.json"
-    if exclude_plugins is None and meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            cur_h = {f.relative_to(plugins_root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
-            if meta.get("schema") == CACHE_SCHEMA_VERSION and isinstance(meta.get("chunks"), list) and all(meta.get("hashes", {}).get(k) == v for k, v in cur_h.items()):
-                return [c for c in meta["chunks"] if c["file"] in cur_h]
-        except Exception:
-            pass
-    return [c for f in files for c in extract_chunks_from_file(f, plugins_root)]
+    return [c for f in discover_skill_files(plugins_root, exclude_plugins, ex_s) for c in extract_chunks_from_file(f, plugins_root)]
 
 
 def rank_lexical_only(
@@ -337,7 +328,9 @@ def _parse_filtered_diff(diff_text: str) -> list[tuple[str, list[str]]]:
             if cur_file and cur_lines: files.append((cur_file, cur_lines))
             parts = ln.split(" b/", 1)
             cur_file, cur_lines, pending_hunk = (parts[1].strip() if len(parts) == 2 else ln), [], None
-        elif ln.startswith("@@ "): pending_hunk = ln
+        elif ln.startswith("@@ "):
+            ctx = ln.split("@@", 2)[2].strip() if ln.count("@@") >= 2 else ""
+            pending_hunk = f"@ {ctx}" if ctx else None
         elif ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")):
             body = ln[1:].strip()
             if not body or body.startswith(("#include", "//", "/*", "*/", "* ", "# ")): continue
@@ -362,7 +355,7 @@ def filter_diff_text(diff_text: str, max_chars: int = 3000) -> str:
     for fname, flines in files:
         if used >= max_chars or (take := min(per_file, max_chars - used)) < 60:
             break
-        block = f"diff --git a/{fname} b/{fname}\n" + "\n".join(flines)
+        block = f"[{fname}]\n" + "\n".join(flines)
         parts.append(block[:take])
         used += min(len(block), take) + 1
     return "\n".join(parts)[:max_chars]
@@ -452,7 +445,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    chunks, vecs, newly = sync_index(PLUGINS_ROOT, a.cache_dir, model, exclude_plugins=set() if a.no_exclude else None)
+    cache_dir = (a.cache_dir / "all") if (a.no_exclude and a.cache_dir == DEFAULT_CACHE_DIR) else a.cache_dir
+    chunks, vecs, newly = sync_index(PLUGINS_ROOT, cache_dir, model, exclude_plugins=set() if a.no_exclude else None)
     if a.build_only:
         print(f"[OK] Skill recall index ready: {len(chunks)} chunks ({newly} newly embedded) | model={model}")
         return 0

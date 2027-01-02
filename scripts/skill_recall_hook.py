@@ -73,26 +73,32 @@ def _load_design_anchor(payload: dict, max_bytes: int = 340) -> str:
     if not p.is_file():
         return ""
     try:
-        lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        lines = [
+            s for ln in p.read_text(encoding="utf-8").splitlines()
+            if (s := ln.strip()) and not (s.startswith("#") and (not s.lstrip("#") or s.lstrip("#")[0].isspace()))
+        ]
     except Exception:
         return ""
     if not lines:
         return ""
     header = "[Design Anchor]\n"
-    out, used = [], len(header.encode("utf-8"))
-    for ln in lines[:4]:
+    picked = lines[:4]
+    out: list[str] = []
+    rem_total = max_bytes - len(header.encode("utf-8"))
+    for idx, ln in enumerate(picked):
+        rem_lines = len(picked) - idx
+        cap = max(56, rem_total - 56 * (rem_lines - 1))
         entry = f"{ln}\n"
         eb = len(entry.encode("utf-8"))
-        if used + eb > max_bytes:
-            rem = max_bytes - used - 4
-            if rem >= 16:
-                s = ln[: min(len(ln), rem)]
-                while s and len(s.encode("utf-8")) > rem:
-                    s = s[:-1]
-                out.append(s.rstrip() + "...\n")
-            break
-        out.append(entry)
-        used += eb
+        if eb <= cap and eb <= rem_total:
+            out.append(entry)
+            rem_total -= eb
+        else:
+            limit = min(cap, rem_total) - 4
+            if limit >= 16:
+                s = ln.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip()
+                out.append(s + "...\n")
+                rem_total -= len((s + "...\n").encode("utf-8"))
     return (header + "".join(out)).rstrip() if out else ""
 
 
@@ -168,22 +174,34 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, drift_due: bool, sk
         cached = sr._load_cache(sr.DEFAULT_CACHE_DIR) if model else None
         if model and cached and cached[0] == model:
             try:
-                _, _, _, chunks, vecs = cached
-                if user_q:
-                    vq, vd = sr.embed_texts(
-                        [sr.format_query_for_model(user_q, model), sr.format_query_for_model(diff_q, model)],
-                        model=model, timeout_s=EMBED_TIMEOUT_S,
-                    )
-                    qv = [0.72 * x + 0.28 * y for x, y in zip(sr._unit_vec(vq), sr._unit_vec(vd))]
-                    lex_q = user_q
+                _, _, hashes, chunks, vecs = cached
+                sem_ok = True
+                if hashes:
+                    files = sr.discover_skill_files(sr.PLUGINS_ROOT)
+                    cur_h = {f.relative_to(sr.PLUGINS_ROOT).as_posix(): sr.hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+                    sem_ok = bool(cur_h) and all(hashes.get(k) == v for k, v in cur_h.items())
+                    if sem_ok:
+                        pairs = [(c, v) for c, v in zip(chunks, vecs) if c.get("file") in cur_h]
+                        chunks, vecs = [c for c, _ in pairs], [v for _, v in pairs]
                 else:
-                    qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
-                    lex_q = diff_q
-                hits = sr.rank_top_k(
-                    qv, chunks, vecs, top_k=6, min_score=cfg["min_score"], query_text=lex_q,
-                    max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
-                )
-                mode = "SEMANTIC"
+                    pairs = [(c, v) for c, v in zip(chunks, vecs) if c["source"].split(":L", 1)[0].split("/", 1)[-1] not in cfg["exclude_skills"]]
+                    chunks, vecs = [c for c, _ in pairs], [v for _, v in pairs]
+                if sem_ok and chunks:
+                    if user_q:
+                        vq, vd = sr.embed_texts(
+                            [sr.format_query_for_model(user_q, model), sr.format_query_for_model(diff_q, model)],
+                            model=model, timeout_s=EMBED_TIMEOUT_S,
+                        )
+                        qv = [0.72 * x + 0.28 * y for x, y in zip(sr._unit_vec(vq), sr._unit_vec(vd))]
+                        lex_q = f"{user_q}\n{diff_q}".strip() if (compacted or drift_due) else user_q
+                    else:
+                        qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
+                        lex_q = diff_q
+                    hits = sr.rank_top_k(
+                        qv, chunks, vecs, top_k=6, min_score=cfg["min_score"], query_text=lex_q,
+                        max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
+                    )
+                    mode = "SEMANTIC"
             except Exception:
                 hits = []
                 mode = "OFFLINE-LEXICAL"

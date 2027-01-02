@@ -34,9 +34,12 @@ SUPERPROJECT_LF_FILES = (
     "README.md",
     "CONTRIBUTING.md",
     "config/coarse_routes.toml",
+    "config/hooks.json",
     "scripts/_plugin_verifier.py",
     "scripts/skill_recall.py",
     "scripts/skill_recall_hook.py",
+    "tests/test_skill_recall.py",
+    "tests/test_skill_recall_hook.py",
 )
 
 
@@ -203,6 +206,13 @@ def verify_superproject(root: Path) -> int:
     )
     if rules_bytes > COMBINED_RULES_MAX_BYTES:
         errors.append(f"combined active rules/AGENTS.md={rules_bytes}B > {COMBINED_RULES_MAX_BYTES}B")
+    tests_dir = root / "tests"
+    if not errors and tests_dir.is_dir() and any(tests_dir.glob("test_*.py")):
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        rc = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests_dir), "-v"], cwd=str(root), env=env, check=False).returncode
+        if rc != 0:
+            errors.append(f"superproject unittest failed (exit {rc})")
     if errors:
         print(f"SUPERPROJECT VERIFY FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
