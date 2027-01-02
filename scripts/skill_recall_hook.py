@@ -10,7 +10,8 @@ from pathlib import Path
 
 MAX_MSG_BYTES = 500
 DRIFT_STEP_INTERVAL = 25
-SKILL_DEDUP_STEPS = 18
+SKILL_DEDUP_STEPS = 36
+MIN_SNIPPET_BYTES = 40
 MAX_CONVS = 32
 MAX_CHILD_REPOS = 6
 EMBED_TIMEOUT_S = 0.8
@@ -65,6 +66,15 @@ def _discover_repos(cwd: Path) -> list[Path]:
     return repos
 
 
+def _clip_utf8(text: str, limit: int) -> str:
+    s = text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    if len(s) < len(text) and text[len(s)].isascii() and (text[len(s)].isalnum() or text[len(s)] in "_/`"):
+        sp = s.rfind(" ")
+        if sp >= 16 and (len(s) - sp) <= 24:
+            s = s[:sp]
+    return s.rstrip(" ,;:(-`") + "..."
+
+
 def _load_design_anchor(payload: dict, max_bytes: int = 340) -> str:
     art = str(payload.get("artifactDirectoryPath") or "").strip()
     if not art:
@@ -86,19 +96,16 @@ def _load_design_anchor(payload: dict, max_bytes: int = 340) -> str:
     out: list[str] = []
     rem_total = max_bytes - len(header.encode("utf-8"))
     for idx, ln in enumerate(picked):
-        rem_lines = len(picked) - idx
-        cap = max(56, rem_total - 56 * (rem_lines - 1))
+        cap = rem_total // (len(picked) - idx)
         entry = f"{ln}\n"
         eb = len(entry.encode("utf-8"))
-        if eb <= cap and eb <= rem_total:
+        if eb <= cap:
             out.append(entry)
             rem_total -= eb
-        else:
-            limit = min(cap, rem_total) - 4
-            if limit >= 16:
-                s = ln.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip()
-                out.append(s + "...\n")
-                rem_total -= len((s + "...\n").encode("utf-8"))
+        elif (limit := cap - 4) >= 16:
+            clipped = _clip_utf8(ln, limit) + "\n"
+            out.append(clipped)
+            rem_total -= len(clipped.encode("utf-8"))
     return (header + "".join(out)).rstrip() if out else ""
 
 
@@ -111,21 +118,10 @@ def _format_message(mode: str, hits: list[tuple[float, dict]], max_bytes: int = 
         text = " ".join(str(c.get("text") or "").split())
         prefix = f"- {c['source']} ({heading}): "
         rem = budget - len(prefix.encode("utf-8")) - 1
-        if rem < 16:
+        tb = len(text.encode("utf-8"))
+        if rem < 16 or (tb > rem and rem < MIN_SNIPPET_BYTES):
             break
-        if len(text.encode("utf-8")) <= rem:
-            snip = text
-        else:
-            limit = rem - 3
-            snip = text[: min(len(text), limit)]
-            while snip and len(snip.encode("utf-8")) > limit:
-                snip = snip[:-1]
-            # Backtrack to word boundary if cut landed inside an ASCII word
-            if len(snip) < len(text) and text[len(snip)].isascii() and text[len(snip)].isalnum():
-                sp = snip.rfind(" ")
-                if sp >= 16 and (len(snip) - sp) <= 24:
-                    snip = snip[:sp]
-            snip = snip.rstrip(" ,;:(-") + "..."
+        snip = text if tb <= rem else _clip_utf8(text, rem - 3)
         line = f"{prefix}{snip}\n"
         lines.append(line)
         budget -= len(line.encode("utf-8"))

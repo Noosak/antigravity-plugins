@@ -72,15 +72,17 @@ class TestSkillRecallHook(unittest.TestCase):
                 self.assertIn("injectSteps", out1)
                 out2 = hook.process_payload({**base, "initialNumSteps": 5})
                 self.assertEqual(out2, {})
-                out3 = hook.process_payload({**base, "initialNumSteps": 25})
+                out2b = hook.process_payload({**base, "initialNumSteps": 25})
+                self.assertEqual(out2b, {})
+                out3 = hook.process_payload({**base, "initialNumSteps": 36})
                 self.assertIn("injectSteps", out3)
 
     def test_trigger_b_drift_refresh_on_followup_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "scratch" / ".recall_hook_state.json"
             sp.parent.mkdir(parents=True)
-            sp.write_text(json.dumps({"c5": {"last_step": 5, "skills": {"p/debug-probe-protocols": 5}}}), encoding="utf-8")
-            p = {"conversationId": "c5", "artifactDirectoryPath": td, "invocationNum": 4, "initialNumSteps": 30, "lastUserInput": "Fix JTAG-DP STICKYERR W1C 0x32"}
+            sp.write_text(json.dumps({"c5": {"last_step": 15, "skills": {"p/debug-probe-protocols": 0}}}), encoding="utf-8")
+            p = {"conversationId": "c5", "artifactDirectoryPath": td, "invocationNum": 4, "initialNumSteps": 41, "lastUserInput": "Fix JTAG-DP STICKYERR W1C 0x32"}
             with (
                 mock.patch.object(sr, "detect_embed_model", return_value=None),
                 mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
@@ -432,6 +434,68 @@ class TestSkillRecallHook(unittest.TestCase):
             (repo / ".git").mkdir(parents=True)
             sub.mkdir(parents=True)
             self.assertEqual(hook._discover_repos(sub), [repo.resolve()])
+
+    def test_long_first_anchor_line_does_not_starve_remaining_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text(
+                "- **Owner & Slice**: `wdap-core` (`window::{channel, channel::control, source_control}`) + workspace caller `wdap-host` (`session::client::exchange`).\n"
+                "- **Contract**: `SlotState::Abandoned` is exclusively for wire-numbered slots (`slot.protocol_seq().is_some()`); unsequenced slots retire cleanly.\n"
+                "- **Budgets / Boundaries**: Confined strictly to isolated host repository slice; zero edits to primary workspace or lower transport layers.\n"
+                "- **Verification**: Fail-before real-seam tests (`wdap-core` channel & single-slot) + full host gate matrix and gate-auditor review.\n",
+                encoding="utf-8",
+            )
+            block = hook._load_design_anchor({"artifactDirectoryPath": td})
+            self.assertLessEqual(len(block.encode("utf-8")), 340)
+            body_lines = block.splitlines()[1:]
+            self.assertEqual(len(body_lines), 4, block)
+            for ln in body_lines:
+                self.assertGreaterEqual(len(ln.encode("utf-8")), 68, f"line starved: {ln!r}")
+                self.assertFalse(ln.endswith("(`wd..."), ln)
+
+    def test_consecutive_drift_rotates_deduped_skill_and_skips_narrow_stub(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text(
+                "- **Owner & Slice**: `wdap-core` (`window::{channel, channel::control, source_control}`) + workspace caller `wdap-host` (`session::client::exchange`).\n"
+                "- **Contract**: `SlotState::Abandoned` is exclusively for wire-numbered slots (`slot.protocol_seq().is_some()`); unsequenced slots retire cleanly.\n"
+                "- **Budgets / Boundaries**: Confined strictly to isolated host repository slice; zero edits to primary workspace or lower transport layers.\n"
+                "- **Verification**: Fail-before real-seam tests (`wdap-core` channel & single-slot) + full host gate matrix and gate-auditor review.\n",
+                encoding="utf-8",
+            )
+            chunks = _sample_chunks() + [
+                {
+                    "file": "p/skills/swd-jtag-recovery/SKILL.md",
+                    "source": "p/swd-jtag-recovery:L9",
+                    "heading": "Recovery",
+                    "text": "Verify JTAG-DP STICKYERR W1C 0x32 status clear before retrying AP transfer.",
+                }
+            ]
+            sp = Path(td) / "scratch" / ".recall_hook_state.json"
+            sp.write_text(json.dumps({"c_rot": {"last_step": 0, "max_step": 0, "skills": {}}}), encoding="utf-8")
+            q = "Clear JTAG-DP STICKYERR DP.CTRL/STAT W1C 0x32"
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=chunks),
+            ):
+                out_d1 = hook.process_payload({"conversationId": "c_rot", "artifactDirectoryPath": td, "invocationNum": 2, "initialNumSteps": 26, "lastUserInput": q})
+                msg1 = out_d1["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("[Design Anchor]", msg1)
+                self.assertIn("p/debug-probe-protocols:L18", msg1)
+                self.assertNotIn("p/swd-jtag-recovery:L9", msg1)
+                out_d2 = hook.process_payload({"conversationId": "c_rot", "artifactDirectoryPath": td, "invocationNum": 5, "initialNumSteps": 51, "lastUserInput": q})
+                msg2 = out_d2["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("[Design Anchor]", msg2)
+                self.assertIn("p/swd-jtag-recovery:L9", msg2)
+                self.assertNotIn("p/debug-probe-protocols:L18", msg2)
+
+            c_long = _sample_chunks()[0]
+            self.assertEqual(hook._format_message("OFFLINE-LEXICAL", [(0.8, c_long)], max_bytes=33 + 45 + 28), "")
+            c_short = {**c_long, "text": "Use W1C 0x32 on JTAG-DP."}
+            short_msg = hook._format_message("OFFLINE-LEXICAL", [(0.8, c_short)], max_bytes=33 + 45 + 28)
+            self.assertIn("Use W1C 0x32 on JTAG-DP.", short_msg)
 
 
 if __name__ == "__main__":
