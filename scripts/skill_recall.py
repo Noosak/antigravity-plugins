@@ -271,15 +271,17 @@ def _select_diverse(scored: list[tuple[float, dict]], top_k: int, max_per_skill:
 
 def load_chunks_offline(plugins_root: Path = PLUGINS_ROOT, cache_dir: Path = DEFAULT_CACHE_DIR, exclude_plugins: set[str] | None = None, exclude_skills: set[str] | None = None) -> list[dict]:
     ex_s = load_recall_config(plugins_root)["exclude_skills"] if exclude_skills is None else exclude_skills
+    files = discover_skill_files(plugins_root, exclude_plugins, ex_s)
     meta_path = cache_dir / "meta.json"
     if exclude_plugins is None and meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if meta.get("schema") == CACHE_SCHEMA_VERSION and isinstance(meta.get("chunks"), list):
-                return [c for c in meta["chunks"] if c["source"].split(":L", 1)[0].split("/", 1)[-1] not in ex_s]
+            cur_h = {f.relative_to(plugins_root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
+            if meta.get("schema") == CACHE_SCHEMA_VERSION and isinstance(meta.get("chunks"), list) and all(meta.get("hashes", {}).get(k) == v for k, v in cur_h.items()):
+                return [c for c in meta["chunks"] if c["file"] in cur_h]
         except Exception:
             pass
-    return [c for f in discover_skill_files(plugins_root, exclude_plugins, ex_s) for c in extract_chunks_from_file(f, plugins_root)]
+    return [c for f in files for c in extract_chunks_from_file(f, plugins_root)]
 
 
 def rank_lexical_only(
@@ -468,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         lex_q = q
     elif diff_q:
         qv = embed_texts([format_query_for_model(diff_q, model, a.instruct)], model=model)[0]
-        lex_q = diff_q.splitlines()[0]
+        lex_q = diff_q
     else:
         qv = embed_texts([format_query_for_model(q, model, a.instruct)], model=model)[0]
         lex_q = q

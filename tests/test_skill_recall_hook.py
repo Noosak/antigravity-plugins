@@ -348,6 +348,49 @@ class TestSkillRecallHook(unittest.TestCase):
             self.assertIn("OFFLINE-LEXICAL", msg)
             self.assertIn("debug-probe-protocols:L18", msg)
 
+    def test_four_line_anchor_not_truncated_at_line_2_and_drift_merges_diff_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            anchor = Path(td) / "scratch" / ".task_anchor.md"
+            anchor.parent.mkdir(parents=True)
+            anchor.write_text(
+                "# Task Anchor\n"
+                "- Owner: single authoritative module owning transport state\n"
+                "- Delete: remove shadow boolean flags and sync helpers\n"
+                "- Converge: level-triggered drain before release invariant\n"
+                "- Falsify: real-seam fail-before test and native gate\n",
+                encoding="utf-8",
+            )
+            sp = Path(td) / "scratch" / ".recall_hook_state.json"
+            sp.write_text(json.dumps({"c_4l": {"last_step": 30, "max_step": 30, "skills": {}}}), encoding="utf-8")
+            with (
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+            ):
+                out = hook.process_payload({"conversationId": "c_4l", "artifactDirectoryPath": td, "invocationNum": 0, "initialNumSteps": 2, "lastUserInput": "继续"})
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertLessEqual(len(msg.encode("utf-8")), hook.MAX_MSG_BYTES)
+            self.assertIn("Converge:", msg)
+            self.assertIn("Falsify:", msg)
+
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            fake_diff = "diff --git a/src/bus.c b/src/bus.c\n@@ -1 +1 @@\n+invoke_special_hunk_symbol();\n"
+            seen: dict = {}
+
+            def spy_lex(chunks, qtext, **kw):
+                seen["qtext"] = qtext
+                return []
+
+            sp.write_text(json.dumps({"c_dr": {"last_step": 0, "max_step": 25, "skills": {}}}), encoding="utf-8")
+            with (
+                mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+                mock.patch.object(sr, "detect_embed_model", return_value=None),
+                mock.patch.object(sr, "load_chunks_offline", return_value=_sample_chunks()),
+                mock.patch.object(sr, "rank_lexical_only", side_effect=spy_lex),
+            ):
+                hook.process_payload({"conversationId": "c_dr", "artifactDirectoryPath": td, "cwd": str(repo), "invocationNum": 3, "initialNumSteps": 26, "lastUserInput": "Investigate bus transition issue"})
+            self.assertIn("invoke_special_hunk_symbol", seen.get("qtext", ""))
+
     def test_discover_repos_walks_up_from_subdirectory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "host"

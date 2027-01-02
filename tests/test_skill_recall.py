@@ -380,6 +380,59 @@ class TestSkillRecall(unittest.TestCase):
             self.assertIn("rust-crate", data["fingerprints"])
             self.assertNotIn("esp-idf", data["fingerprints"])
 
+    def test_offline_cache_invalidates_on_skill_file_edit_and_diff_uses_hunk_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "plugins"
+            cache = Path(td) / "cache"
+            sdir = root / "p1" / "skills" / "s1"
+            sdir.mkdir(parents=True)
+            smd = sdir / "SKILL.md"
+            smd.write_text("# S1\n- Original pitfall line longer than 25 chars.\n", encoding="utf-8")
+            with mock.patch.object(sr, "embed_texts", return_value=[[1.0, 0.0]]):
+                sr.sync_index(root, cache, "mock-emb")
+            smd.write_text("# S1\n- Updated fresh_unique_token_xyz pitfall text.\n", encoding="utf-8")
+            chunks = sr.load_chunks_offline(root, cache)
+            self.assertTrue(any("fresh_unique_token_xyz" in c["text"] for c in chunks), chunks)
+
+        captured_q: dict = {}
+        fake_diff = "diff --git a/src/foo.c b/src/foo.c\n@@ -1 +1 @@\n+call_gdma_reset_helper();\n"
+
+        def spy_rank(qv, ch, vc, **kw):
+            captured_q["query_text"] = kw.get("query_text")
+            return []
+
+        with (
+            mock.patch.object(sr, "detect_embed_model", return_value="mock-emb"),
+            mock.patch.object(sr, "sync_index", return_value=([{"file": "a", "source": "a:L1", "heading": "H", "text": "x"}], [[1.0]], 0)),
+            mock.patch.object(sr, "read_git_diff_raw", return_value=fake_diff),
+            mock.patch.object(sr, "detect_repo_fingerprints", return_value={"c-cpp-cmake"}),
+            mock.patch.object(sr, "embed_texts", return_value=[[1.0]]),
+            mock.patch.object(sr, "rank_top_k", side_effect=spy_rank),
+        ):
+            rc = sr.main(["--git-diff", "."])
+        self.assertEqual(rc, 0)
+        self.assertIn("call_gdma_reset_helper", captured_q["query_text"])
+
+    def test_tla_cfg_route_matches_formal_and_rejects_generic_cfg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            for rel, expect_tla in (
+                ("formal/Spec.cfg", True),
+                ("sub/formal/nested/Spec.cfg", True),
+                ("x/Foo_Buggy.cfg", True),
+                ("openocd.cfg", False),
+                ("setup.cfg", False),
+            ):
+                r = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS_DIR / "_plugin_verifier.py"), "--route", "--repo", str(repo), "--files", rel, "--json"],
+                    capture_output=True, text=True, check=True,
+                )
+                skills = [s["name"] for s in json.loads(r.stdout).get("skills", [])]
+                if expect_tla:
+                    self.assertIn("protocol-model-checking", skills, (rel, skills))
+                else:
+                    self.assertNotIn("protocol-model-checking", skills, (rel, skills))
+
     def test_script_budgets_and_lf(self) -> None:
         for name, limit in (("skill_recall.py", 500), ("skill_recall_hook.py", 350)):
             raw = (SCRIPTS_DIR / name).read_bytes()

@@ -62,7 +62,8 @@ mcp_hint = "fw_context"
 
 [[routes]]
 id = "tla-model"
-extensions = [".tla", ".cfg"]
+extensions = [".tla"]
+globs = ["**/formal/*.cfg", "**/*_Buggy*.cfg"]
 skill = "protocol-model-checking"
 
 [[routes]]
@@ -168,6 +169,7 @@ audit = ["arch-boundary-audit", "interrogate"]
 boundary = ["arch-boundary-audit"]
 journal = ["show-me-your-work"]
 decision = ["show-me-your-work"]
+gitea = ["gitea-swarm-ops"]
 unslop = ["unslop"]
 writing = ["unslop"]
 rag = ["local-retrieval-engineering"]
@@ -179,7 +181,7 @@ recall = ["local-retrieval-engineering"]
 
 [recall]
 exclude_plugins = ["gemini-api", "cad", "google-antigravity-sdk", "context7", "science-overview"]
-exclude_skills = ["interrogate", "show-me-your-work", "tdd", "unslop"]
+exclude_skills = ["interrogate", "show-me-your-work", "tdd", "unslop", "blast-radius", "gitea-swarm-ops"]
 min_score = 0.48
 offline_min_score = 0.28
 max_per_skill = 1

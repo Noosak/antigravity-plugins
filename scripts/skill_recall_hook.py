@@ -65,7 +65,7 @@ def _discover_repos(cwd: Path) -> list[Path]:
     return repos
 
 
-def _load_design_anchor(payload: dict, max_bytes: int = 220) -> str:
+def _load_design_anchor(payload: dict, max_bytes: int = 340) -> str:
     art = str(payload.get("artifactDirectoryPath") or "").strip()
     if not art:
         return ""
@@ -73,7 +73,7 @@ def _load_design_anchor(payload: dict, max_bytes: int = 220) -> str:
     if not p.is_file():
         return ""
     try:
-        lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     except Exception:
         return ""
     if not lines:
@@ -178,7 +178,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, drift_due: bool, sk
                     lex_q = user_q
                 else:
                     qv = sr.embed_texts([sr.format_query_for_model(diff_q, model)], model=model, timeout_s=EMBED_TIMEOUT_S)[0]
-                    lex_q = diff_q.splitlines()[0]
+                    lex_q = diff_q
                 hits = sr.rank_top_k(
                     qv, chunks, vecs, top_k=6, min_score=cfg["min_score"], query_text=lex_q,
                     max_per_skill=1, allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
@@ -190,7 +190,7 @@ def _run_recall(payload: dict, user_q: str, compacted: bool, drift_due: bool, sk
 
     if mode != "SEMANTIC":
         chunks = sr.load_chunks_offline(sr.PLUGINS_ROOT, sr.DEFAULT_CACHE_DIR)
-        lex_in = user_q if user_q else (diff_q.splitlines()[0] if diff_q else "")
+        lex_in = f"{user_q}\n{diff_q}".strip() if (compacted or drift_due) else (user_q if user_q else diff_q)
         hits = sr.rank_lexical_only(
             chunks, lex_in, top_k=6, min_score=cfg["offline_min_score"], max_per_skill=1,
             allowed_signals=allowed, ecosystem_gates=cfg["ecosystem_gates"],
